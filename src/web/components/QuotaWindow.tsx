@@ -115,7 +115,7 @@ export function QuotaWindow({
             <strong className="quota-window-label">{label}</strong>
             <span className="quota-window-status">已用 0%</span>
           </span>
-          <span className="quota-window-reset">未开窗</span>
+          <span className="quota-window-reset">未开始计时</span>
         </span>
         <span
           className="quota-window-progress"
@@ -124,14 +124,14 @@ export function QuotaWindow({
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={0}
-          aria-valuetext="已用 0%，未开窗"
+          aria-valuetext="已用 0%，未开始计时"
         >
           <span style={quotaFillStyle(0)} />
         </span>
-        {/* 未开窗时尚无周期起点，费用保留破折号不补零，标明首次请求后开始计时。 */}
+        {/* 尚未发起请求时无周期起点，费用保留破折号不补零，标明首次请求后开始计时。 */}
         <span className="quota-window-foot">
           <span className="quota-window-amount">
-            <strong aria-label={`${label}尚未开窗`}>—</strong>
+            <strong aria-label={`${label}尚未开始计时`}>—</strong>
           </span>
           <span className="quota-window-volume">首次请求后开始计时</span>
         </span>
@@ -162,7 +162,8 @@ export function QuotaWindow({
       ? window.periodCacheRate
       : null;
 
-  const forecast = quotaForecastSummary(window, asOf);
+  const isShortWindow = key === "fiveHour" || key === "fiveHourThirdParty";
+  const forecast = quotaForecastSummary(window, asOf, isShortWindow);
   return (
     <span
       className="quota-window"

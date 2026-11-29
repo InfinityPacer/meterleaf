@@ -11,7 +11,7 @@ import type { Valuation } from "./pricing";
 import type { AccountCredits } from "../shared/report";
 
 export type QuotaEstimateMethod =
-  "segments" | "blended" | "previous-period" | "rough";
+  "segments" | "blended" | "previous-period" | "rough" | "plan-reference";
 
 /** 按当前周期均速与近 48 小时速率混合推算的余量与耗尽预测（仅覆盖周/月规划窗口）。 */
 export interface QuotaForecast {
@@ -128,7 +128,15 @@ const FORECAST_RECENT_MAX_LOOKBACK_MS = 72 * 60 * 60 * 1000;
 const FORECAST_RECENT_MIN_SPAN_MS = 12 * 60 * 60 * 1000;
 const FORECAST_MIN_ELAPSED_MS = 12 * 60 * 60 * 1000;
 const FORECAST_FAST_ELAPSED_MS = 4 * 60 * 60 * 1000;
+const FORECAST_5H_MIN_ELAPSED_MS = 20 * 60 * 1000;
+const FORECAST_5H_FAST_ELAPSED_MS = 5 * 60 * 1000;
+const FORECAST_SHORT_WINDOWS = new Set<QuotaFact["window"]>([
+  "five-hour",
+  "five-hour-3p",
+]);
 const FORECAST_PLANNING_WINDOWS = new Set<QuotaFact["window"]>([
+  "five-hour",
+  "five-hour-3p",
   "seven-day",
   "seven-day-fable",
   "seven-day-3p",
@@ -141,7 +149,7 @@ function roundOneDecimal(value: number) {
 
 /**
  * 基于上游全账号真实百分比与周期已过时间预测耗尽时刻或重置前余量。
- * 周期均速与近 48 小时速率各取 50% 混合，兼顾稳定性与新项目负载响应；
+ * 7d/月度窗口按本周期均速与近 48 小时速率各 50% 混合，5h 窗口按当前周期均速推算；
  * 仅依赖百分比与时间，因此对独享与共享账户同样适用。
  */
 function computeQuotaForecast(
@@ -178,14 +186,17 @@ function computeQuotaForecast(
   const elapsedMs = clampedEval - baseMs;
   const deltaPercent = displayPercent - basePercent;
   if (elapsedMs <= 0 || deltaPercent <= 0) return null;
-  const enoughSample =
-    (elapsedMs >= FORECAST_MIN_ELAPSED_MS && deltaPercent >= 5) ||
-    (elapsedMs >= FORECAST_FAST_ELAPSED_MS && deltaPercent >= 15);
+  const isShort = FORECAST_SHORT_WINDOWS.has(window);
+  const enoughSample = isShort
+    ? (elapsedMs >= FORECAST_5H_MIN_ELAPSED_MS && deltaPercent >= 10) ||
+      (elapsedMs >= FORECAST_5H_FAST_ELAPSED_MS && deltaPercent >= 25)
+    : (elapsedMs >= FORECAST_MIN_ELAPSED_MS && deltaPercent >= 5) ||
+      (elapsedMs >= FORECAST_FAST_ELAPSED_MS && deltaPercent >= 15);
   if (!enoughSample) return null;
 
   const cycleRatePerDay = deltaPercent / (elapsedMs / FORECAST_DAY_MS);
   let recent48hRatePerDay: number | null = null;
-  if (elapsedMs >= FORECAST_DAY_MS && observations.length >= 2) {
+  if (!isShort && elapsedMs >= FORECAST_DAY_MS && observations.length >= 2) {
     const targetMs = clampedEval - FORECAST_RECENT_WINDOW_MS;
     const minLookbackMs = clampedEval - FORECAST_RECENT_MAX_LOOKBACK_MS;
     const maxRecentMs = clampedEval - FORECAST_RECENT_MIN_SPAN_MS;
@@ -244,6 +255,8 @@ function computeQuotaForecast(
       method,
     };
   }
+  // 5h 属于短时突发限流窗口，只在按当前速度会被提前用尽时预警，重置前有余量不提示。
+  if (isShort) return null;
   return {
     status: "surplus",
     depletesAt: null,

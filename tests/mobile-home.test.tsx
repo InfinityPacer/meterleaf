@@ -265,7 +265,7 @@ test("home renders unopened third-party quota windows with 0% and unopened label
   expect(card).toContain("Claude 5h");
   expect(card).toContain("Claude 7d");
   expect(card).toContain("已用 0%");
-  expect(card).toContain("未开窗");
+  expect(card).toContain("未开始计时");
   expect(card).toContain("首次请求后开始计时");
   expect(card).not.toContain("N/A");
   expect(card).not.toContain("$0.00");

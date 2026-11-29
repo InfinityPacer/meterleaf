@@ -1,3 +1,4 @@
+import Decimal from "decimal.js";
 import type { SourceAccount, UsageFact } from "../domain/connector";
 import {
   accountCreditsView,
@@ -9,6 +10,8 @@ import {
 import { priceBookKey } from "../domain/pricing";
 import { reportBounds, type DateRange } from "../shared/date-range";
 import type {
+  AccountWindow,
+  LedgerAccount,
   LedgerRecord,
   LedgerRecordDetails,
   LedgerSnapshot,
@@ -25,6 +28,97 @@ export { createAccountResolver, ref } from "../domain/account-merge";
 export type { AccountResolver } from "../domain/account-merge";
 
 const DAY_MS = 86_400_000;
+
+const SHARED_REFERENCE_WINDOWS = [
+  "sevenDay",
+  "sevenDayThirdParty",
+  "sevenDayFable",
+  "monthly",
+] as const;
+
+function medianDecimal(values: Decimal[]): string | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a.cmp(b));
+  const mid = Math.floor(sorted.length / 2);
+  const picked =
+    sorted.length % 2 === 1
+      ? sorted[mid]!
+      : sorted[mid - 1]!.add(sorted[mid]!).div(2);
+  return picked.toString();
+}
+
+/**
+ * 共享账户因存在未采集的外部设备消费，不能用本机消费除以全账号百分比外推整周金额；
+ * 若本账本存在同平台、同套餐的独享账户且该窗口有有效整周期估算，则取独享同行的中位数作为参考整周估值
+ * （标为 method="plan-reference"，剩余金额在 quota-summary 与详情抽屉里按上游真实剩余百分比折算）。
+ */
+function applySharedPlanReferences<T extends LedgerAccount>(
+  accounts: T[],
+): T[] {
+  const hasShared = accounts.some((account) => account.shared);
+  if (!hasShared) return accounts;
+  const buckets = new Map<string, { usd: Decimal[]; credits: Decimal[] }>();
+  const keyOf = (
+    platform: string | undefined,
+    plan: string | undefined,
+    windowKey: string,
+  ) =>
+    platform && platform !== "unknown" && plan && plan !== "未提供"
+      ? `${platform.toLowerCase()}\0${plan.toLowerCase()}\0${windowKey}`
+      : null;
+
+  for (const account of accounts) {
+    if (account.shared) continue;
+    for (const windowKey of SHARED_REFERENCE_WINDOWS) {
+      const win = account[windowKey];
+      if (!win || win.state !== "active" || win.estimate?.reason !== "eligible")
+        continue;
+      const bucketKey = keyOf(account.platform, account.plan, windowKey);
+      if (!bucketKey) continue;
+      let bucket = buckets.get(bucketKey);
+      if (!bucket) {
+        bucket = { usd: [], credits: [] };
+        buckets.set(bucketKey, bucket);
+      }
+      if (win.estimate.usd !== null)
+        bucket.usd.push(new Decimal(win.estimate.usd));
+      if (win.estimate.credits !== null)
+        bucket.credits.push(new Decimal(win.estimate.credits));
+    }
+  }
+  if (!buckets.size) return accounts;
+
+  return accounts.map((account) => {
+    if (!account.shared) return account;
+    let updated: T | null = null;
+    for (const windowKey of SHARED_REFERENCE_WINDOWS) {
+      const win = account[windowKey];
+      if (!win || win.state !== "active" || win.percent === null) continue;
+      const bucketKey = keyOf(account.platform, account.plan, windowKey);
+      if (!bucketKey) continue;
+      const bucket = buckets.get(bucketKey);
+      if (!bucket) continue;
+      const usd = medianDecimal(bucket.usd);
+      const credits = medianDecimal(bucket.credits);
+      if (usd === null && credits === null) continue;
+      const patched: AccountWindow = {
+        ...win,
+        estimate: {
+          usd,
+          credits,
+          deltaPercent: null,
+          methods: {
+            usd: usd !== null ? "plan-reference" : null,
+            credits: credits !== null ? "plan-reference" : null,
+          },
+          reason: "eligible",
+        },
+      };
+      updated = { ...(updated ?? account), [windowKey]: patched };
+    }
+    return updated ?? account;
+  });
+}
 
 /**
  * Command Code 的百分比是按已用量与上限换算的小数，不是四舍五入整数；账单周期的百分比随充值真实下降，
@@ -307,7 +401,7 @@ export function liveSnapshot(
     mode: "live",
     usdBasis,
     asOf: now,
-    accounts,
+    accounts: applySharedPlanReferences(accounts),
     records,
     sync: sync?.status(),
     pricing: {
@@ -492,7 +586,7 @@ export function indexedSnapshot(
     mode: "live",
     usdBasis,
     asOf: now,
-    accounts,
+    accounts: applySharedPlanReferences(accounts),
     sync: sync?.status(),
     pricing: {
       version: priceBookKey(store.book),

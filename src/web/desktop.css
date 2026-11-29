@@ -821,11 +821,11 @@
         "label bar status amount"
         "label bar cache volume";
     }
-    /* 有周期余量或耗尽预测时，进度条占首行，预测落在进度条下方，与重置时间和用量对齐。 */
+    /* 有周期余量或耗尽预测时，进度条占首行，预测落在进度条下方，比例列固定首行与进度条对齐。 */
     .app-shell .account-windows .quota-window:has(.quota-window-forecast) {
       grid-template-areas:
         "label bar status amount"
-        "reset forecast status volume";
+        "reset forecast . volume";
     }
     .app-shell
       .account-windows
@@ -910,17 +910,6 @@
     line-height: 1.15;
     font-weight: 600;
     letter-spacing: -0.02em;
-  }
-
-  .app-shell .account-capacity strong[data-tone="depleting"] {
-    color: var(--warn);
-  }
-
-  .app-shell .account-capacity strong[data-muted="true"] {
-    color: var(--desktop-muted);
-    font-size: 14px;
-    font-weight: 500;
-    letter-spacing: 0;
   }
 
   .app-shell .account-row .row-arrow {

@@ -94,7 +94,7 @@ describe("quota pacing forecast (blended 48h)", () => {
 
     const summary = quotaForecastSummary(view, new Date(nowMs).toISOString());
     expect(summary?.tone).toBe("depleting");
-    expect(summary?.text).toMatch(/^预计约 \d+ 小时后用完$/);
+    expect(summary?.text).toMatch(/^预计约 \d+(?:\.\d+)? 小时后用完$/);
     const detail = quotaForecastDetail(view, new Date(nowMs).toISOString());
     expect(detail).toContain("近 48h");
   });
@@ -118,7 +118,22 @@ describe("quota pacing forecast (blended 48h)", () => {
     expect(fastBurn.forecast!.method).toBe("cycle");
     expect(fastBurn.forecast!.status).toBe("depleting");
 
-    // 5h 窗口永不做预测
+    // 5h 窗口仅在按当前速度会提前用尽时预警；重置前用不完时返回 null
+    const fiveHourSurplus = quotaView(
+      [
+        q(
+          "five-hour",
+          20,
+          START_MS + 2 * HOUR,
+          new Date(START_MS + 5 * HOUR).toISOString(),
+          300,
+        ),
+      ],
+      [],
+      new Date(START_MS + 2 * HOUR).toISOString(),
+    )!;
+    expect(fiveHourSurplus.forecast).toBeNull();
+
     const fiveHour = quotaView(
       [
         q(
@@ -132,7 +147,32 @@ describe("quota pacing forecast (blended 48h)", () => {
       [],
       new Date(START_MS + 2 * HOUR).toISOString(),
     )!;
-    expect(fiveHour.forecast).toBeNull();
+    expect(fiveHour.forecast).not.toBeNull();
+    expect(fiveHour.forecast!.method).toBe("cycle");
+    expect(fiveHour.forecast!.status).toBe("depleting");
+    const fiveHourSummary = quotaForecastSummary(
+      fiveHour,
+      new Date(START_MS + 2 * HOUR).toISOString(),
+      true,
+    );
+    expect(fiveHourSummary?.text).toBe("预计约 2 小时后用完");
+    expect(fiveHourSummary?.title).toContain("%/小时");
+
+    // 7d 预计超过 48h 后用完时展示「预计约 X 天后用完」
+    const multiDay = quotaView(
+      [
+        q("seven-day", 20, START_MS + 1 * DAY),
+        q("seven-day", 58, START_MS + 3 * DAY),
+      ],
+      [],
+      new Date(START_MS + 3 * DAY).toISOString(),
+    )!;
+    expect(multiDay.forecast?.status).toBe("depleting");
+    const multiDaySummary = quotaForecastSummary(
+      multiDay,
+      new Date(START_MS + 3 * DAY).toISOString(),
+    );
+    expect(multiDaySummary?.text).toMatch(/^预计约 \d+(?:\.\d+)? 天后用完$/);
   });
 });
 
@@ -252,6 +292,72 @@ describe("shared accounts & dual-pool unopened display", () => {
     const sumAcc = summary.accounts.find((a) => a.id === accountId)!;
     expect(sumAcc.windows.sevenDay?.percent).toBe(28);
     expect(sumAcc.windows.sevenDay?.remaining.usd).toBeNull();
+
+    // 新增同平台、同套餐（google / ultra-20x）的独享账号后，共享账号自动参考独享整周估算，
+    // 且 quota-summary 的 remaining.usd 按上游真实剩余比例（72%）折算，不因外部消费未采集而高估。
+    const peerAccount: SourceAccount = {
+      sourceId: "local",
+      externalId: "agy-yearl",
+      name: "Google Yearl",
+      platform: "google",
+      kind: "subscription",
+      plan: "ultra-20x",
+      parentExternalId: null,
+      subjectKey: null,
+    };
+    const makePeerUsage = (idx: number, ms: number): UsageFact => ({
+      ...makeUsage(idx, ms),
+      externalId: `peer-req-${idx}`,
+      accountExternalId: "agy-yearl",
+    });
+    const peerQ = (percent: number, ms: number): QuotaFact => ({
+      ...q("seven-day", percent, ms).fact,
+      externalId: `peer-7d:${ms}`,
+      accountExternalId: "agy-yearl",
+    });
+    store.saveIngestBatch(
+      "local",
+      {
+        batchId: "b2-peer",
+        collector: { name: "test", version: "1" },
+        accounts: [peerAccount],
+        usage: [
+          makePeerUsage(1, START_MS + 12 * HOUR),
+          makePeerUsage(2, START_MS + 24 * HOUR),
+          makePeerUsage(3, START_MS + 36 * HOUR),
+          makePeerUsage(4, START_MS + 48 * HOUR),
+          makePeerUsage(5, START_MS + 60 * HOUR),
+        ],
+        quotas: [
+          peerQ(5, START_MS + 12 * HOUR),
+          peerQ(12, START_MS + 24 * HOUR),
+          peerQ(20, START_MS + 48 * HOUR),
+          peerQ(28, START_MS + 72 * HOUR),
+        ],
+      },
+      nowIso,
+    );
+    const withPeer = liveSnapshot(store, null, 7, nowIso, "subscription");
+    const peerAcc = withPeer.accounts.find((a) => a.id === "local:agy-yearl")!;
+    const sharedAcc = withPeer.accounts.find((a) => a.id === accountId)!;
+    expect(sharedAcc.sevenDay?.estimate?.reason).toBe("eligible");
+    expect(sharedAcc.sevenDay?.estimate?.methods?.usd).toBe("plan-reference");
+    expect(sharedAcc.sevenDay?.estimate?.usd).toBe(
+      peerAcc.sevenDay?.estimate?.usd,
+    );
+    const refUsd = Number(peerAcc.sevenDay?.estimate?.usd);
+    const summaryWithPeer = buildQuotaSummary(
+      nowIso,
+      withPeer.accounts,
+      { archived: [], hidden: [], aliases: {} },
+      store.accountMembers(),
+    );
+    const sharedSum = summaryWithPeer.accounts.find((a) => a.id === accountId)!;
+    // 28% 已用 -> 剩余 72% × 参考整周金额
+    expect(Number(sharedSum.windows.sevenDay?.remaining.usd)).toBeCloseTo(
+      refUsd * 0.72,
+      2,
+    );
 
     await app.close();
     store.close();

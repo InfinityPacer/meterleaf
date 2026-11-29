@@ -30,7 +30,7 @@ CSS 变量或 Tailwind 的令牌类（`bg-background`、`text-muted-foreground`�
 | `track`                                               | `#e8e9ed` / `#26262c`                                                             | 额度进度条与构成条底槽                                           |
 | `accent` / `accent-ink`                               | 翠绿 `#0b7a4a` `#ffffff` / `#3ccb8a` `#07130d`                                    | 进度、选中、焦点环、主要状态，`accent-ink` 是强调色实底上的文字  |
 | `accent-soft` / `accent-line`                         | 强调色 8% / 12% 与 28% / 34%                                                      | 选中弱底与二档套餐徽标描边                                       |
-| `warn` / `danger`                                     | `#c2410c` `#c8323f` / `#f08a5d` `#f2798a`                                         | 环比升高提示、失败与破坏性操作                                   |
+| `warn` / `danger`                                     | `#c2410c` `#c8323f` / `#f08a5d` `#f2798a`                                         | 环比升高提示、额度预计耗尽提示、失败与破坏性操作                 |
 | `quota-warn` / `quota-alert`                          | 琥珀 `#d97706` 红 `#dc2626` / `#f59e0b` `#ef4444`                                 | 额度进度条随用量变色的终点，两种主题色相一致                     |
 | `radius-xs` / `radius-sm` / `radius-md` / `radius-lg` | `6px` / `8px` / `12px` / `16px`                                                   | 徽标与内滑块、按钮与筛选控件、桌面面板卡片与菜单弹层、移动端卡片 |
 | `shadow-card`                                         | 浅色细微接触投影 / 深色顶边 3% 高光内描边                                         | 所有桌面与移动端主卡片统一层次                                   |
@@ -68,7 +68,8 @@ CSS 变量或 Tailwind 的令牌类（`bg-background`、`text-muted-foreground`�
   `App.tsx` 中的 `QuotaBar` 展示更完整的估算依据。在移动端或窄容器下，`QuotaWindow` 纵向排布（名称、
   已用比例与命中率、重置时间，下方是进度条和本期花费，窗口间用细线分隔）；在桌面宽容器（`@container
 (min-width: 460px)`）下改为 4 列横向网格（名称与重置、进度条、比例与命中率、费用与用量），并取消
-  窗口间顶部分隔线。有两个额度池的账户（Antigravity 的 Gemini 与 Claude）在同一张卡片里按池列出，
+  窗口间顶部分隔线。存在用量节奏预测时，预测结论以 12px `muted`（预计耗尽时用 `warn`）放在进度条正下方，
+  与重置时间同一基线，比例列固定首行与进度条对齐。有两个额度池的账户（Antigravity 的 Gemini 与 Claude）在同一张卡片里按池列出，
   窗口名前加池名，不拆成两张卡片。
 - 额度进度条整条只用一个颜色，随用量连续变化，30% 以内为强调色，到 65% 渐变为 `quota-warn`，到 100%
   渐变为 `quota-alert`，用满时已用比例标红。
