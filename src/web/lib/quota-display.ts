@@ -489,14 +489,15 @@ function formatHalfStep(value: number) {
 export interface QuotaForecastDisplay {
   /** 窗口进度条下方展示的简短预测文案。 */
   text: string;
-  tone: "depleting" | "surplus";
+  /** urgent 为临近撞墙（7d <=12h 或 5h <=1h），其余保持灰阶不抢视觉。 */
+  tone: "urgent" | "depleting" | "surplus";
   title: string;
 }
 
 export interface QuotaForecastDetailParts {
   /** 详情抽屉首行结论（含独享号折合剩余额度说明）。 */
   headline: string;
-  tone: "depleting" | "surplus";
+  tone: "urgent" | "depleting" | "surplus";
   /** 详情抽屉次行速率项，每项整体不折行，避免切断数值与单位。 */
   rates: string[];
 }
@@ -538,9 +539,10 @@ export function quotaForecastSummary(
           ? `预计约 ${formatHalfStep(hours / 24)} 天后用完`
           : `预计 ${day} 用完`;
     }
+    const urgent = hours !== null && (shortWindow ? hours <= 1 : hours <= 12);
     return {
       text,
-      tone: "depleting",
+      tone: urgent ? "urgent" : "depleting",
       title: `预计 ${exact} 用完 · ${basis}`,
     };
   }

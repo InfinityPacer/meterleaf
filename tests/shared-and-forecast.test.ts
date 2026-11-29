@@ -93,10 +93,47 @@ describe("quota pacing forecast (blended 48h)", () => {
     expect(hoursLeft).toBeLessThan(7.5);
 
     const summary = quotaForecastSummary(view, new Date(nowMs).toISOString());
-    expect(summary?.tone).toBe("depleting");
+    expect(summary?.tone).toBe("urgent");
     expect(summary?.text).toMatch(/^预计约 \d+(?:\.\d+)? 小时后用完$/);
     const detail = quotaForecastDetail(view, new Date(nowMs).toISOString());
     expect(detail).toContain("近 48h");
+  });
+
+  test("suppresses forecast when an account pool has been idle (7d >=48h or 5h >=1h without increase)", () => {
+    // 7d 窗口两天前用到 80%，近 48h 一直停在 80%（没在用）-> 不误报预测
+    const idle7d = quotaView(
+      [
+        q("seven-day-3p", 40, START_MS + 12 * HOUR),
+        q("seven-day-3p", 80, START_MS + 1 * DAY),
+        q("seven-day-3p", 80, START_MS + 3 * DAY),
+      ],
+      [],
+      new Date(START_MS + 3 * DAY).toISOString(),
+    )!;
+    expect(idle7d.forecast).toBeNull();
+
+    // 5h 窗口前半小时用到 60%，之后连续 1.5 小时无增长（已停用）-> 不误报耗尽
+    const idle5h = quotaView(
+      [
+        q(
+          "five-hour",
+          60,
+          START_MS + 0.5 * HOUR,
+          new Date(START_MS + 5 * HOUR).toISOString(),
+          300,
+        ),
+        q(
+          "five-hour",
+          60,
+          START_MS + 2 * HOUR,
+          new Date(START_MS + 5 * HOUR).toISOString(),
+          300,
+        ),
+      ],
+      [],
+      new Date(START_MS + 2 * HOUR).toISOString(),
+    )!;
+    expect(idle5h.forecast).toBeNull();
   });
 
   test("falls back to cycle rate before 24h and respects cold-start guardrails", () => {
@@ -172,6 +209,7 @@ describe("quota pacing forecast (blended 48h)", () => {
       multiDay,
       new Date(START_MS + 3 * DAY).toISOString(),
     );
+    expect(multiDaySummary?.tone).toBe("depleting");
     expect(multiDaySummary?.text).toMatch(/^预计约 \d+(?:\.\d+)? 天后用完$/);
   });
 });

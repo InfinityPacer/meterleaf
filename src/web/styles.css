@@ -73,6 +73,8 @@
   /* 额度进度条随用量变色的终点，浅色与深色下保持同一色相、只调明度：琥珀表示用量渐紧，红色表示用满。 */
   --quota-warn: #d97706;
   --quota-alert: #dc2626;
+  /* 预测临近耗尽（7d <=12h 或 5h <=1h）使用的暖琥珀提醒色，与进度条中段同色相而不发红。 */
+  --forecast-urgent: #b45309;
   color-scheme: light;
   color: var(--ink);
   background: var(--surface);
@@ -92,6 +94,7 @@
   --track: #26262c;
   --warn: #f08a5d;
   --danger: #f2798a;
+  --forecast-urgent: #f59e0b;
   --control-line: #383842;
   --shadow-card: inset 0 1px 0 rgb(255 255 255 / 3%);
   --shadow-control:
@@ -1639,8 +1642,8 @@ footer > span {
   align-items: flex-end;
   gap: 2px;
 }
-.detail-forecast-headline[data-tone="depleting"] {
-  color: var(--warn);
+.detail-forecast-headline[data-tone="urgent"] {
+  color: var(--forecast-urgent);
 }
 .detail-forecast-basis {
   display: flex;

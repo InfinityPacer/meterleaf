@@ -130,6 +130,7 @@ const FORECAST_MIN_ELAPSED_MS = 12 * 60 * 60 * 1000;
 const FORECAST_FAST_ELAPSED_MS = 4 * 60 * 60 * 1000;
 const FORECAST_5H_MIN_ELAPSED_MS = 20 * 60 * 1000;
 const FORECAST_5H_FAST_ELAPSED_MS = 5 * 60 * 1000;
+const FORECAST_5H_IDLE_MS = 60 * 60 * 1000;
 const FORECAST_SHORT_WINDOWS = new Set<QuotaFact["window"]>([
   "five-hour",
   "five-hour-3p",
@@ -194,6 +195,19 @@ function computeQuotaForecast(
       (elapsedMs >= FORECAST_FAST_ELAPSED_MS && deltaPercent >= 15);
   if (!enoughSample) return null;
 
+  // 停用静默：找到百分比最后一次上涨的时刻，7d/月度连续 48h 无增长或 5h 连续 1h 无增长时不再预测。
+  let lastProgressMs: number | null = null;
+  for (const obs of observations) {
+    if (obs.percent >= displayPercent) {
+      const at = Date.parse(obs.sampledAt);
+      if (Number.isFinite(at)) lastProgressMs = at;
+      break;
+    }
+  }
+  const idleLimitMs = isShort ? FORECAST_5H_IDLE_MS : FORECAST_RECENT_WINDOW_MS;
+  if (lastProgressMs !== null && clampedEval - lastProgressMs >= idleLimitMs)
+    return null;
+
   const cycleRatePerDay = deltaPercent / (elapsedMs / FORECAST_DAY_MS);
   let recent48hRatePerDay: number | null = null;
   if (!isShort && elapsedMs >= FORECAST_DAY_MS && observations.length >= 2) {
@@ -222,6 +236,7 @@ function computeQuotaForecast(
       }
     }
   }
+  if (!isShort && recent48hRatePerDay === 0) return null;
 
   const method: QuotaForecast["method"] =
     recent48hRatePerDay !== null ? "blended-48h" : "cycle";
