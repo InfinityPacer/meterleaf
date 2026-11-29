@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, Users } from "lucide-react";
 import type { ReactNode } from "react";
 import { accountInitial } from "../lib/account-aliases";
 import { groupAccountsByPlatform } from "../lib/account-groups";
@@ -273,17 +273,18 @@ export function MobileHome({
             </span>
             <span className="mobile-home-account-name">
               <strong title={account.name}>{account.name}</strong>
+              {account.shared && (
+                <span
+                  className="account-shared-icon"
+                  title="共享账户 · 含未采集的外部消费，不推算整周期美元金额"
+                  aria-label="共享账户"
+                >
+                  <Users size={13} strokeWidth={1.85} aria-hidden="true" />
+                </span>
+              )}
               {plan && (
                 <span className="plan-chip" data-tier={plan.tier ?? undefined}>
                   {plan.label}
-                </span>
-              )}
-              {account.shared && (
-                <span
-                  className="account-shared-chip"
-                  title="共享账户含未采集的外部消费，不推算整周期美元金额"
-                >
-                  共享
                 </span>
               )}
             </span>
