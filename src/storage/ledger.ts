@@ -708,6 +708,42 @@ export class LedgerStore {
     return this.getState<number>("local:account-merge-version") ?? 0;
   }
 
+  /** 本地套餐指定或共享标记变化时递增，用于即时失效 ViewService 内存视图缓存而不重建报表索引。 */
+  accountDisplayVersion(): number {
+    return this.getState<number>("local:account-display-version") ?? 0;
+  }
+
+  private bumpAccountDisplayVersion() {
+    this.setState(
+      "local:account-display-version",
+      this.accountDisplayVersion() + 1,
+    );
+  }
+
+  /** 本地标记为共享的账户列表（含未采集的外部消费，停用整周期美元外推）。 */
+  sharedAccounts(): string[] {
+    return this.getState<string[]>("local:shared-accounts") ?? [];
+  }
+
+  setAccountShared(id: string, shared: boolean): string[] {
+    return this.db.transaction(() => {
+      const previous = this.sharedAccounts();
+      const ids = new Set(previous);
+      if (shared) ids.add(id);
+      else ids.delete(id);
+      const result = [...ids];
+      const changed =
+        result.length !== previous.length ||
+        result.some((item, index) => item !== previous[index]);
+      if (changed) {
+        this.setState("local:shared-accounts", result);
+        this.bumpAccountDisplayVersion();
+        this.bumpRevision();
+      }
+      return result;
+    })();
+  }
+
   /** 报表账户 id 到合并进它的全部来源账户，含自身；与报表使用同一套合并解析。 */
   accountMembers(): Record<string, string[]> {
     const accounts = this.sourceAccounts();
@@ -825,6 +861,7 @@ export class LedgerStore {
       else plans[id] = plan;
       if (previous[id] !== plans[id]) {
         this.setState("local:account-plans", plans);
+        this.bumpAccountDisplayVersion();
         this.bumpRevision();
       }
       return plans;

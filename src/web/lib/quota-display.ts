@@ -347,6 +347,7 @@ export function accountQuotaWindows(
     account,
     asOf,
     prioritizeExhaustedWeek,
+    true,
   ).map((selection) => ({
     ...selection,
     label: `Gemini ${selection.label}`,
@@ -459,11 +460,133 @@ export function quotaFillStyle(percent: number | null): CSSProperties {
   return style as CSSProperties;
 }
 
+const FORECAST_TIME_ZONE = "Asia/Shanghai";
+const forecastDateFormatter = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: FORECAST_TIME_ZONE,
+  month: "2-digit",
+  day: "2-digit",
+});
+const forecastDateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: FORECAST_TIME_ZONE,
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+function formatRate(value: number) {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+export interface QuotaForecastDisplay {
+  /** 窗口内与桌面列表使用的简短预测文案。 */
+  text: string;
+  /** 桌面共享账户右侧栏使用的紧凑主文案。 */
+  compactText: string;
+  tone: "depleting" | "surplus";
+  title: string;
+}
+
+/** 将周/月窗口的用量节奏预测格式化为简短文案与提示；非活动窗口或无预测时返回 null。 */
+export function quotaForecastSummary(
+  window: AccountWindow | null | undefined,
+  asOf: string,
+): QuotaForecastDisplay | null {
+  if (!window || quotaState(window, asOf) !== "active") return null;
+  const forecast = window.forecast;
+  if (!forecast) return null;
+  const basis =
+    forecast.method === "blended-48h" && forecast.recent48hRatePerDay !== null
+      ? `按本周期 ${formatRate(forecast.cycleRatePerDay)}%/天 与近 48h ${formatRate(forecast.recent48hRatePerDay)}%/天 混合推算`
+      : `按本周期均速 ${formatRate(forecast.cycleRatePerDay)}%/天 推算`;
+  if (forecast.status === "depleting" && forecast.depletesAt) {
+    const asOfMs = Date.parse(asOf);
+    const depletesMs = Date.parse(forecast.depletesAt);
+    if (!Number.isFinite(depletesMs)) return null;
+    const hours = Number.isFinite(asOfMs)
+      ? Math.max(0, (depletesMs - asOfMs) / 3_600_000)
+      : null;
+    const exact = forecastDateTimeFormatter.format(new Date(depletesMs));
+    let text: string;
+    let compactText: string;
+    if (hours !== null && hours < 1) {
+      text = "预计不足 1 小时用完";
+      compactText = "不足 1h 用完";
+    } else if (hours !== null && hours < 48) {
+      const rounded = Math.max(1, Math.round(hours));
+      text = `预计约 ${rounded} 小时后用完`;
+      compactText = `约 ${rounded}h 后用完`;
+    } else {
+      const day = forecastDateFormatter.format(new Date(depletesMs));
+      text = `预计 ${day} 用完`;
+      compactText = `${day} 用完`;
+    }
+    return {
+      text,
+      compactText,
+      tone: "depleting",
+      title: `预计 ${exact} 用完 · ${basis}`,
+    };
+  }
+  const remainPct = Math.max(
+    0,
+    Math.min(100, Math.round(forecast.projectedRemainingPercent)),
+  );
+  return {
+    text: `重置前预计余 ${remainPct}%`,
+    compactText: `预计余 ${remainPct}%`,
+    tone: "surplus",
+    title: `按当前节奏重置前预计余 ${remainPct}% · ${basis}`,
+  };
+}
+
+/** 账户详情抽屉里的完整节奏预测说明（含本周期均速、近 48h 速率以及独享号的折合余量金额）。 */
+export function quotaForecastDetail(
+  window: AccountWindow | null | undefined,
+  asOf: string,
+): string | null {
+  const summary = quotaForecastSummary(window, asOf);
+  const forecast = window?.forecast;
+  if (!summary || !window || !forecast) return null;
+  const parts: string[] = [summary.text];
+  if (
+    forecast.status === "surplus" &&
+    window.estimate?.reason === "eligible" &&
+    window.estimate.usd !== null &&
+    window.periodUsd !== null &&
+    window.periodUsd !== undefined &&
+    window.percent !== null &&
+    window.percent < 100
+  ) {
+    const estUsd = numericAmount(window.estimate.usd);
+    const spentUsd = numericAmount(window.periodUsd);
+    const currentRemainingPct = 100 - window.percent;
+    if (estUsd !== null && spentUsd !== null && currentRemainingPct > 0) {
+      const leftoverUsd =
+        Math.max(estUsd - spentUsd, 0) *
+        (forecast.projectedRemainingPercent / currentRemainingPct);
+      if (leftoverUsd > 0) parts.push(`约 ${amount(leftoverUsd, "usd")}`);
+    }
+  }
+  const rates =
+    forecast.recent48hRatePerDay !== null
+      ? `本周期 ${formatRate(forecast.cycleRatePerDay)}%/天 · 近 48h ${formatRate(forecast.recent48hRatePerDay)}%/天`
+      : `本周期 ${formatRate(forecast.cycleRatePerDay)}%/天`;
+  return `${parts.join("，")}（${rates}）`;
+}
+
 /** 估算依据跟随金额展示，历史与早期粗估不冒充本周期充分观测。 */
 export function estimateDescription(
   window: AccountWindow | null,
   unit: "usd" | "credits" = "usd",
+  shared = false,
 ) {
+  if (window?.estimate?.reason === "disabled") {
+    return shared
+      ? "共享账户含未采集的外部消费，不推算整周期金额"
+      : "该窗口不按比例外推整周期金额";
+  }
   switch (window?.estimate?.methods?.[unit]) {
     case "rough":
       return "粗估值，按本周期已观测消费与比例加权推算，早期波动较大";

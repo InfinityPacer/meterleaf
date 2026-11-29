@@ -6,6 +6,7 @@ import {
   estimateDescription,
   formatCreditsBalance,
   quotaFillStyle,
+  quotaForecastSummary,
   quotaLabel,
   quotaPercent,
   quotaPeriodKnown,
@@ -161,6 +162,7 @@ export function QuotaWindow({
       ? window.periodCacheRate
       : null;
 
+  const forecast = quotaForecastSummary(window, asOf);
   return (
     <span
       className="quota-window"
@@ -195,6 +197,15 @@ export function QuotaWindow({
       >
         <span style={quotaFillStyle(percent)} />
       </span>
+      {forecast && (
+        <span
+          className="quota-window-forecast"
+          data-tone={forecast.tone}
+          title={forecast.title}
+        >
+          {forecast.text}
+        </span>
+      )}
       <span className="quota-window-foot">
         {/* 周额度的整周预估紧跟已用费用，与右侧 Tokens、请求数同一行。 */}
         <span className="quota-window-amount">

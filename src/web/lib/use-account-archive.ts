@@ -7,6 +7,8 @@ interface ArchiveState {
   aliases: Record<string, string>;
   /** 账户 ID 到用户指定的套餐；旧版服务端没有该字段。 */
   plans?: Record<string, string>;
+  /** 本地标记为共享的账户 ID 列表；旧版服务端没有该字段。 */
+  shared?: string[];
   writable: boolean;
 }
 const key = ["account-archive"];
@@ -19,7 +21,13 @@ export function useAccountArchive() {
     queryFn: async () => {
       // 演示账本不对应服务端账户，保留只读菜单而不读取真实账户偏好。
       if (import.meta.env.VITE_METERLEAF_DEMO === "true")
-        return { archived: [], hidden: [], aliases: {}, writable: false };
+        return {
+          archived: [],
+          hidden: [],
+          aliases: {},
+          shared: [],
+          writable: false,
+        };
       const response = await fetch("/api/accounts/archive");
       if (!response.ok) throw new Error("账户归档状态读取失败");
       return response.json();
@@ -32,7 +40,8 @@ export function useAccountArchive() {
         | { id: string; archived: boolean }
         | { id: string; hidden: true }
         | { id: string; alias: string | null }
-        | { id: string; plan: string | null },
+        | { id: string; plan: string | null }
+        | { id: string; shared: boolean },
     ) => {
       const response = await fetch("/api/accounts/archive", {
         method: "PUT",
@@ -44,8 +53,8 @@ export function useAccountArchive() {
     },
     onSuccess: (state, value) => {
       client.setQueryData(key, state);
-      // 套餐会改变报表里的徽标和额度预估依据，立即重新读取，不等下一次版本轮询。
-      if ("plan" in value)
+      // 套餐与共享标记会改变报表里的徽标、估值与额度摘要，立即重新读取，不等下一次版本轮询。
+      if ("plan" in value || "shared" in value)
         void client.invalidateQueries({ queryKey: ["ledger"] });
     },
   });

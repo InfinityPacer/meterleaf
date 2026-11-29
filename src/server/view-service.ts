@@ -200,6 +200,7 @@ function expireWindow(window: AccountWindow | null, now: number) {
     periodTokens: null,
     periodCacheRate: null,
     estimate,
+    forecast: null,
     ...(typeof window === "object" && "startsAt" in window
       ? { startsAt: null }
       : {}),

@@ -60,6 +60,8 @@ export interface AccountWindow {
   /** 当前额度周期的缓存命中率（百分比），口径与报表汇总的命中率一致。 */
   periodCacheRate?: number | null;
   estimate?: import("../domain/quota").QuotaView["estimate"];
+  /** 周/月规划窗口的用量节奏预测（按本周期均速与近 48 小时速率混合推算）。 */
+  forecast?: import("../domain/quota").QuotaForecast | null;
 }
 
 /** 上游账户额外 Credits 余额快照（例如 Codex 订阅额度用尽后可继续扣减的余额）。 */
@@ -93,6 +95,8 @@ export interface LedgerAccount {
   monthly?: AccountWindow | null;
   /** 上游账户额外 Credits 余额（例如 Codex）；上游未上报或未启用时缺省。 */
   credits?: AccountCredits | null;
+  /** 本地标记为共享账户：存在未采集的外部设备消费，不按本机消费外推整周期美元金额。 */
+  shared?: boolean;
   /** 全历史账户用量，不受报表筛选影响；缺失表示该来源尚未提供累计汇总。 */
   lifetime?: AccountLifetime;
 }

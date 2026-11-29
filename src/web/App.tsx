@@ -39,6 +39,7 @@ import {
   Menu,
   RefreshCw,
   Search,
+  Users,
   Wallet,
   X,
   Zap,
@@ -75,6 +76,8 @@ import {
   formatCreditsBalance,
   hasAccountCredits,
   quotaFillStyle,
+  quotaForecastDetail,
+  quotaForecastSummary,
   quotaLabel,
   quotaPercent,
   quotaState,
@@ -459,6 +462,14 @@ function AccountRow({
                 {plan.label}
               </span>
             )}
+            {account.shared && (
+              <span
+                className="account-shared-chip"
+                title="共享账户含未采集的外部消费，不推算整周期美元金额"
+              >
+                共享
+              </span>
+            )}
             {!(plan && account.kind === "subscription") && (
               <span>{accountKind}</span>
             )}
@@ -493,23 +504,51 @@ function AccountRow({
               </span>
             )}
           </span>
-          {!compactUsage && windows.length > 0 && (
-            <span className="account-capacity">
-              {/* 两个额度池的账户这里只放 Gemini 池的预估，Claude 池的预估在详情里。 */}
-              <small>
-                {hasThirdPartyPool(account) ? "Gemini 7d 预估" : "7d 预估"}
-              </small>
-              <AccountTrend
-                accountId={account.id}
-                load={readAccountTrend}
-                variant="line"
-                hideCaption
-              />
-              <strong title={estimateDescription(account.sevenDay)}>
-                {estimateAmount(account.sevenDay, "usd", asOf)}
-              </strong>
-            </span>
-          )}
+          {!compactUsage &&
+            windows.length > 0 &&
+            (() => {
+              const primaryForecast = quotaForecastSummary(
+                account.sevenDay,
+                asOf,
+              );
+              const sharedCapacity = Boolean(account.shared);
+              return (
+                <span className="account-capacity">
+                  {/* 两个额度池的账户这里只放 Gemini 池的预估，Claude 池的预估在详情里。 */}
+                  <small>
+                    {sharedCapacity
+                      ? hasThirdPartyPool(account)
+                        ? "Gemini 7d · 共享"
+                        : "7d · 共享"
+                      : hasThirdPartyPool(account)
+                        ? "Gemini 7d 预估"
+                        : "7d 预估"}
+                  </small>
+                  <AccountTrend
+                    accountId={account.id}
+                    load={readAccountTrend}
+                    variant="line"
+                    hideCaption
+                  />
+                  {sharedCapacity ? (
+                    <strong
+                      data-tone={primaryForecast?.tone}
+                      data-muted={!primaryForecast || undefined}
+                      title={
+                        primaryForecast?.title ??
+                        estimateDescription(account.sevenDay, "usd", true)
+                      }
+                    >
+                      {primaryForecast?.compactText ?? "不推算金额"}
+                    </strong>
+                  ) : (
+                    <strong title={estimateDescription(account.sevenDay)}>
+                      {estimateAmount(account.sevenDay, "usd", asOf)}
+                    </strong>
+                  )}
+                </span>
+              );
+            })()}
         </>
       ) : (
         <span className="account-no-quota">
@@ -1065,6 +1104,7 @@ export function App() {
   }, [lifetimeStart, ledgerStart, setLedgerStart]);
   const hiddenIds = new Set(accountArchive.data?.hidden ?? []);
   const archivedIds = new Set(accountArchive.data?.archived ?? []);
+  const sharedIds = new Set(accountArchive.data?.shared ?? []);
   const accountList = buildAccountListState(
     quotaSnapshot?.accounts ?? [],
     accountOrder,
@@ -1215,6 +1255,28 @@ export function App() {
                       设置套餐
                     </ActionMenu.Item>
                   )}
+                {accountArchive.data?.shared && (
+                  <ActionMenu.Item
+                    className="account-menu-item"
+                    disabled={
+                      !accountArchive.data.writable ||
+                      accountArchive.mutation.isPending
+                    }
+                    onClick={() =>
+                      accountArchive.mutation.mutate({
+                        id: account.id,
+                        shared: !(
+                          sharedIds.has(account.id) || Boolean(account.shared)
+                        ),
+                      })
+                    }
+                  >
+                    <Users size={16} />
+                    {sharedIds.has(account.id) || account.shared
+                      ? "取消共享标记"
+                      : "设为共享账户"}
+                  </ActionMenu.Item>
+                )}
                 <ActionMenu.Item
                   className="account-menu-item"
                   disabled={
@@ -2471,7 +2533,12 @@ export function App() {
             </span>
             <SheetTitle>{selectedAccount?.name}</SheetTitle>
             <SheetDescription>
-              {selectedAccount && planBadge(selectedAccount)?.label}
+              {[
+                selectedAccount && planBadge(selectedAccount)?.label,
+                selectedAccount?.shared ? "共享账户" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
             </SheetDescription>
           </SheetHeader>
           {selectedAccount && snapshot && (
@@ -2562,6 +2629,20 @@ export function App() {
                     <dd>
                       {windowAmount(selectedAccount.sevenDay, "usd", quotaAsOf)}
                     </dd>
+                    {quotaForecastDetail(
+                      selectedAccount.sevenDay,
+                      quotaAsOf,
+                    ) && (
+                      <>
+                        <dt>{detailPool}7d 用量预测</dt>
+                        <dd>
+                          {quotaForecastDetail(
+                            selectedAccount.sevenDay,
+                            quotaAsOf,
+                          )}
+                        </dd>
+                      </>
+                    )}
                     {(!smallScreen ||
                       showQuotaEstimate(
                         selectedAccount.sevenDay,
@@ -2577,7 +2658,13 @@ export function App() {
                           )}
                         </dd>
                         <dt>{detailPool}7d 费用预估依据</dt>
-                        <dd>{estimateDescription(selectedAccount.sevenDay)}</dd>
+                        <dd>
+                          {estimateDescription(
+                            selectedAccount.sevenDay,
+                            "usd",
+                            Boolean(selectedAccount.shared),
+                          )}
+                        </dd>
                       </>
                     )}
                     {/* Claude 池与 Gemini 池的行同序：重置、5h 费用、7d 费用与预估。 */}
@@ -2633,10 +2720,26 @@ export function App() {
                               quotaAsOf,
                             )}
                           </dd>
+                          {quotaForecastDetail(
+                            selectedAccount.sevenDayThirdParty,
+                            quotaAsOf,
+                          ) && (
+                            <>
+                              <dt>Claude 7d 用量预测</dt>
+                              <dd>
+                                {quotaForecastDetail(
+                                  selectedAccount.sevenDayThirdParty,
+                                  quotaAsOf,
+                                )}
+                              </dd>
+                            </>
+                          )}
                           <dt>Claude 7d 预估费用</dt>
                           <dd
                             title={estimateDescription(
                               selectedAccount.sevenDayThirdParty,
+                              "usd",
+                              Boolean(selectedAccount.shared),
                             )}
                           >
                             {estimateAmount(
@@ -2676,10 +2779,26 @@ export function App() {
                               quotaAsOf,
                             )}
                           </dd>
+                          {quotaForecastDetail(
+                            selectedAccount.sevenDayFable,
+                            quotaAsOf,
+                          ) && (
+                            <>
+                              <dt>Fable 用量预测</dt>
+                              <dd>
+                                {quotaForecastDetail(
+                                  selectedAccount.sevenDayFable,
+                                  quotaAsOf,
+                                )}
+                              </dd>
+                            </>
+                          )}
                           <dt>Fable 预估费用</dt>
                           <dd
                             title={estimateDescription(
                               selectedAccount.sevenDayFable,
+                              "usd",
+                              Boolean(selectedAccount.shared),
                             )}
                           >
                             {estimateAmount(
@@ -2723,12 +2842,33 @@ export function App() {
                               quotaAsOf,
                             )}
                           </dd>
+                          {quotaForecastDetail(
+                            selectedAccount.monthly,
+                            quotaAsOf,
+                          ) && (
+                            <>
+                              <dt>
+                                {monthlyQuotaLabel(selectedAccount.platform)}{" "}
+                                用量预测
+                              </dt>
+                              <dd>
+                                {quotaForecastDetail(
+                                  selectedAccount.monthly,
+                                  quotaAsOf,
+                                )}
+                              </dd>
+                            </>
+                          )}
                           <dt>
                             {monthlyQuotaLabel(selectedAccount.platform)}{" "}
                             预估费用
                           </dt>
                           <dd
-                            title={estimateDescription(selectedAccount.monthly)}
+                            title={estimateDescription(
+                              selectedAccount.monthly,
+                              "usd",
+                              Boolean(selectedAccount.shared),
+                            )}
                           >
                             {estimateAmount(
                               selectedAccount.monthly,

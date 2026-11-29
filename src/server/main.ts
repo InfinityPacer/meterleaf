@@ -130,7 +130,8 @@ async function main() {
           refreshIntervalMs: config.METERLEAF_REPORT_REFRESH_INTERVAL_MS,
           diagnostics: logger,
           getSyncStatus: sync ? sync.status.bind(sync) : undefined,
-          accountMappingVersion: () => String(store!.accountMergeVersion()),
+          accountMappingVersion: () =>
+            `${store!.accountMergeVersion()}:${store!.accountDisplayVersion()}`,
           // 游标由报表线程的两个索引共同给出，清理在这里的可写连接上执行。
           pruneUsageChangeLog: (consumedThrough) =>
             store!.pruneUsageChangeLog(consumedThrough),
@@ -155,7 +156,17 @@ async function main() {
           aliases: () => store.accountAliases(),
           setAlias: (id, alias) => store.setAccountAlias(id, alias),
           plans: () => store.accountPlans(),
-          setPlan: (id, plan) => store.setAccountPlan(id, plan),
+          setPlan: (id, plan) => {
+            const result = store.setAccountPlan(id, plan);
+            quotaSummaryRefreshedAt = 0;
+            return result;
+          },
+          shared: () => store.sharedAccounts(),
+          setShared: (id, shared) => {
+            const result = store.setAccountShared(id, shared);
+            quotaSummaryRefreshedAt = 0;
+            return result;
+          },
         }
       : undefined,
     view: reports

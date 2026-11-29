@@ -34,6 +34,23 @@
   color: var(--accent-ink);
 }
 
+/* 共享账户标记：中性灰阶弱徽标，不抢套餐档位或警示色。 */
+.account-shared-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
 /* 名称固定单行，过长时省略，完整名称放在 title 中。 */
 .account-name-line > strong,
 .mobile-home-account-name > strong {
@@ -56,7 +73,7 @@
   min-width: 0;
   white-space: nowrap;
 }
-.account-name > small > span:not(.plan-chip) {
+.account-name > small > span:not(.plan-chip):not(.account-shared-chip) {
   overflow: hidden;
   text-overflow: ellipsis;
 }

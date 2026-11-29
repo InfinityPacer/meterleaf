@@ -163,6 +163,19 @@
     background-color 220ms var(--ease-out);
 }
 
+/* 周/月窗口的用量节奏预测：移动端紧跟进度条，桌面宽容器落在进度条下方。 */
+.quota-window-forecast {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-window-forecast[data-tone="depleting"] {
+  color: var(--warn);
+}
+
 /* 费用行固定为“左费用、右 Tokens 与请求数”；只有极窄时才整体换行，不拆开用量。 */
 .quota-window-foot {
   display: flex;

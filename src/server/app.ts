@@ -48,6 +48,9 @@ interface AppOptions {
     /** 用户指定的套餐；不支持的账本不提供。 */
     plans?(): Record<string, string>;
     setPlan?(id: string, plan: string | null): Record<string, string>;
+    /** 本地标记为共享的账户列表；不支持的账本不提供。 */
+    shared?(): string[];
+    setShared?(id: string, shared: boolean): string[];
   };
   snapshot: (
     days: number,
@@ -178,6 +181,7 @@ export function createApp({
     hidden: accountArchive?.hidden() ?? [],
     aliases: accountArchive?.aliases() ?? {},
     plans: accountArchive?.plans?.() ?? {},
+    shared: accountArchive?.shared?.() ?? [],
     writable: Boolean(accountArchive),
   });
   app.get("/api/accounts/archive", displayState);
@@ -201,6 +205,7 @@ export function createApp({
           .strict(),
         // null 恢复自动识别。
         z.object({ id, plan: z.enum(manualAccountPlans).nullable() }).strict(),
+        z.object({ id, shared: z.boolean() }).strict(),
       ])
       .safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "归档参数无效" });
@@ -209,8 +214,12 @@ export function createApp({
     const change = parsed.data;
     if ("plan" in change && !accountArchive.setPlan)
       return reply.code(503).send({ error: "当前账本不支持指定套餐" });
+    if ("shared" in change && !accountArchive.setShared)
+      return reply.code(503).send({ error: "当前账本不支持共享账户标记" });
     if ("hidden" in change) accountArchive.hide(change.id);
     else if ("plan" in change) accountArchive.setPlan!(change.id, change.plan);
+    else if ("shared" in change)
+      accountArchive.setShared!(change.id, change.shared);
     else if ("alias" in change)
       accountArchive.setAlias(change.id, change.alias ?? null);
     else accountArchive.write(change.id, change.archived);
@@ -222,13 +231,17 @@ export function createApp({
             ? change.plan
               ? "set-plan"
               : "reset-plan"
-            : "alias" in change
-              ? change.alias
-                ? "rename"
-                : "reset-name"
-              : change.archived
-                ? "archive"
-                : "restore",
+            : "shared" in change
+              ? change.shared
+                ? "mark-shared"
+                : "unmark-shared"
+              : "alias" in change
+                ? change.alias
+                  ? "rename"
+                  : "reset-name"
+                : change.archived
+                  ? "archive"
+                  : "restore",
     });
     return displayState();
   });

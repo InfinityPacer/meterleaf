@@ -273,6 +273,7 @@ test("cached report inputs produce the same views as fresh reads at every time",
         ).toEqual({
           accounts: ledger.reader.accounts(),
           merges: ledger.reader.accountMerges(),
+          shared: ledger.reader.sharedAccounts(),
           quotas: ledger.reader.reportQuotas(iso(now)),
         });
       }
@@ -300,6 +301,7 @@ test("every write that changes report inputs invalidates the cache", async () =>
     ledger.reader.db.transaction(() => ({
       accounts: ledger.reader.accounts(),
       merges: ledger.reader.accountMerges(),
+      shared: ledger.reader.sharedAccounts(),
       quotas: ledger.reader.reportQuotas(now),
     }))();
   const batch = (
@@ -409,6 +411,10 @@ test("every write that changes report inputs invalidates the cache", async () =>
     [
       "manual plan",
       () => ledger.writer.setAccountPlan(`${SOURCE}:claude-a`, "max-5x"),
+    ],
+    [
+      "shared account",
+      () => ledger.writer.setAccountShared(`${SOURCE}:claude-a`, true),
     ],
     [
       "account snapshot removal",

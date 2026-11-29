@@ -13,6 +13,23 @@ import type { AccountCredits } from "../shared/report";
 export type QuotaEstimateMethod =
   "segments" | "blended" | "previous-period" | "rough";
 
+/** 按当前周期均速与近 48 小时速率混合推算的余量与耗尽预测（仅覆盖周/月规划窗口）。 */
+export interface QuotaForecast {
+  status: "depleting" | "surplus";
+  /** 预计在重置前用尽时的 ISO 时刻；预计重置前用不完时为 null。 */
+  depletesAt: string | null;
+  /** 预计重置时刻剩余百分点（0..100，保留 1 位小数）；提前用尽时为 0。 */
+  projectedRemainingPercent: number;
+  /** 本次预测采用的有效速率（百分点/天）。 */
+  effectiveRatePerDay: number;
+  /** 本周期累计均速（百分点/天）。 */
+  cycleRatePerDay: number;
+  /** 近 48 小时消耗速率（百分点/天）；样本跨度不足时为 null。 */
+  recent48hRatePerDay: number | null;
+  /** blended-48h 表示周期均速与近 48h 速率各占 50%，cycle 表示仅用本周期均速。 */
+  method: "blended-48h" | "cycle";
+}
+
 export interface PricedUsage {
   fact: UsageFact;
   valuation: Valuation;
@@ -98,7 +115,148 @@ export interface QuotaView {
       | "window-unknown"
       | "expired"
       | "percent-unavailable"
-      | "unpriced";
+      | "unpriced"
+      | "disabled";
+  };
+  /** 周/月规划窗口的用量节奏预测；5h 窗口、已满/已过期或观测尚少时为 null。 */
+  forecast?: QuotaForecast | null;
+}
+
+const FORECAST_DAY_MS = 24 * 60 * 60 * 1000;
+const FORECAST_RECENT_WINDOW_MS = 48 * 60 * 60 * 1000;
+const FORECAST_RECENT_MAX_LOOKBACK_MS = 72 * 60 * 60 * 1000;
+const FORECAST_RECENT_MIN_SPAN_MS = 12 * 60 * 60 * 1000;
+const FORECAST_MIN_ELAPSED_MS = 12 * 60 * 60 * 1000;
+const FORECAST_FAST_ELAPSED_MS = 4 * 60 * 60 * 1000;
+const FORECAST_PLANNING_WINDOWS = new Set<QuotaFact["window"]>([
+  "seven-day",
+  "seven-day-fable",
+  "seven-day-3p",
+  "monthly",
+]);
+
+function roundOneDecimal(value: number) {
+  return Math.round(value * 10) / 10;
+}
+
+/**
+ * 基于上游全账号真实百分比与周期已过时间预测耗尽时刻或重置前余量。
+ * 周期均速与近 48 小时速率各取 50% 混合，兼顾稳定性与新项目负载响应；
+ * 仅依赖百分比与时间，因此对独享与共享账户同样适用。
+ */
+function computeQuotaForecast(
+  window: QuotaFact["window"],
+  displayPercent: number | null,
+  observations: readonly { percent: number; sampledAt: string }[],
+  rebased: boolean,
+  startMs: number,
+  resetMs: number,
+  evalMs: number,
+): QuotaForecast | null {
+  if (!FORECAST_PLANNING_WINDOWS.has(window)) return null;
+  if (
+    displayPercent === null ||
+    !Number.isFinite(displayPercent) ||
+    displayPercent <= 0 ||
+    displayPercent >= 100
+  )
+    return null;
+  const clampedEval = Math.min(evalMs, resetMs);
+  const remainingMs = resetMs - clampedEval;
+  if (remainingMs <= 0) return null;
+
+  let baseMs = startMs;
+  let basePercent = 0;
+  // 仅当重新起算的首点非 0% 时以首点为基准；若已清零到 0%，沿用周期起点与正常周期保持一致。
+  if (rebased && observations.length >= 2 && observations[0]!.percent > 0) {
+    const firstMs = Date.parse(observations[0]!.sampledAt);
+    if (Number.isFinite(firstMs) && firstMs < clampedEval) {
+      baseMs = firstMs;
+      basePercent = observations[0]!.percent;
+    }
+  }
+  const elapsedMs = clampedEval - baseMs;
+  const deltaPercent = displayPercent - basePercent;
+  if (elapsedMs <= 0 || deltaPercent <= 0) return null;
+  const enoughSample =
+    (elapsedMs >= FORECAST_MIN_ELAPSED_MS && deltaPercent >= 5) ||
+    (elapsedMs >= FORECAST_FAST_ELAPSED_MS && deltaPercent >= 15);
+  if (!enoughSample) return null;
+
+  const cycleRatePerDay = deltaPercent / (elapsedMs / FORECAST_DAY_MS);
+  let recent48hRatePerDay: number | null = null;
+  if (elapsedMs >= FORECAST_DAY_MS && observations.length >= 2) {
+    const targetMs = clampedEval - FORECAST_RECENT_WINDOW_MS;
+    const minLookbackMs = clampedEval - FORECAST_RECENT_MAX_LOOKBACK_MS;
+    const maxRecentMs = clampedEval - FORECAST_RECENT_MIN_SPAN_MS;
+    let atOrBefore: { at: number; percent: number } | null = null;
+    let withinWindow: { at: number; percent: number } | null = null;
+    for (const obs of observations) {
+      const at = Date.parse(obs.sampledAt);
+      if (!Number.isFinite(at) || at >= clampedEval || at < baseMs) continue;
+      if (at <= targetMs && at >= minLookbackMs) {
+        if (!atOrBefore || at > atOrBefore.at)
+          atOrBefore = { at, percent: obs.percent };
+      } else if (at > targetMs && at <= maxRecentMs) {
+        if (!withinWindow || at < withinWindow.at)
+          withinWindow = { at, percent: obs.percent };
+      }
+    }
+    const ref = atOrBefore ?? withinWindow;
+    if (ref) {
+      const spanMs = clampedEval - ref.at;
+      if (spanMs >= FORECAST_RECENT_MIN_SPAN_MS) {
+        const recentDelta = Math.max(0, displayPercent - ref.percent);
+        recent48hRatePerDay = recentDelta / (spanMs / FORECAST_DAY_MS);
+      }
+    }
+  }
+
+  const method: QuotaForecast["method"] =
+    recent48hRatePerDay !== null ? "blended-48h" : "cycle";
+  const effectiveRatePerDay =
+    recent48hRatePerDay !== null
+      ? 0.5 * cycleRatePerDay + 0.5 * recent48hRatePerDay
+      : cycleRatePerDay;
+  if (!Number.isFinite(effectiveRatePerDay) || effectiveRatePerDay <= 0)
+    return null;
+
+  const remainingPercent = Math.max(0, 100 - displayPercent);
+  const remainingDays = remainingMs / FORECAST_DAY_MS;
+  const projectedAdditional = effectiveRatePerDay * remainingDays;
+
+  if (projectedAdditional >= remainingPercent) {
+    const daysToDeplete = remainingPercent / effectiveRatePerDay;
+    const depletesAtMs = Math.min(
+      resetMs,
+      Math.round(clampedEval + daysToDeplete * FORECAST_DAY_MS),
+    );
+    return {
+      status: "depleting",
+      depletesAt: new Date(depletesAtMs).toISOString(),
+      projectedRemainingPercent: 0,
+      effectiveRatePerDay: roundOneDecimal(effectiveRatePerDay),
+      cycleRatePerDay: roundOneDecimal(cycleRatePerDay),
+      recent48hRatePerDay:
+        recent48hRatePerDay !== null
+          ? roundOneDecimal(recent48hRatePerDay)
+          : null,
+      method,
+    };
+  }
+  return {
+    status: "surplus",
+    depletesAt: null,
+    projectedRemainingPercent: roundOneDecimal(
+      Math.max(0, remainingPercent - projectedAdditional),
+    ),
+    effectiveRatePerDay: roundOneDecimal(effectiveRatePerDay),
+    cycleRatePerDay: roundOneDecimal(cycleRatePerDay),
+    recent48hRatePerDay:
+      recent48hRatePerDay !== null
+        ? roundOneDecimal(recent48hRatePerDay)
+        : null,
+    method,
   };
 }
 
@@ -374,15 +532,28 @@ export function quotaView(
     };
   };
   // 展示的百分比同样忽略过时回落，避免进度在相邻两个值之间来回跳。
+  const currentCycleReadings =
+    known && !expired ? cycleReadings(reset, sampled) : null;
   const displayPercent =
     known &&
     !expired &&
     fact.percent !== null &&
     fact.percent >= 0 &&
     !options.allowPercentDrop
-      ? (cycleReadings(reset, sampled).observations.at(-1)?.percent ??
-        fact.percent)
+      ? (currentCycleReadings?.observations.at(-1)?.percent ?? fact.percent)
       : fact.percent;
+  const forecast =
+    known && !expired && currentCycleReadings
+      ? computeQuotaForecast(
+          fact.window,
+          displayPercent,
+          currentCycleReadings.observations,
+          currentCycleReadings.rebased,
+          start,
+          reset,
+          Math.max(sampled, time),
+        )
+      : null;
   const result: QuotaView = {
     window: fact.window,
     percent: expired ? 0 : displayPercent,
@@ -403,14 +574,16 @@ export function quotaView(
       usd: null,
       credits: null,
       deltaPercent: null,
-      // 停用估值的窗口（Command Code）不会给出估值，周期未知也报 percent-unavailable，
-      // 不让页面误以为补上周期就能估算；已过期仍报 expired。
+      // 停用估值的窗口（如共享账户、Command Code 账单周期）显式标为 disabled，已过期仍报 expired。
       reason: expired
         ? "expired"
-        : !known && !options.disableEstimate
-          ? "window-unknown"
-          : "percent-unavailable",
+        : options.disableEstimate
+          ? "disabled"
+          : !known
+            ? "window-unknown"
+            : "percent-unavailable",
     },
+    forecast,
   };
   if (
     !known ||

@@ -37,12 +37,13 @@ export function readReportView(
   // 两个口径在同一事务内读取相同的账户与近期额度历史，只读一次；窗口汇总同理。
   // 账本版本未变的连续查询沿用上次读取的输入与固定窗口汇总。
   const sumWindow = projection.index.windowReader();
-  const { accounts, quotas, merges } = inputs.read(now);
+  const { accounts, quotas, merges, shared } = inputs.read(now);
   const ledger = {
     book: store.book,
     accounts: () => accounts,
     quotas: () => quotas,
     accountMerges: () => merges,
+    sharedAccounts: () => shared,
   };
   const sync = request.sync ? { status: () => request.sync! } : null;
   const snapshots = {
