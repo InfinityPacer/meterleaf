@@ -293,8 +293,7 @@ describe("shared accounts & dual-pool unopened display", () => {
     expect(sumAcc.windows.sevenDay?.percent).toBe(28);
     expect(sumAcc.windows.sevenDay?.remaining.usd).toBeNull();
 
-    // 新增同平台、同套餐（google / ultra-20x）的独享账号后，共享账号自动参考独享整周估算，
-    // 且 quota-summary 的 remaining.usd 按上游真实剩余比例（72%）折算，不因外部消费未采集而高估。
+    // 即使存在同平台同套餐独享账户，共享账户也不跨号借用美元估算，保持 honest disabled / null。
     const peerAccount: SourceAccount = {
       sourceId: "local",
       externalId: "agy-yearl",
@@ -340,12 +339,9 @@ describe("shared accounts & dual-pool unopened display", () => {
     const withPeer = liveSnapshot(store, null, 7, nowIso, "subscription");
     const peerAcc = withPeer.accounts.find((a) => a.id === "local:agy-yearl")!;
     const sharedAcc = withPeer.accounts.find((a) => a.id === accountId)!;
-    expect(sharedAcc.sevenDay?.estimate?.reason).toBe("eligible");
-    expect(sharedAcc.sevenDay?.estimate?.methods?.usd).toBe("plan-reference");
-    expect(sharedAcc.sevenDay?.estimate?.usd).toBe(
-      peerAcc.sevenDay?.estimate?.usd,
-    );
-    const refUsd = Number(peerAcc.sevenDay?.estimate?.usd);
+    expect(peerAcc.sevenDay?.estimate?.reason).toBe("eligible");
+    expect(sharedAcc.sevenDay?.estimate?.reason).toBe("disabled");
+    expect(sharedAcc.sevenDay?.estimate?.usd).toBeNull();
     const summaryWithPeer = buildQuotaSummary(
       nowIso,
       withPeer.accounts,
@@ -353,17 +349,13 @@ describe("shared accounts & dual-pool unopened display", () => {
       store.accountMembers(),
     );
     const sharedSum = summaryWithPeer.accounts.find((a) => a.id === accountId)!;
-    // 28% 已用 -> 剩余 72% × 参考整周金额
-    expect(Number(sharedSum.windows.sevenDay?.remaining.usd)).toBeCloseTo(
-      refUsd * 0.72,
-      2,
-    );
+    expect(sharedSum.windows.sevenDay?.remaining.usd).toBeNull();
 
     await app.close();
     store.close();
   });
 
-  test("dual-pool Gemini unopened 5h window renders as unopened consistently with Claude 5h", () => {
+  test("dual-pool 5h windows with 0% and no reset time unify into waiting instead of unopened", () => {
     const now = "2026-11-29T07:10:00.000Z";
     const unopened = {
       percent: 0,
@@ -394,9 +386,9 @@ describe("shared accounts & dual-pool unopened display", () => {
         Boolean(waiting),
       ]),
     ).toEqual([
-      ["fiveHour", true, false],
+      ["fiveHour", false, true],
       ["sevenDay", false, false],
-      ["fiveHourThirdParty", true, false],
+      ["fiveHourThirdParty", false, true],
       ["sevenDayThirdParty", false, false],
     ]);
   });

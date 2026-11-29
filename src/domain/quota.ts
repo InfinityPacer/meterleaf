@@ -11,7 +11,7 @@ import type { Valuation } from "./pricing";
 import type { AccountCredits } from "../shared/report";
 
 export type QuotaEstimateMethod =
-  "segments" | "blended" | "previous-period" | "rough" | "plan-reference";
+  "segments" | "blended" | "previous-period" | "rough";
 
 /** 按当前周期均速与近 48 小时速率混合推算的余量与耗尽预测（仅覆盖周/月规划窗口）。 */
 export interface QuotaForecast {

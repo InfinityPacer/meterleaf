@@ -129,7 +129,11 @@ export function visibleQuotaWindows(
       quotaPercent(window, asOf) !== null
     ) {
       windows.push({ key, label, window });
-    } else if (includeUnopened && isUnopenedQuotaWindow(window, asOf)) {
+    } else if (
+      includeUnopened &&
+      key === "sevenDay" &&
+      isUnopenedQuotaWindow(window, asOf)
+    ) {
       windows.push({ key, label, window, unopened: true });
     }
   }
@@ -138,9 +142,7 @@ export function visibleQuotaWindows(
       key === "sevenDay" && !unopened && quotaPercent(window, asOf) === 100,
   );
   if (exhaustedWeek) return prioritizeExhaustedWeek ? [exhaustedWeek] : windows;
-  const week = windows.find(
-    ({ key, unopened }) => key === "sevenDay" && !unopened,
-  );
+  const week = windows.find(({ key }) => key === "sevenDay");
   if (week && account.fiveHour && windows[0] === week)
     return [
       { key: "fiveHour", label: "5h", window: account.fiveHour, waiting: true },
@@ -568,24 +570,19 @@ export function quotaForecastDetailParts(
     forecast.status === "surplus" &&
     window.estimate?.reason === "eligible" &&
     window.estimate.usd !== null &&
+    window.periodUsd !== null &&
+    window.periodUsd !== undefined &&
     window.percent !== null &&
     window.percent < 100
   ) {
     const estUsd = numericAmount(window.estimate.usd);
-    if (estUsd !== null) {
-      let leftoverUsd: number | null = null;
-      if (window.estimate.methods?.usd === "plan-reference") {
-        leftoverUsd = estUsd * (forecast.projectedRemainingPercent / 100);
-      } else if (window.periodUsd !== null && window.periodUsd !== undefined) {
-        const spentUsd = numericAmount(window.periodUsd);
-        const currentRemainingPct = 100 - window.percent;
-        if (spentUsd !== null && currentRemainingPct > 0) {
-          leftoverUsd =
-            Math.max(estUsd - spentUsd, 0) *
-            (forecast.projectedRemainingPercent / currentRemainingPct);
-        }
-      }
-      if (leftoverUsd !== null && leftoverUsd > 0)
+    const spentUsd = numericAmount(window.periodUsd);
+    const currentRemainingPct = 100 - window.percent;
+    if (estUsd !== null && spentUsd !== null && currentRemainingPct > 0) {
+      const leftoverUsd =
+        Math.max(estUsd - spentUsd, 0) *
+        (forecast.projectedRemainingPercent / currentRemainingPct);
+      if (leftoverUsd > 0)
         parts.push(`约合 ${amount(leftoverUsd, "usd")} 额度`);
     }
   }
@@ -623,12 +620,10 @@ export function estimateDescription(
 ) {
   if (window?.estimate?.reason === "disabled") {
     return shared
-      ? "共享账户含未采集的外部消费，缺少同档独享账户参考时不推算整周期金额"
+      ? "共享账户含未采集的外部消费，不推算整周期金额"
       : "该窗口不按比例外推整周期金额";
   }
   switch (window?.estimate?.methods?.[unit]) {
-    case "plan-reference":
-      return "参考同档独享账户的整周估算，不代表本机实际消费";
     case "rough":
       return "粗估值，按本周期已观测消费与比例加权推算，早期波动较大";
     case "previous-period":

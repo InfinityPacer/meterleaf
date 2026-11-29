@@ -530,35 +530,46 @@ function AccountRow({
               </span>
             )}
           </span>
-          {!compactUsage && windows.length > 0 && (
-            <span className="account-capacity">
-              {/* 两个额度池的账户这里只放 Gemini 池的预估，Claude 池的预估在详情里。 */}
-              <small>
-                {account.sevenDay?.estimate?.methods?.usd === "plan-reference"
-                  ? hasThirdPartyPool(account)
-                    ? "Gemini 7d 参考预估"
-                    : "7d 参考预估"
-                  : hasThirdPartyPool(account)
-                    ? "Gemini 7d 预估"
-                    : "7d 预估"}
-              </small>
-              <AccountTrend
-                accountId={account.id}
-                load={readAccountTrend}
-                variant="line"
-                hideCaption
-              />
-              <strong
-                title={estimateDescription(
-                  account.sevenDay,
-                  "usd",
-                  Boolean(account.shared),
-                )}
-              >
-                {estimateAmount(account.sevenDay, "usd", asOf)}
-              </strong>
-            </span>
-          )}
+          {!compactUsage &&
+            windows.length > 0 &&
+            (() => {
+              const estText = estimateAmount(account.sevenDay, "usd", asOf);
+              const sevenPct = quotaPercent(account.sevenDay, asOf);
+              const showRemainingPct = estText === "N/A" && sevenPct !== null;
+              const remainingPct = showRemainingPct
+                ? Math.max(0, Math.round(100 - sevenPct))
+                : null;
+              const poolPrefix = hasThirdPartyPool(account) ? "Gemini " : "";
+              return (
+                <span className="account-capacity">
+                  {/* 两个额度池的账户这里只放 Gemini 池的预估，Claude 池的预估在详情里。 */}
+                  <small>
+                    {showRemainingPct
+                      ? `${poolPrefix}7d 剩余`
+                      : `${poolPrefix}7d 预估`}
+                  </small>
+                  <AccountTrend
+                    accountId={account.id}
+                    load={readAccountTrend}
+                    variant="line"
+                    hideCaption
+                  />
+                  <strong
+                    title={estimateDescription(
+                      account.sevenDay,
+                      "usd",
+                      Boolean(account.shared),
+                    )}
+                  >
+                    {showRemainingPct
+                      ? `${remainingPct}%`
+                      : estText === "N/A"
+                        ? "—"
+                        : estText}
+                  </strong>
+                </span>
+              );
+            })()}
         </>
       ) : (
         <span className="account-no-quota">
@@ -2923,14 +2934,7 @@ export function App() {
                     {selectedAccount.shared && (
                       <>
                         <dt>预估费用说明</dt>
-                        <dd>
-                          {selectedAccount.sevenDay?.estimate?.methods?.usd ===
-                            "plan-reference" ||
-                          selectedAccount.sevenDayThirdParty?.estimate?.methods
-                            ?.usd === "plan-reference"
-                            ? "共享账户参考同档独享账户整周估算，不代表本机实际消费"
-                            : "共享账户含未采集的外部消费，缺少同档独享账户参考时不推算整周期金额"}
-                        </dd>
+                        <dd>共享账户含未采集的外部消费，不推算整周期金额</dd>
                       </>
                     )}
                   </dl>

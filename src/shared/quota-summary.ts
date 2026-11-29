@@ -54,16 +54,8 @@ export interface AccountDisplayState {
 
 function remaining(window: AccountWindow, unit: "usd" | "credits") {
   const estimate = window.estimate?.[unit] ?? null;
-  if (estimate === null) return null;
-  // 共享账户按同档独享账户参考整周估算时，剩余金额必须按上游真实剩余比例折算，
-  // 不能用参考总额减去本机消费（否则漏掉外部消费会严重高估剩余金额）。
-  if (window.estimate?.methods?.[unit] === "plan-reference") {
-    if (window.state !== "active" || window.percent === null) return null;
-    const share = Decimal.max(new Decimal(100).sub(window.percent), 0).div(100);
-    return new Decimal(estimate).mul(share).toString();
-  }
   const spent = unit === "usd" ? window.periodUsd : window.periodCredits;
-  if (spent === null || spent === undefined) return null;
+  if (estimate === null || spent === null || spent === undefined) return null;
   return Decimal.max(new Decimal(estimate).sub(spent), 0).toString();
 }
 
