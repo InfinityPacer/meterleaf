@@ -222,6 +222,7 @@ export function liveSnapshot(
         subjectKey: null,
       });
   }
+  const sharedIds = new Set(store.sharedAccounts?.() ?? []);
   const accounts = [...canonical].map(([id, account]) => {
     const periodAccountUsage = periodUsage.filter(
       (row) => root(row.fact.sourceId, row.fact.accountExternalId) === id,
@@ -230,7 +231,12 @@ export function liveSnapshot(
       (row) => root(row.fact.sourceId, row.fact.accountExternalId) === id,
     );
     const pooled = hasThirdPartyPool(quotaHistory);
-    const shortOptions = quotaViewOptions(account.platform, "short");
+    const shared = sharedIds.has(id);
+    const withShared = (opts: QuotaViewOptions = {}): QuotaViewOptions =>
+      shared ? { ...opts, disableEstimate: true } : opts;
+    const shortOptions = withShared(
+      quotaViewOptions(account.platform, "short"),
+    );
     const fiveHour = quotaView(
       quotaHistory.filter((row) => row.fact.window === "five-hour"),
       periodAccountUsage,
@@ -249,23 +255,29 @@ export function liveSnapshot(
       quotaHistory.filter((row) => row.fact.window === "seven-day-fable"),
       periodAccountUsage,
       now,
+      false,
+      withShared(),
     );
     const fiveHourThirdParty = quotaView(
       quotaHistory.filter((row) => row.fact.window === "five-hour-3p"),
       periodAccountUsage,
       now,
+      false,
+      withShared(),
     );
     const sevenDayThirdParty = quotaView(
       quotaHistory.filter((row) => row.fact.window === "seven-day-3p"),
       periodAccountUsage,
       now,
+      false,
+      withShared(),
     );
     const monthly = quotaView(
       quotaHistory.filter((row) => row.fact.window === "monthly"),
       periodAccountUsage,
       now,
       false,
-      quotaViewOptions(account.platform, "monthly"),
+      withShared(quotaViewOptions(account.platform, "monthly")),
     );
     const credits = accountCreditsView(quotaHistory);
     return {
@@ -274,6 +286,7 @@ export function liveSnapshot(
       plan: account.plan ?? "未提供",
       platform: account.platform,
       kind: account.kind,
+      ...(shared ? { shared: true } : {}),
       sampledAt:
         sevenDay?.sampledAt ??
         fiveHour?.sampledAt ??
@@ -339,7 +352,7 @@ function unknownAccount(sourceId: string, externalId: string): SourceAccount {
 /** 只读取账户和额度快照；请求金额由外部索引按窗口提供。 */
 export function indexedSnapshot(
   store: Pick<LedgerStore, "book" | "accounts" | "quotas"> &
-    Partial<Pick<LedgerStore, "accountMerges">>,
+    Partial<Pick<LedgerStore, "accountMerges" | "sharedAccounts">>,
   sync: Pick<SyncRunner, "status"> | null,
   now: string,
   usdBasis: UsdBasis,
@@ -397,12 +410,18 @@ export function indexedSnapshot(
     if (rows) rows.push(row);
     else quotaByAccount.set(id, [row]);
   }
+  const sharedIds = new Set(store.sharedAccounts?.() ?? []);
   const accounts = [...canonical].map(([id, account]) => {
     const quotaHistory = quotaByAccount.get(id) ?? [];
     const pooled = hasThirdPartyPool(quotaHistory);
+    const shared = sharedIds.has(id);
+    const withShared = (opts: QuotaViewOptions = {}): QuotaViewOptions =>
+      shared ? { ...opts, disableEstimate: true } : opts;
     const reader: QuotaChargeReader = (startInclusive, endInclusive, scope) =>
       sumWindow(id, startInclusive, endInclusive, usdBasis, scope);
-    const shortOptions = quotaViewOptions(account.platform, "short");
+    const shortOptions = withShared(
+      quotaViewOptions(account.platform, "short"),
+    );
     const fiveHour = quotaView(
       quotaHistory.filter((row) => row.fact.window === "five-hour"),
       reader,
@@ -421,23 +440,29 @@ export function indexedSnapshot(
       quotaHistory.filter((row) => row.fact.window === "seven-day-fable"),
       reader,
       now,
+      false,
+      withShared(),
     );
     const fiveHourThirdParty = quotaView(
       quotaHistory.filter((row) => row.fact.window === "five-hour-3p"),
       reader,
       now,
+      false,
+      withShared(),
     );
     const sevenDayThirdParty = quotaView(
       quotaHistory.filter((row) => row.fact.window === "seven-day-3p"),
       reader,
       now,
+      false,
+      withShared(),
     );
     const monthly = quotaView(
       quotaHistory.filter((row) => row.fact.window === "monthly"),
       reader,
       now,
       false,
-      quotaViewOptions(account.platform, "monthly"),
+      withShared(quotaViewOptions(account.platform, "monthly")),
     );
     const credits = accountCreditsView(quotaHistory);
     return {
@@ -446,6 +471,7 @@ export function indexedSnapshot(
       plan: account.plan ?? "未提供",
       platform: account.platform,
       kind: account.kind,
+      ...(shared ? { shared: true } : {}),
       sampledAt:
         sevenDay?.sampledAt ??
         fiveHour?.sampledAt ??

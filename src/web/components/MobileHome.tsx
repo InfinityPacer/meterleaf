@@ -278,6 +278,14 @@ export function MobileHome({
                   {plan.label}
                 </span>
               )}
+              {account.shared && (
+                <span
+                  className="account-shared-chip"
+                  title="共享账户含未采集的外部消费，不推算整周期美元金额"
+                >
+                  共享
+                </span>
+              )}
             </span>
             <ChevronRight
               className="mobile-home-account-chevron"

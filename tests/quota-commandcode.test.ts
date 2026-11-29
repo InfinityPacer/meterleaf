@@ -163,7 +163,7 @@ describe("Command Code 月窗端到端", () => {
         percent: 45.25,
         state: "active",
         startsAt: "2026-11-01T00:00:00.000Z",
-        estimate: { usd: null, credits: null, reason: "percent-unavailable" },
+        estimate: { usd: null, credits: null, reason: "disabled" },
       });
       expect(account.monthly!.periodRequests).toBe(1);
       expect(Number(account.monthly!.periodUsd)).toBeGreaterThan(0);
@@ -365,7 +365,7 @@ describe("Command Code 月窗展示与估算语义", () => {
       usd: null,
       credits: null,
       deltaPercent: null,
-      reason: "percent-unavailable",
+      reason: "disabled",
     });
     expect(Number(cc.monthly!.periodUsd)).toBeGreaterThan(0);
     expect(cc.monthly!.periodRequests).toBe(6);
@@ -576,7 +576,7 @@ describe("Command Code 月窗展示与估算语义", () => {
       ).toEqual(["sevenDay"]);
   });
 
-  test("停用估值的窗口缺周期时报 percent-unavailable，过期仍报 expired", () => {
+  test("停用估值的窗口缺周期时报 disabled，过期仍报 expired", () => {
     const noPeriod = fact("monthly", 30, "2026-11-10T11:00:00.000Z", {
       resetsAt: null,
       windowMinutes: null,
@@ -585,7 +585,7 @@ describe("Command Code 月窗展示与估算语义", () => {
       disableEstimate: true,
     });
     expect(disabled!.startsAt).toBeNull();
-    expect(disabled!.estimate.reason).toBe("percent-unavailable");
+    expect(disabled!.estimate.reason).toBe("disabled");
     // 不停用估值时仍报周期未知。
     expect(quotaView([noPeriod], [], NOW)!.estimate.reason).toBe(
       "window-unknown",

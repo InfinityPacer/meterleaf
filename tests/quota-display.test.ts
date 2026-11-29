@@ -195,7 +195,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
     sevenDay: { ...window, percent: 1 },
   };
 
-  // 两个第三方窗口都未开窗时，直接展示为未开窗状态；即使 Gemini 用尽，账户整体也不算用尽。
+  // 两个第三方窗口均无重置时间时，5h 统一为等待更新占位，7d 保留未开窗 0% 展示；即使 Gemini 用尽，账户整体也不算用尽。
   expect(
     accountQuotaWindows(
       {
@@ -213,7 +213,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
   ).toEqual([
     ["fiveHour", "Gemini 5h", false, false],
     ["sevenDay", "Gemini 7d", false, false],
-    ["fiveHourThirdParty", "Claude 5h", true, false],
+    ["fiveHourThirdParty", "Claude 5h", false, true],
     ["sevenDayThirdParty", "Claude 7d", true, false],
   ]);
   expect(
@@ -228,7 +228,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
     ),
   ).toBe(false);
 
-  // 5h 未开窗且 7d 已开窗时，5h 保持未开窗而非等待更新；7d 用尽时紧凑视图收起 5h。
+  // 5h 无重置时间且 7d 已开窗时，5h 统一使用等待更新占位；7d 用尽时紧凑视图收起 5h。
   expect(
     accountQuotaWindows(
       {
@@ -245,7 +245,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
   ).toEqual([
     ["fiveHour", false, false],
     ["sevenDay", false, false],
-    ["fiveHourThirdParty", true, false],
+    ["fiveHourThirdParty", false, true],
     ["sevenDayThirdParty", false, false],
   ]);
   expect(
@@ -268,12 +268,15 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
       },
       now,
       false,
-    ).map(({ key, unopened: isUnopened }) => [key, isUnopened ?? false]),
+    ).map(({ key, unopened: isUnopened, waiting }) => [
+      key,
+      isUnopened ?? false,
+      waiting ?? false,
+    ]),
   ).toEqual([
-    ["fiveHour", false],
-    ["sevenDay", false],
-    ["fiveHourThirdParty", true],
-    ["sevenDayThirdParty", false],
+    ["fiveHour", false, false],
+    ["sevenDay", false, false],
+    ["sevenDayThirdParty", false, false],
   ]);
 
   // 缺值（percent 为 null）、过期或有非零未知百分比的第三方窗口绝不当作未开窗。

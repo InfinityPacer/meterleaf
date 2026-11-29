@@ -808,6 +808,40 @@
         "label bar status amount"
         "reset bar cache volume";
     }
+    /* 等待更新且缺少上一周期重置时间时，窗口名跨两行垂直居中，避免左下角留空。 */
+    .app-shell .account-windows .quota-window:not(:has(.quota-window-reset)) {
+      grid-template-areas:
+        "label bar status amount"
+        "label bar status volume";
+    }
+    .app-shell
+      .account-windows
+      .quota-window:has(.quota-window-cache):not(:has(.quota-window-reset)) {
+      grid-template-areas:
+        "label bar status amount"
+        "label bar cache volume";
+    }
+    /* 有周期余量或耗尽预测时，进度条占首行，预测落在进度条下方，比例列固定首行与进度条对齐。 */
+    .app-shell .account-windows .quota-window:has(.quota-window-forecast) {
+      grid-template-areas:
+        "label bar status amount"
+        "reset forecast . volume";
+    }
+    .app-shell
+      .account-windows
+      .quota-window:has(.quota-window-cache):has(.quota-window-forecast) {
+      grid-template-areas:
+        "label bar status amount"
+        "reset forecast cache volume";
+    }
+    .app-shell .account-windows .quota-window-forecast {
+      grid-area: forecast;
+      margin-top: 0;
+      text-align: left;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .app-shell .account-windows .quota-window-cache {
       grid-area: cache;
       text-align: right;
