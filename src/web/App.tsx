@@ -481,19 +481,20 @@ function AccountRow({
           */}
           <span className="account-name-line">
             <strong title={account.name}>{account.name}</strong>
+            {account.shared && (
+              <span
+                className="account-shared-icon"
+                title="共享账户 · 含未采集的外部消费，不推算整周期美元金额"
+                aria-label="共享账户"
+              >
+                <Users size={14} strokeWidth={1.85} aria-hidden="true" />
+              </span>
+            )}
           </span>
           <small>
             {plan && (
               <span className="plan-chip" data-tier={plan.tier ?? undefined}>
                 {plan.label}
-              </span>
-            )}
-            {account.shared && (
-              <span
-                className="account-shared-chip"
-                title="共享账户含未采集的外部消费，不推算整周期美元金额"
-              >
-                共享
               </span>
             )}
             {!(plan && account.kind === "subscription") && (
