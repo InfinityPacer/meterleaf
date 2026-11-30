@@ -25,56 +25,53 @@ struct SettingsWindowView: View {
   // MARK: - Floating Translucent Tahoe Sidebar
 
   private var sidebarPane: some View {
-    VStack(spacing: 0) {
-      VStack(alignment: .leading, spacing: 4) {
-        Spacer().frame(height: 28)
+    VStack(alignment: .leading, spacing: 4) {
+      Spacer().frame(height: 36)
 
-        ForEach(SettingsTab.allCases) { tab in
-          sidebarButton(tab)
-        }
+      ForEach(SettingsTab.allCases) { tab in
+        sidebarButton(tab)
+      }
 
-        Spacer()
+      Spacer()
 
-        Divider()
-          .overlay(colors.line)
-          .padding(.vertical, 8)
+      Divider()
+        .overlay(colors.line)
+        .padding(.vertical, 8)
 
-        VStack(alignment: .leading, spacing: 3) {
-          HStack(spacing: 6) {
-            Text("Meterleaf \(store.collectorStatus?.version ?? "")")
-              .font(.system(size: 11))
-              .foregroundStyle(colors.faint)
-              .lineLimit(1)
-            if store.isDevBundle {
-              Text("DEV")
-                .font(.system(size: 9, weight: .bold))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .foregroundStyle(colors.forecastUrgent)
-                .background(colors.warn.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            }
-          }
-          Text("数据目录权限 0700")
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Text("Meterleaf \(store.collectorStatus?.version ?? "")")
             .font(.system(size: 11))
             .foregroundStyle(colors.faint)
+            .lineLimit(1)
+          if store.isDevBundle {
+            Text("DEV")
+              .font(.system(size: 9, weight: .bold))
+              .padding(.horizontal, 4)
+              .padding(.vertical, 1)
+              .foregroundStyle(colors.forecastUrgent)
+              .background(colors.warn.opacity(0.14))
+              .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+          }
         }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 2)
+        Text("数据目录权限 0700")
+          .font(.system(size: 11))
+          .foregroundStyle(colors.faint)
       }
-      .padding(10)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .stroke(colors.glassBorder, lineWidth: 0.5)
-      )
-      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .padding(.horizontal, 8)
+      .padding(.bottom, 4)
     }
-    .padding(.top, 12)
+    .padding(.horizontal, 12)
+    .padding(.top, 10)
     .padding(.bottom, 12)
-    .padding(.leading, 12)
-    .frame(width: 212)
+    .frame(width: 210)
+    .frame(maxHeight: .infinity)
+    .background(colors.sidebar)
+    .overlay(alignment: .trailing) {
+      Rectangle()
+        .fill(colors.line)
+        .frame(width: 0.5)
+    }
   }
 
   private func sidebarButton(_ tab: SettingsTab) -> some View {
@@ -400,7 +397,7 @@ private struct GeneralSettingsTab: View {
       }
     }
 
-    SettingsSectionGroup(title: "菜单栏外观偏好（仅存本机）", colors: colors) {
+    SettingsSectionGroup(title: "外观与展示偏好", colors: colors) {
       SettingsRow(
         title: "菜单栏读数形态",
         subtitle: "纯图标、最高比例、今日估值与双微条四选一",
@@ -409,6 +406,21 @@ private struct GeneralSettingsTab: View {
         SegmentedPillPicker(
           options: MenuBarDisplayMode.allCases,
           selection: $store.menubarMode,
+          label: { $0.title },
+          colors: colors
+        )
+      }
+
+      Divider().overlay(colors.lineSoft)
+
+      SettingsRow(
+        title: "外观模式",
+        subtitle: "支持跟随系统自动切换或固定浅色、深色",
+        colors: colors
+      ) {
+        SegmentedPillPicker(
+          options: AppearanceMode.allCases,
+          selection: $store.appearanceMode,
           label: { $0.title },
           colors: colors
         )
@@ -427,6 +439,23 @@ private struct GeneralSettingsTab: View {
           label: { $0.title },
           colors: colors
         )
+      }
+
+      Divider().overlay(colors.lineSoft)
+
+      SettingsRow(
+        title: "按平台分组展示账户",
+        subtitle: "服务端统一保存，桌面网页、手机网页与菜单栏同步",
+        colors: colors
+      ) {
+        Toggle("", isOn: Binding(
+          get: { store.accountGrouping },
+          set: { store.setAccountGrouping($0) }
+        ))
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .tint(colors.accent)
+        .disabled(store.savingAccountDisplay)
       }
     }
   }
@@ -611,7 +640,9 @@ private struct SourcesSettingsTab: View {
 
         Divider().overlay(colors.lineSoft)
 
-        let planLabel = config?.agy?.defaultPlan.map { MeterleafFormat.planDisplayLabel($0) } ?? "自动识别"
+        let planLabel = config?.agy?.defaultPlan.map {
+          PlanCatalog.badge(plan: $0, platform: "google", kind: "subscription")?.label ?? $0
+        } ?? "自动识别"
         let agyPoolSummary = agyInstances.isEmpty
           ? (config?.agy?.poolAccountsFile ?? "未指定账号池清单 · 回退套餐 \(planLabel)")
           : "已就绪 \(agyInstances.count) 个池实例 · 回退套餐 \(planLabel)"
@@ -638,7 +669,7 @@ private struct SourcesSettingsTab: View {
               }
               Divider()
               ForEach(["plus", "pro", "ultra-5x", "ultra-20x"], id: \.self) { plan in
-                Button(MeterleafFormat.planDisplayLabel(plan)) {
+                Button(PlanCatalog.badge(plan: plan, platform: "google", kind: "subscription")?.label ?? plan) {
                   store.patchConfig(["agy": ["defaultPlan": plan]])
                 }
               }

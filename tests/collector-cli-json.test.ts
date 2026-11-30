@@ -10,7 +10,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateKey, keyDigest, saveConfig } from "../src/collector/config";
 import { acquireLock } from "../src/collector/lock";
-import { main as collectorMain } from "../src/collector/main";
+import {
+  main as collectorMain,
+  patchLocalQuotaSummaryDisplay,
+} from "../src/collector/main";
+import { QUOTA_SUMMARY_FILE } from "../src/collector/quota-summary";
 import { readSyncStatus, SYNC_STATUS_FILE } from "../src/collector/sync-status";
 
 const tempDirs: string[] = [];
@@ -402,4 +406,64 @@ test("config set --json re-reads and checks expected-version after receiving std
   expect(JSON.parse(readFileSync(configFile, "utf8")).server).toBe(
     "https://external-edit.example.test",
   );
+});
+
+test("patchLocalQuotaSummaryDisplay respects sync.lock so concurrent sync quota updates are never clobbered", async () => {
+  const home = makeTempHome();
+  const dataDir = join(home, "data");
+  const lockFile = join(dataDir, "sync.lock");
+  const summaryPath = join(dataDir, QUOTA_SUMMARY_FILE);
+  saveConfig(
+    dataDir,
+    join(dataDir, "config.json"),
+    {
+      server: "https://meterleaf.example.test",
+      sourceId: "claude-code-test",
+      key: generateKey(),
+      createdAt: "2026-11-30T00:00:00.000Z",
+    },
+    true,
+  );
+  const makeSummary = (percent: number) => ({
+    schemaVersion: 1,
+    fetchedAt: "2026-11-30T10:00:00.000Z",
+    logins: { claude: [], agy: [], codex: [] },
+    summary: {
+      schemaVersion: 1,
+      asOf: "2026-11-30T10:00:00.000Z",
+      order: ["mac:a", "mac:b"],
+      grouping: false,
+      accounts: [
+        { id: "mac:a", windows: { fiveHour: { percent } } },
+        { id: "mac:b", windows: { fiveHour: { percent: 5 } } },
+      ],
+    },
+  });
+  writeFileSync(summaryPath, JSON.stringify(makeSummary(10)));
+
+  // Simulate background sync holding sync.lock while updating quota percent from 10 -> 80.
+  const release = acquireLock(lockFile);
+  expect(release).not.toBeNull();
+  const patchPromise = patchLocalQuotaSummaryDisplay(
+    { dataDir, lockFile },
+    { order: ["mac:b", "mac:a"], grouping: true },
+    { maxAttempts: 20, retryDelayMs: 25 },
+  );
+  await Bun.sleep(60);
+  writeFileSync(summaryPath, JSON.stringify(makeSummary(80)));
+  release?.();
+
+  const updated = await patchPromise;
+  expect(updated).toBe(true);
+  const finalSummary = JSON.parse(readFileSync(summaryPath, "utf8"));
+  // Order & grouping applied AND concurrent sync's fresh 80% quota preserved!
+  expect(finalSummary.summary.order).toEqual(["mac:b", "mac:a"]);
+  expect(finalSummary.summary.grouping).toBe(true);
+  expect(
+    finalSummary.summary.accounts.map((a: { id: string }) => a.id),
+  ).toEqual(["mac:b", "mac:a"]);
+  expect(
+    finalSummary.summary.accounts.find((a: { id: string }) => a.id === "mac:a")
+      .windows.fiveHour.percent,
+  ).toBe(80);
 });

@@ -73,16 +73,27 @@
   gap: 8px;
 }
 
-/* 头像显示账户名首字，按账户类型区分：订阅用强调色，API 与未知用灰阶。 */
+/* 头像显示单色厂商简标（未知平台回退账户名首字），底色与线条按账户类型区分：订阅用强调色，API 与未知用灰阶。 */
 .account-avatar,
 .mobile-home-account-avatar {
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--accent);
   background: var(--accent-soft);
   font-size: 16px;
   font-weight: 600;
   line-height: 1;
+}
+.account-avatar-mark {
+  width: 56%;
+  height: 56%;
+  display: block;
+  flex-shrink: 0;
+}
+.account-avatar-mark[data-provider="gemini"] {
+  width: 62%;
+  height: 62%;
 }
 .account-avatar[data-kind="api"],
 .mobile-home-account-avatar[data-kind="api"] {

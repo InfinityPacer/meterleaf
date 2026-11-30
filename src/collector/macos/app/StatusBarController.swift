@@ -46,6 +46,9 @@ final class StatusBarController: NSObject {
     store.onStatusBarNeedsUpdate = { [weak self] in
       self?.updateStatusItemAppearance()
     }
+    store.onPopoverLayoutChanged = { [weak self] in
+      self?.resizePopoverKeepingTop()
+    }
     updateStatusItemAppearance()
   }
 
@@ -54,7 +57,7 @@ final class StatusBarController: NSObject {
     let isDev = store.isDevBundle
     let mode = store.menubarMode
 
-    // 菜单栏常驻保持克制单色模板风格，不亮红点或染琥珀/告警色，避免持续制造视觉焦虑。
+    // 菜单栏常驻保持克制单色模板风格，不亮红点或染告警色，避免持续制造视觉焦虑。
     button.attributedTitle = NSAttributedString(string: "")
     button.title = ""
 
@@ -67,8 +70,8 @@ final class StatusBarController: NSObject {
       button.image = renderMenubarImage(bars: nil, devBadge: isDev)
       button.imagePosition = .imageLeading
       let text: String
-      if let pct = store.highestMenubarPercent {
-        text = " \(Int(pct.rounded()))%"
+      if let best = store.highestMenubarWindow {
+        text = " \(MeterleafFormat.menubarPercentText(percent: best.percent, estimated: best.estimated, platform: best.platform))"
       } else {
         text = " —"
       }
@@ -97,7 +100,8 @@ final class StatusBarController: NSObject {
     bars: (Double?, Double?)?,
     devBadge: Bool
   ) -> NSImage {
-    let leafWidth: CGFloat = 16
+    // 叶片矢量裁紧边界并撑满 17.5pt 视觉高度，与 Wi-Fi / Dropbox / Paseo 保持同一光学尺寸。
+    let leafWidth: CGFloat = 18
     let barsGap: CGFloat = bars != nil ? 4 : 0
     let barsWidth: CGFloat = bars != nil ? 20 : 0
     let devGap: CGFloat = devBadge ? 4 : 0
@@ -107,7 +111,7 @@ final class StatusBarController: NSObject {
 
     let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: true) { _ in
       let strokeColor: NSColor = devBadge ? NSColor.labelColor : NSColor.black
-      self.drawLeaf(in: NSRect(x: 0, y: 1, width: 16, height: 16), color: strokeColor)
+      self.drawLeaf(in: NSRect(x: 0.5, y: 0.5, width: 17, height: 17), color: strokeColor)
 
       if let bars {
         let x = leafWidth + barsGap
@@ -140,11 +144,17 @@ final class StatusBarController: NSObject {
     return image
   }
 
+  /// 将 public/favicon.svg 的叶片实际包围盒（12..52）等比映射到目标区域，消除四周冗余留白。
   private func drawLeaf(in rect: NSRect, color: NSColor) {
-    let sx = rect.width / 64.0
-    let sy = rect.height / 64.0
+    let pad: CGFloat = 1.1
+    let inner = rect.insetBy(dx: pad, dy: pad)
+    let minCoord: CGFloat = 12.0
+    let span: CGFloat = 40.0
     func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-      NSPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+      NSPoint(
+        x: inner.minX + ((x - minCoord) / span) * inner.width,
+        y: inner.minY + ((y - minCoord) / span) * inner.height
+      )
     }
 
     let contour = NSBezierPath()
@@ -160,7 +170,7 @@ final class StatusBarController: NSObject {
 
     color.setStroke()
     for path in [contour, vein] {
-      path.lineWidth = 5.0 * sx
+      path.lineWidth = 1.65
       path.lineCapStyle = .round
       path.lineJoinStyle = .round
       path.stroke()
@@ -225,7 +235,7 @@ final class StatusBarController: NSObject {
   @objc private func menuOpenWeb() { store.openWebLedger() }
   @objc private func menuQuit() { NSApp.terminate(nil) }
 
-  // MARK: - Floating Liquid Glass Popover
+  // MARK: - Draggable Floating Liquid Glass Popover (Click Outside or Esc Dismisses)
 
   func togglePopover() {
     if panel?.isVisible == true {
@@ -251,6 +261,7 @@ final class StatusBarController: NSObject {
       p.isOpaque = false
       p.backgroundColor = .clear
       p.hasShadow = true
+      p.isMovableByWindowBackground = true
       p.level = .statusBar
       p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
       p.contentView = hosting
@@ -264,7 +275,7 @@ final class StatusBarController: NSObject {
     guard let panel, let hostingView else { return }
     hostingView.layoutSubtreeIfNeeded()
     let fitting = hostingView.fittingSize
-    let maxAllowedHeight: CGFloat = 620
+    let maxAllowedHeight: CGFloat = 640
     let targetHeight = min(max(fitting.height, 200), maxAllowedHeight)
     let size = NSSize(width: 372, height: targetHeight)
 
@@ -275,7 +286,26 @@ final class StatusBarController: NSObject {
     installDismissMonitors()
   }
 
+  /// 展开/收起卡片或切换分组时保持顶边不动，平滑向下调整浮窗高度。
+  func resizePopoverKeepingTop() {
+    guard let panel, panel.isVisible, hostingView != nil else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let panel = self.panel, panel.isVisible, let hostingView = self.hostingView else { return }
+      hostingView.layoutSubtreeIfNeeded()
+      let maxAllowedHeight: CGFloat = 640
+      let targetHeight = min(max(hostingView.fittingSize.height, 200), maxAllowedHeight)
+      let current = panel.frame
+      guard abs(targetHeight - current.height) > 1.5 else { return }
+      let screen = panel.screen ?? NSScreen.main
+      let minY = (screen?.visibleFrame.minY ?? 0) + 8
+      let topY = current.maxY
+      let newY = max(minY, topY - targetHeight)
+      panel.setFrame(NSRect(x: current.minX, y: newY, width: 372, height: targetHeight), display: true, animate: false)
+    }
+  }
+
   func closePopover() {
+    store.isEditingOrder = false
     panel?.orderOut(nil)
     removeDismissMonitors()
   }

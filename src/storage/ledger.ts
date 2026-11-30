@@ -883,6 +883,54 @@ export class LedgerStore {
     })();
   }
 
+  /** 跨端同步的账户展示顺序（稳定账户 ID 列表）；未配置时返回空数组。 */
+  accountOrder(): string[] {
+    return this.getState<string[]>("local:account-order") ?? [];
+  }
+
+  setAccountOrder(order: readonly string[]): string[] {
+    return this.db.transaction(() => {
+      const previous = this.accountOrder();
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const raw of order) {
+        const id = raw.trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        cleaned.push(id);
+      }
+      const changed =
+        cleaned.length !== previous.length ||
+        cleaned.some((item, index) => item !== previous[index]);
+      if (changed) {
+        this.setState("local:account-order", cleaned);
+        this.bumpRevision();
+      }
+      return cleaned;
+    })();
+  }
+
+  /** 跨端同步的「按平台分组展示」原始偏好；未显式设置时返回 null，便于网页升级后迁移本机旧偏好。 */
+  accountGroupingPreference(): boolean | null {
+    return this.getState<boolean>("local:account-grouping");
+  }
+
+  /** 跨端同步的「按平台分组展示」偏好；默认关闭。 */
+  accountGrouping(): boolean {
+    return this.accountGroupingPreference() ?? false;
+  }
+
+  setAccountGrouping(grouping: boolean): boolean {
+    return this.db.transaction(() => {
+      const previous = this.accountGroupingPreference();
+      if (previous !== grouping) {
+        this.setState("local:account-grouping", grouping);
+        this.bumpRevision();
+      }
+      return grouping;
+    })();
+  }
+
   savePage(
     sourceId: string,
     mode: "incremental" | "sweep",
