@@ -26,6 +26,8 @@ export interface QuotaSummaryWindow {
   state: "active" | "expired" | "unknown";
   /** 本周期剩余部分按当前花费速度折算的金额；没有金额推算的 5 小时窗口（第三方池除外）、已到期或未计价的窗口为 null。 */
   remaining: { usd: string | null; credits: string | null };
+  // TEMP(quota-drift): 百分比由采样后新增消费推算时透传 true，前端仅显示 `~` 标记。
+  estimated?: boolean;
 }
 
 export interface QuotaSummaryAccount {
@@ -88,6 +90,10 @@ export function buildQuotaSummary(
               usd: remaining(window, "usd"),
               credits: remaining(window, "credits"),
             },
+            // TEMP(quota-drift): 仅活跃窗口透传漂移估算标记，过期或未知窗口不带标记。
+            ...(window.state === "active" && window.estimated
+              ? { estimated: true }
+              : {}),
           };
         }
         return {

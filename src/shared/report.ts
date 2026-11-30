@@ -62,6 +62,8 @@ export interface AccountWindow {
   estimate?: import("../domain/quota").QuotaView["estimate"];
   /** 周/月规划窗口的用量节奏预测（按本周期均速与近 48 小时速率混合推算）。 */
   forecast?: import("../domain/quota").QuotaForecast | null;
+  // TEMP(quota-drift): percent 由采样后本地消费漂移推算得出时置 true，收到新采样自动消失。
+  estimated?: boolean;
 }
 
 /** 上游账户额外 Credits 余额快照（例如 Codex 订阅额度用尽后可继续扣减的余额）。 */

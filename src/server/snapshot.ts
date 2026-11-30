@@ -3,9 +3,12 @@ import {
   accountCreditsView,
   hasThirdPartyPool,
   quotaView,
+  rowsChargeReader,
   type QuotaChargeReader,
   type QuotaViewOptions,
 } from "../domain/quota";
+// TEMP(quota-drift): Google 周窗口采样后消费漂移推算（纯内存后处理，不落库）。
+import { applyQuotaDrift } from "../domain/quota-drift";
 import { priceBookKey } from "../domain/pricing";
 import { reportBounds, type DateRange } from "../shared/date-range";
 import type {
@@ -223,10 +226,12 @@ export function liveSnapshot(
       });
   }
   const sharedIds = new Set(store.sharedAccounts?.() ?? []);
+  const periodUsageByAccount = new Map<string, StoredUsage[]>();
   const accounts = [...canonical].map(([id, account]) => {
     const periodAccountUsage = periodUsage.filter(
       (row) => root(row.fact.sourceId, row.fact.accountExternalId) === id,
     );
+    periodUsageByAccount.set(id, periodAccountUsage);
     const quotaHistory = history.filter(
       (row) => root(row.fact.sourceId, row.fact.accountExternalId) === id,
     );
@@ -303,11 +308,22 @@ export function liveSnapshot(
       ...(credits ? { credits } : {}),
     };
   });
+  // TEMP(quota-drift): 纯内存叠加采样后新增消费，不修改账本事实。
+  const driftedAccounts = applyQuotaDrift(
+    accounts,
+    (accountId, start, end, scope) =>
+      rowsChargeReader(periodUsageByAccount.get(accountId) ?? [])(
+        start,
+        end,
+        scope,
+      ),
+    now,
+  );
   return {
     mode: "live",
     usdBasis,
     asOf: now,
-    accounts,
+    accounts: driftedAccounts,
     records,
     sync: sync?.status(),
     pricing: {
@@ -488,11 +504,18 @@ export function indexedSnapshot(
       ...(credits ? { credits } : {}),
     };
   });
+  // TEMP(quota-drift): 纯内存叠加采样后新增消费，复用索引汇总与既有 scope 缓存。
+  const driftedAccounts = applyQuotaDrift(
+    accounts,
+    (accountId, start, end, scope) =>
+      sumWindow(accountId, start, end, usdBasis, scope),
+    now,
+  );
   return {
     mode: "live",
     usdBasis,
     asOf: now,
-    accounts,
+    accounts: driftedAccounts,
     sync: sync?.status(),
     pricing: {
       version: priceBookKey(store.book),

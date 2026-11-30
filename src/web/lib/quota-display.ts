@@ -424,9 +424,11 @@ export function quotaLabel(
 ) {
   const percent = quotaPercent(window, asOf);
   if (percent === null) return "N/A";
+  // TEMP(quota-drift): 漂移估算百分比加 `~` 符号标记。
+  const prefix = window?.estimated ? "~" : "";
   return platform === "commandcode"
-    ? `已用 ${quotaPercentText(percent)}%`
-    : `已用 ${percent}%`;
+    ? `已用 ${prefix}${quotaPercentText(percent)}%`
+    : `已用 ${prefix}${percent}%`;
 }
 
 /**

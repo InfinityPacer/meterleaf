@@ -562,8 +562,9 @@ function AccountRow({
                       Boolean(account.shared),
                     )}
                   >
+                    {/* TEMP(quota-drift): 漂移估算百分比加 `~` 标记。 */}
                     {showRemainingPct
-                      ? `${remainingPct}%`
+                      ? `${account.sevenDay?.estimated ? "~" : ""}${remainingPct}%`
                       : estText === "N/A"
                         ? "—"
                         : estText}

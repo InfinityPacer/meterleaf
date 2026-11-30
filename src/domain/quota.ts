@@ -387,7 +387,9 @@ function sumCharges(rows: readonly PricedUsage[], unit: "usd" | "credits") {
     .toString();
 }
 
-function rowsChargeReader(rows: readonly PricedUsage[]): QuotaChargeReader {
+export function rowsChargeReader(
+  rows: readonly PricedUsage[],
+): QuotaChargeReader {
   return (startInclusive, endInclusive, modelScope) => {
     const start = Date.parse(startInclusive);
     const end = Date.parse(endInclusive);

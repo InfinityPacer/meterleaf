@@ -139,6 +139,8 @@ async function main() {
       )
     : null;
   let quotaSummaryRefreshedAt = 0;
+  // TEMP(quota-drift): 追踪账本 revision，仅在有新写入或套餐变更时等待刷新，空闲时保持零开销缓存。
+  let quotaSummaryRevision = -1;
   const app = createApp({
     githubAuth: config.githubAuth,
     accountMerge: store
@@ -159,12 +161,14 @@ async function main() {
           setPlan: (id, plan) => {
             const result = store.setAccountPlan(id, plan);
             quotaSummaryRefreshedAt = 0;
+            quotaSummaryRevision = -1;
             return result;
           },
           shared: () => store.sharedAccounts(),
           setShared: (id, shared) => {
             const result = store.setAccountShared(id, shared);
             quotaSummaryRefreshedAt = 0;
+            quotaSummaryRevision = -1;
             return result;
           },
         }
@@ -203,15 +207,27 @@ async function main() {
       : undefined,
     quotaSummary: reports
       ? async () => {
+          // TEMP(quota-drift): 账本有新推送时立刻触发并等待增量刷新，消除 5-6 分钟漂移盲窗。
+          const currentRevision = store!.revision();
+          const revisionChanged = currentRevision !== quotaSummaryRevision;
           const refresh =
+            revisionChanged ||
             Date.now() - quotaSummaryRefreshedAt >= QUOTA_SUMMARY_REFRESH_MS;
           const view = await reports.read(
             QUOTA_SUMMARY_QUERY,
             config.METERLEAF_USD_BASIS,
             undefined,
             refresh,
+            revisionChanged,
           );
-          if (refresh) quotaSummaryRefreshedAt = Date.now();
+          if (
+            refresh &&
+            !view.reportStatus?.lastError &&
+            !view.reportStatus?.rebuilding
+          ) {
+            quotaSummaryRefreshedAt = Date.now();
+            quotaSummaryRevision = currentRevision;
+          }
           return buildQuotaSummary(
             new Date().toISOString(),
             view.accounts,
