@@ -1,5 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { z } from "zod";
@@ -112,7 +119,7 @@ export const otelRelaySchema = z
   })
   .strict();
 
-const configSchema = z
+export const configSchema = z
   .object({
     server: z.string().url(),
     sourceId: sourceIdSchema,
@@ -220,31 +227,225 @@ export function isLoopback(server: string): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
 }
 
-export function loadConfig(path: string): CollectorConfig | null {
+export interface ConfigIssue {
+  path: string;
+  message: string;
+}
+
+export type ConfigInspection =
+  | { ok: true; config: CollectorConfig; version: string }
+  | {
+      ok: false;
+      missing: boolean;
+      error: string;
+      issues: ConfigIssue[];
+      version: string | null;
+    };
+
+export interface SanitizedCollectorConfig extends Omit<CollectorConfig, "key"> {
+  keyDigest: string;
+  ingestKeyEnv: string;
+}
+
+/** 对原文件字节计算版本哈希，供设置窗口写回时做乐观锁校验。 */
+export function configContentVersion(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+/** 剥离明文写入密钥，供原生界面与状态 JSON 安全消费。 */
+export function sanitizeConfigForUi(
+  config: CollectorConfig,
+): SanitizedCollectorConfig {
+  const { key, ...rest } = config;
+  const digest = keyDigest(key);
+  return {
+    ...rest,
+    keyDigest: digest,
+    ingestKeyEnv: `METERLEAF_INGEST_KEYS=${config.sourceId}:${digest}`,
+  };
+}
+
+/** 读取并校验配置文件，返回结构化结果而不是直接抛错。 */
+export function inspectConfig(path: string): ConfigInspection {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as { code?: unknown } | null)?.code === "ENOENT") return null;
-    throw new Error(`无法读取配置文件: ${path}`);
+    if ((error as { code?: unknown } | null)?.code === "ENOENT") {
+      return {
+        ok: false,
+        missing: true,
+        error: "尚未初始化，请先运行 meterleaf-collector init",
+        issues: [],
+        version: null,
+      };
+    }
+    return {
+      ok: false,
+      missing: false,
+      error: `无法读取配置文件: ${path}`,
+      issues: [],
+      version: null,
+    };
   }
-  const parsed = configSchema.safeParse(JSON.parse(raw));
+  const version = configContentVersion(raw);
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    // 禁止透传解析器原文：手工编辑遗漏引号时，错误文本可能夹带明文写入密钥。
+    const message = "配置文件 JSON 语法无效，请检查引号、逗号与括号格式";
+    return {
+      ok: false,
+      missing: false,
+      error: message,
+      issues: [{ path: "", message }],
+      version,
+    };
+  }
+  const parsed = configSchema.safeParse(json);
   if (!parsed.success) {
-    // 校验消息指明冲突或无效的字段；配置文件本身不含对话内容，可原样输出。
-    const issues = parsed.error.issues
+    const issues = parsed.error.issues.map((issue) => ({
+      path: issue.path.join("."),
+      message: issue.message,
+    }));
+    const summary = issues
       .map((issue) =>
-        issue.path.length
-          ? `${issue.path.join(".")}: ${issue.message}`
-          : issue.message,
+        issue.path ? `${issue.path}: ${issue.message}` : issue.message,
       )
       .slice(0, 3)
       .join("；");
-    throw new Error(`配置文件格式无效: ${path}（${issues}）`);
+    return {
+      ok: false,
+      missing: false,
+      error: `配置文件格式无效: ${path}（${summary}）`,
+      issues,
+      version,
+    };
   }
-  return parsed.data;
+  return { ok: true, config: parsed.data, version };
 }
 
-/** 配置含写入密钥，目录与文件都只允许当前用户访问。 */
+export function loadConfig(path: string): CollectorConfig | null {
+  const result = inspectConfig(path);
+  if (result.ok) return result.config;
+  if (result.missing) return null;
+  throw new Error(result.error);
+}
+
+/** 原生界面允许修改的配置补丁；绝不允许通过补丁写入或读取 key、rules 或 tasks。 */
+export interface CollectorConfigPatch {
+  server?: string;
+  statuslineCache?: string | null;
+  claude?: {
+    profilesDir?: string | null;
+    statuslineCacheDir?: string | null;
+  } | null;
+  codex?: { enabled?: boolean; home?: string | null } | null;
+  opencode?: { enabled?: boolean; database?: string | null } | null;
+  agy?: {
+    enabled?: boolean;
+    quotaRefresh?: boolean | null;
+    conversationsDir?: string | null;
+    statuslineDir?: string | null;
+    poolAccountsFile?: string | null;
+    defaultPlan?: "plus" | "pro" | "ultra-5x" | "ultra-20x" | null;
+  } | null;
+  omp?: { enabled?: boolean; sessionsDir?: string | null } | null;
+  commandcode?: {
+    enabled?: boolean;
+    authFile?: string | null;
+    accountId?: string | null;
+  } | null;
+  otelRelay?: { port?: number } | null;
+}
+
+function cleanObject<T extends Record<string, unknown>>(
+  obj: T,
+): Partial<T> | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined && v !== null && v !== "") out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? (out as Partial<T>) : undefined;
+}
+
+function mergeSection<T extends Record<string, unknown>>(
+  current: T | undefined,
+  patch: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | undefined {
+  if (patch === undefined) return current;
+  if (patch === null) return undefined;
+  const merged: Record<string, unknown> = { ...(current ?? {}) };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null || value === "") delete merged[key];
+    else if (value !== undefined) merged[key] = value;
+  }
+  return cleanObject(merged);
+}
+
+/** 将原生设置页的高频表单补丁安全合并到现有配置，保留密钥与低频归账规则/任务。 */
+export function applyConfigPatch(
+  current: CollectorConfig,
+  patch: CollectorConfigPatch,
+):
+  | { ok: true; config: CollectorConfig }
+  | { ok: false; error: string; issues: ConfigIssue[] } {
+  const draft: Record<string, unknown> = { ...current };
+  if (patch.server !== undefined) {
+    try {
+      draft.server = normalizeServer(patch.server);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        error: message,
+        issues: [{ path: "server", message }],
+      };
+    }
+  }
+  if (patch.statuslineCache !== undefined) {
+    if (patch.statuslineCache === null || patch.statuslineCache === "") {
+      delete draft.statuslineCache;
+    } else {
+      draft.statuslineCache = patch.statuslineCache;
+    }
+  }
+  for (const section of [
+    "claude",
+    "codex",
+    "opencode",
+    "agy",
+    "omp",
+    "commandcode",
+    "otelRelay",
+  ] as const) {
+    if (patch[section] === undefined) continue;
+    const nextSection = mergeSection(
+      current[section] as Record<string, unknown> | undefined,
+      patch[section] as Record<string, unknown> | null,
+    );
+    if (nextSection) draft[section] = nextSection;
+    else delete draft[section];
+  }
+  const parsed = configSchema.safeParse(draft);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => ({
+      path: issue.path.join("."),
+      message: issue.message,
+    }));
+    const summary = issues
+      .map((issue) =>
+        issue.path ? `${issue.path}: ${issue.message}` : issue.message,
+      )
+      .slice(0, 3)
+      .join("；");
+    return { ok: false, error: summary, issues };
+  }
+  return { ok: true, config: parsed.data };
+}
+
+/** 配置含写入密钥，目录与文件都只允许当前用户访问；覆盖写入采用同目录临时文件原子替换。 */
 export function saveConfig(
   dataDir: string,
   path: string,
@@ -252,9 +453,19 @@ export function saveConfig(
   overwrite: boolean,
 ) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, {
-    mode: 0o600,
-    flag: overwrite ? "w" : "wx",
-  });
-  chmodSync(path, 0o600);
+  const content = `${JSON.stringify(config, null, 2)}\n`;
+  if (!overwrite) {
+    writeFileSync(path, content, { mode: 0o600, flag: "wx" });
+    chmodSync(path, 0o600);
+    return;
+  }
+  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(temporary, content, { mode: 0o600 });
+    chmodSync(temporary, 0o600);
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }

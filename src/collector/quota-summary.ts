@@ -68,12 +68,17 @@ export function localLogins(
  */
 export async function fetchQuotaSummary(
   config: Pick<CollectorConfig, "server" | "key">,
-  options: { fetch?: typeof fetch; timeoutMs?: number } = {},
+  options: {
+    fetch?: typeof fetch;
+    timeoutMs?: number;
+    activeRefresh?: boolean;
+  } = {},
 ): Promise<{ summary: QuotaSummary } | { issue: string }> {
   let response: Response;
+  const query = options.activeRefresh ? "?refresh=1" : "";
   try {
     response = await (options.fetch ?? fetch)(
-      `${config.server}${QUOTA_SUMMARY_PATH}`,
+      `${config.server}${QUOTA_SUMMARY_PATH}${query}`,
       {
         headers: { authorization: `Bearer ${config.key}` },
         signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),

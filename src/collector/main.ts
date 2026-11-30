@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -28,7 +28,10 @@ import {
   type CollectReport,
   type ProfileReport,
 } from "./collect";
-import { effectiveChannelAccounts } from "./channel-accounts";
+import {
+  DEFAULT_CHANNEL_ACCOUNTS,
+  effectiveChannelAccounts,
+} from "./channel-accounts";
 import {
   COMMAND_CODE_STATUS_META,
   commandCodeStatusText,
@@ -37,16 +40,21 @@ import {
 } from "./commandcode";
 import { readCodex, type CodexReaderSources } from "./codex";
 import {
+  applyConfigPatch,
+  configContentVersion,
   DEFAULT_OTEL_RELAY_PORT,
   defaultSourceId,
   generateKey,
+  inspectConfig,
   isLoopback,
   keyDigest,
   loadConfig,
   normalizeServer,
+  sanitizeConfigForUi,
   saveConfig,
   SOURCE_START,
   type CollectorConfig,
+  type CollectorConfigPatch,
 } from "./config";
 import {
   appBundleOf,
@@ -54,11 +62,16 @@ import {
   installLaunchd,
   installService,
   legacyAgents,
+  OTEL_RELAY_LABEL,
+  OTEL_RELAY_PLIST,
   otelRelayProgramArguments,
+  restartOtelRelayService,
+  SERVICE_AGENTS,
+  SERVICE_LABEL,
+  SERVICE_PLIST,
   serviceStatus,
   syncProgramArguments,
   uninstallLaunchd,
-  SERVICE_AGENTS,
 } from "./launchd";
 import { acquireLock } from "./lock";
 import type { OpenCodeReaderSources } from "./opencode";
@@ -76,8 +89,19 @@ import {
   resolveExclusiveClaudeLogins,
   writeQuotaSummary,
 } from "./quota-summary";
+import { QUOTA_SUMMARY_PATH } from "../shared/quota-summary";
 import type { SourceReaderReport } from "./sources";
 import { CollectorState, type UsageTotals } from "./state";
+import {
+  emptyPendingCounts,
+  emptyTrackedFiles,
+  readSyncStatus,
+  SYNC_STATUS_FILE,
+  SYNC_STATUS_SCHEMA_VERSION,
+  writeSyncStatus,
+  type SyncStatusOutcome,
+  type SyncStatusSnapshot,
+} from "./sync-status";
 import {
   checkExecutable,
   DEFAULT_TASK_EVERY_MINUTES,
@@ -367,6 +391,244 @@ function runServer(paths: CollectorPaths, value: string | undefined) {
     "写入密钥不变。运行 meterleaf-collector sync 确认新地址可以推送。",
   );
   return 0;
+}
+
+/** 用本机配置里的密钥验证指定或当前服务地址的连通性与鉴权；明文密钥不出 CLI。 */
+async function runServerTest(
+  paths: CollectorPaths,
+  candidateUrl: string | undefined,
+  json: boolean,
+): Promise<number> {
+  const inspected = inspectConfig(paths.configFile);
+  const emit = (payload: {
+    ok: boolean;
+    server?: string;
+    httpStatus?: number | null;
+    latencyMs?: number;
+    error?: string;
+  }) => {
+    if (json) {
+      console.log(JSON.stringify(payload));
+    } else if (payload.ok) {
+      console.log(
+        `连通正常: ${payload.server}（HTTP ${payload.httpStatus}，${payload.latencyMs} ms）`,
+      );
+    } else {
+      console.error(`连通失败: ${payload.error ?? "未知错误"}`);
+    }
+    return payload.ok ? 0 : 1;
+  };
+  if (!inspected.ok) {
+    return emit({ ok: false, error: inspected.error });
+  }
+  let target: string;
+  try {
+    target = candidateUrl
+      ? normalizeServer(candidateUrl)
+      : inspected.config.server;
+  } catch (error) {
+    return emit({
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  const started = Date.now();
+  try {
+    const response = await fetch(`${target}${QUOTA_SUMMARY_PATH}`, {
+      headers: { authorization: `Bearer ${inspected.config.key}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const latencyMs = Date.now() - started;
+    if (response.status === 200 || response.status === 202) {
+      return emit({
+        ok: true,
+        server: target,
+        httpStatus: response.status,
+        latencyMs,
+      });
+    }
+    if (response.status === 401 || response.status === 403) {
+      return emit({
+        ok: false,
+        server: target,
+        httpStatus: response.status,
+        latencyMs,
+        error: `鉴权失败（HTTP ${response.status}），请确认服务端 METERLEAF_INGEST_KEYS 与本机摘要一致`,
+      });
+    }
+    return emit({
+      ok: false,
+      server: target,
+      httpStatus: response.status,
+      latencyMs,
+      error: `服务端返回 HTTP ${response.status}`,
+    });
+  } catch (error) {
+    return emit({
+      ok: false,
+      server: target,
+      httpStatus: null,
+      latencyMs: Date.now() - started,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** 供原生设置窗口安全读写与校验 config.json；输出始终剥离明文写入密钥。 */
+async function runConfigCommand(
+  paths: CollectorPaths,
+  args: string[],
+  values: {
+    json?: boolean;
+    "expected-version"?: string;
+    patch?: string;
+  },
+): Promise<number> {
+  const action = args[0] ?? "get";
+  const inspected = inspectConfig(paths.configFile);
+  if (action === "get") {
+    if (!inspected.ok) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          missing: inspected.missing,
+          version: inspected.version,
+          error: inspected.error,
+          issues: inspected.issues,
+        }),
+      );
+      return inspected.missing ? 2 : 1;
+    }
+    console.log(
+      JSON.stringify({
+        ok: true,
+        version: inspected.version,
+        config: sanitizeConfigForUi(inspected.config),
+      }),
+    );
+    return 0;
+  }
+  if (action === "validate") {
+    if (!inspected.ok) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          missing: inspected.missing,
+          version: inspected.version,
+          error: inspected.error,
+          issues: inspected.issues,
+        }),
+      );
+      return 1;
+    }
+    console.log(
+      JSON.stringify({
+        ok: true,
+        version: inspected.version,
+        issues: [],
+      }),
+    );
+    return 0;
+  }
+  if (action === "set") {
+    // 先收齐完整补丁再加锁重读与校验版本，避免等待 stdin 期间覆盖外部保存的更改。
+    let rawPatch = values.patch;
+    if (rawPatch === undefined) {
+      rawPatch = await new Response(Bun.stdin.stream()).text();
+    }
+    let patch: CollectorConfigPatch;
+    try {
+      const parsed = JSON.parse(rawPatch) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("配置补丁必须是 JSON 对象");
+      }
+      patch = parsed as CollectorConfigPatch;
+    } catch (error) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          error: `配置补丁格式无效: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      );
+      return 2;
+    }
+    mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
+    const configLockPath = join(paths.dataDir, "config.lock");
+    let releaseConfigLock: (() => void) | null = null;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      releaseConfigLock = acquireLock(configLockPath);
+      if (releaseConfigLock) break;
+      await Bun.sleep(50);
+    }
+    if (!releaseConfigLock) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          conflict: true,
+          error: "配置正在被另一进程修改，请稍后重试",
+        }),
+      );
+      return 1;
+    }
+    try {
+      const current = inspectConfig(paths.configFile);
+      if (!current.ok) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            missing: current.missing,
+            error: current.error,
+            issues: current.issues,
+          }),
+        );
+        return 1;
+      }
+      const expected = values["expected-version"];
+      if (expected && expected !== current.version) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            conflict: true,
+            version: current.version,
+            error: "配置文件已被外部修改，请重新加载后再保存",
+          }),
+        );
+        return 1;
+      }
+      const merged = applyConfigPatch(current.config, patch);
+      if (!merged.ok) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            error: merged.error,
+            issues: merged.issues,
+          }),
+        );
+        return 1;
+      }
+      const previousPort =
+        current.config.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT;
+      const nextPort = merged.config.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT;
+      saveConfig(paths.dataDir, paths.configFile, merged.config, true);
+      const savedRaw = readFileSync(paths.configFile, "utf8");
+      const newVersion = configContentVersion(savedRaw);
+      console.log(
+        JSON.stringify({
+          ok: true,
+          version: newVersion,
+          otelPortChanged: previousPort !== nextPort,
+          config: sanitizeConfigForUi(merged.config),
+        }),
+      );
+      return 0;
+    } finally {
+      releaseConfigLock();
+    }
+  }
+  console.error(
+    "用法: meterleaf-collector config get|validate|set [--expected-version <hash>] [--patch <json>]",
+  );
+  return 2;
 }
 
 function runStatuslineCache(paths: CollectorPaths, value: string | undefined) {
@@ -917,16 +1179,182 @@ async function runScan(paths: CollectorPaths, json: boolean) {
   }
 }
 
-async function runSync(paths: CollectorPaths): Promise<number> {
-  const config = loadConfig(paths.configFile);
-  if (!config) {
-    console.error("尚未初始化，请先运行 meterleaf-collector init");
-    return 2;
+function readQuotaSummaryFetchedAt(summaryPath: string): string | null {
+  try {
+    const parsed = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+      fetchedAt?: unknown;
+    };
+    return typeof parsed?.fetchedAt === "string" ? parsed.fetchedAt : null;
+  } catch {
+    return null;
   }
+}
+
+function buildSyncStatusSnapshot(
+  paths: CollectorPaths,
+  config: CollectorConfig | null,
+  state: CollectorState | null,
+  outcome: SyncStatusOutcome,
+  options: {
+    now?: string;
+    configError?: string | null;
+    failureMessage?: string | null;
+  } = {},
+): SyncStatusSnapshot {
+  const updatedAt = options.now ?? new Date().toISOString();
+  const previous = readSyncStatus(join(paths.dataDir, SYNC_STATUS_FILE));
+  const summaryFetchedAt = readQuotaSummaryFetchedAt(
+    join(paths.dataDir, QUOTA_SUMMARY_FILE),
+  );
+  if (!state) {
+    return {
+      schemaVersion: SYNC_STATUS_SCHEMA_VERSION,
+      updatedAt,
+      outcome,
+      lastSuccessAt: previous?.lastSuccessAt ?? null,
+      lastFailureAt:
+        outcome === "ok"
+          ? (previous?.lastFailureAt ?? null)
+          : (previous?.lastFailureAt ?? updatedAt),
+      lastFailure:
+        options.failureMessage ??
+        (outcome === "ok" ? null : (previous?.lastFailure ?? null)),
+      configError: options.configError ?? null,
+      quotaSummaryFetchedAt:
+        summaryFetchedAt ?? previous?.quotaSummaryFetchedAt ?? null,
+      quotaSummaryIssue: previous?.quotaSummaryIssue ?? null,
+      pending: previous?.pending ?? emptyPendingCounts(),
+      trackedFiles: previous?.trackedFiles ?? emptyTrackedFiles(),
+      lastSources: previous?.lastSources ?? null,
+      agyRefreshLines: previous?.agyRefreshLines ?? [],
+      commandCodeStatus: previous?.commandCodeStatus ?? null,
+    };
+  }
+  const pendingRaw = state.pendingCounts();
+  const pending = {
+    usage: pendingRaw.usage,
+    account: pendingRaw.account,
+    quota: pendingRaw.quota,
+    otel: pendingRaw.otel,
+    total:
+      pendingRaw.usage +
+      pendingRaw.account +
+      pendingRaw.quota +
+      pendingRaw.otel,
+  };
+  const claudeFiles = state.cursors().length;
+  const codexFiles = state.codexFilePaths().length;
+  const agyFiles = state.agyFilePaths().length;
+  const ompFiles = state.ompFilePaths().length;
+  const agyForRefresh = agyReaderConfig(config);
+  const agyRefreshLines = agyForRefresh?.quotaRefresh
+    ? formatAgyRefreshLines(state, agyForRefresh)
+    : [];
+  const commandCodeStatus =
+    config?.commandcode?.enabled !== false
+      ? commandCodeStatusText(state.getMeta(COMMAND_CODE_STATUS_META))
+      : null;
+  const quotaSummaryIssueRaw = state.getMeta("last_quota_summary_issue") ?? "";
+  return {
+    schemaVersion: SYNC_STATUS_SCHEMA_VERSION,
+    updatedAt,
+    outcome,
+    lastSuccessAt: state.getMeta("last_success_at") ?? null,
+    lastFailureAt: state.getMeta("last_failure_at") ?? null,
+    lastFailure:
+      options.failureMessage ?? state.getMeta("last_failure") ?? null,
+    configError: options.configError ?? null,
+    quotaSummaryFetchedAt: summaryFetchedAt,
+    quotaSummaryIssue: quotaSummaryIssueRaw || null,
+    pending,
+    trackedFiles: {
+      claude: claudeFiles,
+      codex: codexFiles,
+      agy: agyFiles,
+      omp: ompFiles,
+      total: claudeFiles + codexFiles + agyFiles + ompFiles,
+    },
+    lastSources: state.getMeta("last_sources") || null,
+    agyRefreshLines,
+    commandCodeStatus: commandCodeStatus || null,
+  };
+}
+
+function persistSyncStatusSafe(
+  paths: CollectorPaths,
+  snapshot: SyncStatusSnapshot,
+) {
+  try {
+    writeSyncStatus(join(paths.dataDir, SYNC_STATUS_FILE), snapshot);
+  } catch {
+    // 运行态快照写入失败不覆盖 sync 本身的结果。
+  }
+}
+
+async function runSync(
+  paths: CollectorPaths,
+  options: {
+    json?: boolean;
+    refreshSummary?: boolean;
+    skipTasks?: boolean;
+  } = {},
+): Promise<number> {
+  const json = options.json === true;
+  const emitJson = (payload: {
+    outcome: "ran" | "busy" | "failed";
+    exitCode: number;
+    status?: SyncStatusSnapshot;
+    error?: string;
+  }) => {
+    if (json) console.log(JSON.stringify(payload));
+    return payload.exitCode;
+  };
+  const logOut = (line: string) => {
+    if (!json) console.log(line);
+  };
+  const logErr = (line: string) => {
+    if (!json) console.error(line);
+  };
+
+  const inspected = inspectConfig(paths.configFile);
+  if (!inspected.ok) {
+    const status = buildSyncStatusSnapshot(
+      paths,
+      null,
+      null,
+      inspected.missing ? "uninitialized" : "config-invalid",
+      { configError: inspected.error, failureMessage: inspected.error },
+    );
+    persistSyncStatusSafe(paths, status);
+    if (json) {
+      return emitJson({
+        outcome: "failed",
+        exitCode: 2,
+        status,
+        error: inspected.error,
+      });
+    }
+    if (inspected.missing) {
+      console.error("尚未初始化，请先运行 meterleaf-collector init");
+      return 2;
+    }
+    throw new Error(inspected.error);
+  }
+  const config = inspected.config;
   mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
   const release = acquireLock(paths.lockFile);
-  if (!release) return 0;
+  if (!release) {
+    if (json) {
+      const previous =
+        readSyncStatus(join(paths.dataDir, SYNC_STATUS_FILE)) ?? undefined;
+      return emitJson({ outcome: "busy", exitCode: 0, status: previous });
+    }
+    return 0;
+  }
   let state: CollectorState | null = null;
+  let finalOutcome: SyncStatusOutcome = "error";
+  let finalError: string | null = null;
+  let finalExitCode = 1;
   try {
     state = openState(paths);
     const report = collect(
@@ -944,7 +1372,7 @@ async function runSync(paths: CollectorPaths): Promise<number> {
     const quotaIssue = quotaIssueText(report);
     if (quotaIssue !== (state.getMeta("last_quota_issue") ?? "")) {
       state.setMeta("last_quota_issue", quotaIssue);
-      console.log(`${now} ${quotaIssue || "额度来源已恢复正常"}`);
+      logOut(`${now} ${quotaIssue || "额度来源已恢复正常"}`);
     }
     // status 不运行采集，保留本轮结果供它显示额外账户与各来源的状态。
     const profileState = JSON.stringify(report.profiles);
@@ -958,7 +1386,7 @@ async function runSync(paths: CollectorPaths): Promise<number> {
     const syncState = state;
     const logCommandCodeDiagnostic = (line: string) => {
       try {
-        console.error(line);
+        logErr(line);
       } catch {
         // 后台日志追加失败不能阻断后续普通用量推送。
       }
@@ -983,20 +1411,25 @@ async function runSync(paths: CollectorPaths): Promise<number> {
       state.setMeta("last_failure", result.error.message);
       // 推送失败或离线时，独占目录模式仍须同步本地额度摘要里的 Claude 登录映射，防止旧目录滞留。
       syncExclusiveClaudeSummaryLogins(paths, config, report);
-      console.error(
+      logErr(
         `${now} 推送失败（${result.error.kind}）: ${result.error.message}`,
       );
-      return 1;
+      finalOutcome = "push-failed";
+      finalError = result.error.message;
+      finalExitCode = 1;
+      return finalExitCode;
     }
     state.setMeta("last_success_at", now);
-    // 摘要只供本机会话参考，取回或写入出任何问题都不影响本轮推送的结果。
-    await refreshQuotaSummary(paths, config, state, report).catch(
-      (error: unknown) =>
-        console.error(
-          `${new Date().toISOString()} 额度摘要处理失败: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        ),
+    // 摘要只供本机会话与菜单栏参考，取回或写入出任何问题都不影响本轮推送的结果。
+    await refreshQuotaSummary(paths, config, state, report, {
+      activeRefresh: options.refreshSummary === true,
+      quiet: json,
+    }).catch((error: unknown) =>
+      logErr(
+        `${new Date().toISOString()} 额度摘要处理失败: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      ),
     );
     if (
       result.batches > 0 ||
@@ -1004,39 +1437,70 @@ async function runSync(paths: CollectorPaths): Promise<number> {
       report.malformed > 0 ||
       sources.some((item) => item.read > 0)
     ) {
-      console.log(
+      logOut(
         `${now} 已推送 ${result.batches} 批: 用量 ${result.usage}，账户 ${result.accounts}，额度 ${result.quotas}，OTEL ${result.otel}` +
           (summary ? `；来源 ${summary}` : "") +
           (report.rewound > 0 ? `；重读文件 ${report.rewound}` : "") +
           (report.malformed > 0 ? `；损坏行 ${report.malformed}` : ""),
       );
     }
+    finalOutcome = "ok";
+    finalError = null;
+    finalExitCode = 0;
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     state?.setMeta("last_failure_at", new Date().toISOString());
     state?.setMeta("last_failure", message);
-    console.error(`${new Date().toISOString()} 同步失败: ${message}`);
+    logErr(`${new Date().toISOString()} 同步失败: ${message}`);
+    finalOutcome = "error";
+    finalError = message;
+    finalExitCode = 1;
     return 1;
   } finally {
-    if (state) {
+    if (state && !options.skipTasks) {
       try {
         await runDueTasks(
           state,
           paths,
           config.tasks ?? [],
           claudeConfigDirs(paths, config),
+          () => new Date(),
+          json
+            ? {
+                log: (line) => console.error(line),
+                error: (line) => console.error(line),
+              }
+            : console,
         );
       } catch (error) {
-        console.error(
+        logErr(
           `${new Date().toISOString()} 额外任务调度失败: ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
       }
     }
+    const snapshot = buildSyncStatusSnapshot(
+      paths,
+      config,
+      state,
+      finalOutcome,
+      {
+        failureMessage: finalError,
+      },
+    );
+    persistSyncStatusSafe(paths, snapshot);
     state?.close();
     release();
+    if (json) {
+      emitJson({
+        outcome: finalExitCode === 0 ? "ran" : "failed",
+        exitCode: finalExitCode,
+        status: snapshot,
+        ...(finalError ? { error: finalError } : {}),
+      });
+    }
   }
 }
 
@@ -1083,9 +1547,12 @@ async function refreshQuotaSummary(
   config: CollectorConfig,
   state: CollectorState,
   report: CollectReport,
+  options: { activeRefresh?: boolean; quiet?: boolean } = {},
 ) {
   const summaryPath = join(paths.dataDir, QUOTA_SUMMARY_FILE);
-  const result = await fetchQuotaSummary(config);
+  const result = await fetchQuotaSummary(config, {
+    activeRefresh: options.activeRefresh,
+  });
   let issue = "";
   if ("summary" in result) {
     const agy = agyReaderConfig(config);
@@ -1137,7 +1604,9 @@ async function refreshQuotaSummary(
   }
   if (issue !== (state.getMeta("last_quota_summary_issue") ?? "")) {
     state.setMeta("last_quota_summary_issue", issue);
-    console.log(`${new Date().toISOString()} ${issue || "额度摘要已恢复"}`);
+    if (!options.quiet) {
+      console.log(`${new Date().toISOString()} ${issue || "额度摘要已恢复"}`);
+    }
   }
 }
 
@@ -1172,13 +1641,27 @@ async function runTasks(
   paths: CollectorPaths,
   args: string[],
   command: string[] | null,
-  values: { every?: string; timeout?: string; force?: boolean },
+  values: {
+    every?: string;
+    timeout?: string;
+    force?: boolean;
+    json?: boolean;
+  },
 ): Promise<number> {
-  const config = loadConfig(paths.configFile);
-  if (!config) {
-    console.error("尚未初始化，请先运行 meterleaf-collector init");
-    return 2;
+  const json = values.json === true;
+  const inspected = inspectConfig(paths.configFile);
+  if (!inspected.ok) {
+    if (json) {
+      console.log(JSON.stringify({ ok: false, error: inspected.error }));
+      return 2;
+    }
+    if (inspected.missing) {
+      console.error("尚未初始化，请先运行 meterleaf-collector init");
+      return 2;
+    }
+    throw new Error(inspected.error);
   }
+  const config = inspected.config;
   const tasks = config.tasks ?? [];
   const action = args[0] ?? "list";
   const name = args[1];
@@ -1302,7 +1785,18 @@ async function runTasks(
     // 与后台 sync 共用运行锁，手动运行不会与同一任务的定时运行重叠。
     const release = acquireLock(paths.lockFile);
     if (!release) {
-      console.error("后台同步正在运行，稍后再试");
+      if (json) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            busy: true,
+            name: task.name,
+            error: "后台同步正在运行，稍后再试",
+          }),
+        );
+      } else {
+        console.error("后台同步正在运行，稍后再试");
+      }
       return 1;
     }
     let state: CollectorState | null = null;
@@ -1314,9 +1808,25 @@ async function runTasks(
         claudeConfigDirs(paths, config),
       );
       recordTaskResult(state, task.name, result);
-      if (result.output) console.log(result.output);
-      console.log(`任务 ${task.name}: ${describeResult(result)}`);
-      return taskSucceeded(result) ? 0 : 1;
+      const ok = taskSucceeded(result);
+      if (json) {
+        console.log(
+          JSON.stringify({
+            ok,
+            name: task.name,
+            startedAt: result.startedAt,
+            durationMs: result.durationMs,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            output: result.output,
+            summary: describeResult(result),
+          }),
+        );
+      } else {
+        if (result.output) console.log(result.output);
+        console.log(`任务 ${task.name}: ${describeResult(result)}`);
+      }
+      return ok ? 0 : 1;
     } finally {
       state?.close();
       release();
@@ -1326,24 +1836,26 @@ async function runTasks(
   return 2;
 }
 
-function runBindHistory(paths: CollectorPaths): number {
+function runBindHistory(paths: CollectorPaths, json = false): number {
+  const emitErr = (error: string) => {
+    if (json) console.log(JSON.stringify({ ok: false, error }));
+    else console.error(error);
+    return 1;
+  };
   const config = loadConfig(paths.configFile);
   if (config?.claude?.profilesDir) {
-    console.error(
+    return emitErr(
       `当前配置仅采集 ${config.claude.profilesDir} 中的 Claude 账号目录，不读取默认 .claude.json，无需执行 bind-history。`,
     );
-    return 1;
   }
   const snapshot = readClaudeJson(paths.claudeJson);
   if (!snapshot?.account) {
-    console.error("未能从 .claude.json 读取当前登录账户，无法绑定历史。");
-    return 1;
+    return emitErr("未能从 .claude.json 读取当前登录账户，无法绑定历史。");
   }
   mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
   const release = acquireLock(paths.lockFile);
   if (!release) {
-    console.error("sync 正在运行，请稍后重试。");
-    return 1;
+    return emitErr("sync 正在运行，请稍后重试。");
   }
   const state = openState(paths);
   try {
@@ -1353,17 +1865,29 @@ function runBindHistory(paths: CollectorPaths): number {
     const previous = state.binding();
     state.setBinding({ accountUuid, before });
     const changed = state.reattribute(null);
-    if (previous) {
+    if (json) {
       console.log(
-        `已替换原有绑定（${shortId(previous.accountUuid)}，${previous.before} 之前）。`,
+        JSON.stringify({
+          ok: true,
+          accountUuid: shortId(accountUuid),
+          before,
+          changed,
+          replaced: Boolean(previous),
+        }),
+      );
+    } else {
+      if (previous) {
+        console.log(
+          `已替换原有绑定（${shortId(previous.accountUuid)}，${previous.before} 之前）。`,
+        );
+      }
+      console.log(
+        `已声明 ${before} 之前的历史用量属于当前账户 ${shortId(accountUuid)}。`,
+      );
+      console.log(
+        `${changed} 条已采集事件改变归属，下次 sync 时上传；尚未采集的历史会在读取时按此归属。`,
       );
     }
-    console.log(
-      `已声明 ${before} 之前的历史用量属于当前账户 ${shortId(accountUuid)}。`,
-    );
-    console.log(
-      `${changed} 条已采集事件改变归属，下次 sync 时上传；尚未采集的历史会在读取时按此归属。`,
-    );
     return 0;
   } finally {
     state.close();
@@ -1542,7 +2066,193 @@ export function formatAgyRefreshLines(
   return lines;
 }
 
-function runStatus(paths: CollectorPaths) {
+function structuredServiceStatus() {
+  const legacy = new Map(
+    legacyAgents().map((agent) => [agent.label, agent.path]),
+  );
+  const bundle = process.platform === "darwin" ? appBundleOf() : null;
+  const resolveAgent = (label: string, plistName: string) => {
+    const legacyPath = legacy.get(label);
+    if (legacyPath && existsSync(legacyPath)) {
+      return {
+        status: "legacy-installed",
+        label: "已安装（旧式 LaunchAgent）",
+      };
+    }
+    if (bundle) {
+      const st = serviceStatus(bundle, plistName);
+      return { status: st, label: serviceStatusLabels[st] };
+    }
+    return { status: "not-registered", label: "未安装" };
+  };
+  const sync = resolveAgent(SERVICE_LABEL, SERVICE_PLIST);
+  const otelRelay = resolveAgent(OTEL_RELAY_LABEL, OTEL_RELAY_PLIST);
+  const hasLegacy =
+    sync.status === "legacy-installed" ||
+    otelRelay.status === "legacy-installed";
+  const mode = hasLegacy ? "legacy" : bundle ? "app-bundle" : "none";
+  return {
+    mode,
+    bundlePath: bundle,
+    isDevBundle: Boolean(bundle && basename(bundle) === "Meterleaf Dev.app"),
+    sync,
+    otelRelay,
+  };
+}
+
+function runStatusJson(paths: CollectorPaths) {
+  const inspected = inspectConfig(paths.configFile);
+  const config = inspected.ok ? inspected.config : null;
+  const services = structuredServiceStatus();
+  const discoveredProfiles = config?.claude?.profilesDir
+    ? discoverClaudeProfiles(
+        config.claude.profilesDir,
+        config.claude.statuslineCacheDir ?? null,
+      )
+    : null;
+  const codex = codexReaderConfig(config);
+  const opencode = opencodeReaderConfig(config);
+  const agy = agyReaderConfig(config);
+  const omp = ompReaderConfig(config);
+  const agyInstances =
+    agy && isAgyExplicitScope(agy) ? agyInstanceAccounts(agy) : [];
+
+  const isCustomChannels = Boolean(config?.channelAccounts);
+  const channelRules = (
+    config?.channelAccounts ?? DEFAULT_CHANNEL_ACCOUNTS
+  ).map((rule) => ({
+    source: rule.source,
+    channel: rule.channel,
+    id: rule.id,
+    name: rule.name,
+    platform: rule.platform,
+    kind: rule.kind,
+    plan: rule.plan ?? null,
+    builtIn: !isCustomChannels,
+  }));
+
+  let syncStatus = readSyncStatus(join(paths.dataDir, SYNC_STATUS_FILE));
+  const taskItems: {
+    name: string;
+    everyMinutes: number;
+    timeoutSeconds: number;
+    command: string[];
+    stateDir: string;
+    lastResult: ReturnType<typeof lastTaskResult>;
+  }[] = [];
+
+  let state: CollectorState | null = null;
+  if (existsSync(paths.stateFile)) {
+    try {
+      state = new CollectorState(paths.stateFile);
+      const outcome: SyncStatusOutcome = !inspected.ok
+        ? inspected.missing
+          ? "uninitialized"
+          : "config-invalid"
+        : (syncStatus?.outcome ??
+          (state.getMeta("last_failure_at") &&
+          (!state.getMeta("last_success_at") ||
+            Date.parse(state.getMeta("last_failure_at")!) >
+              Date.parse(state.getMeta("last_success_at")!))
+            ? "push-failed"
+            : state.getMeta("last_success_at")
+              ? "ok"
+              : "ok"));
+      syncStatus = buildSyncStatusSnapshot(paths, config, state, outcome, {
+        now: syncStatus?.updatedAt ?? new Date().toISOString(),
+        configError: inspected.ok ? null : inspected.error,
+      });
+      for (const task of config?.tasks ?? []) {
+        taskItems.push({
+          name: task.name,
+          everyMinutes: task.everyMinutes,
+          timeoutSeconds: task.timeoutSeconds,
+          command: task.command,
+          stateDir: join(paths.dataDir, "tasks", task.name),
+          lastResult: lastTaskResult(state, task.name),
+        });
+      }
+    } finally {
+      state?.close();
+    }
+  } else {
+    for (const task of config?.tasks ?? []) {
+      taskItems.push({
+        name: task.name,
+        everyMinutes: task.everyMinutes,
+        timeoutSeconds: task.timeoutSeconds,
+        command: task.command,
+        stateDir: join(paths.dataDir, "tasks", task.name),
+        lastResult: null,
+      });
+    }
+    if (!inspected.ok && !syncStatus) {
+      syncStatus = buildSyncStatusSnapshot(
+        paths,
+        null,
+        null,
+        inspected.missing ? "uninitialized" : "config-invalid",
+        { configError: inspected.error, failureMessage: inspected.error },
+      );
+    }
+  }
+
+  console.log(
+    JSON.stringify({
+      schemaVersion: 1,
+      version: COLLECTOR_VERSION,
+      dataDir: paths.dataDir,
+      configFile: paths.configFile,
+      logDir: paths.logDir,
+      initialized: inspected.ok || !inspected.missing,
+      configValid: inspected.ok,
+      configVersion: inspected.version,
+      configError: inspected.ok ? null : inspected.error,
+      configIssues: inspected.ok ? [] : inspected.issues,
+      config: config ? sanitizeConfigForUi(config) : null,
+      otelPort: config?.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT,
+      effectiveChannelAccounts: channelRules,
+      claudeDiscoveredProfiles: (discoveredProfiles ?? []).map((profile) =>
+        basename(profile.configDir),
+      ),
+      agyDiscoveredInstances: agyInstances.map((item) => ({
+        name: item.key ?? item.profile ?? basename(item.appDataDir),
+        appDataDir: item.appDataDir,
+        hasAccount: Boolean(item.account),
+      })),
+      sourceHealth: {
+        codexEnabled: codex !== null,
+        codexPath: codex?.home ?? null,
+        codexExists: codex ? existsSync(codex.home) : false,
+        opencodeEnabled: opencode !== null,
+        opencodePath: opencode?.database ?? null,
+        opencodeExists: opencode ? existsSync(opencode.database) : false,
+        agyEnabled: agy !== null,
+        agyPath: agy?.conversationsDir ?? null,
+        agyExists: agy
+          ? Boolean(
+              existsSync(agy.conversationsDir) ||
+              (agy.poolAccountsFile && existsSync(agy.poolAccountsFile)) ||
+              (agy.appDataDirs && agy.appDataDirs.some((d) => existsSync(d))),
+            )
+          : false,
+        ompEnabled: omp !== null,
+        ompPath: omp?.sessionsDir ?? null,
+        ompExists: omp ? existsSync(omp.sessionsDir) : false,
+        commandCodeEnabled: config?.commandcode?.enabled !== false,
+      },
+      services,
+      syncStatus,
+      tasks: taskItems,
+    }),
+  );
+}
+
+function runStatus(paths: CollectorPaths, json = false) {
+  if (json) {
+    runStatusJson(paths);
+    return;
+  }
   const config = loadConfig(paths.configFile);
   console.log(`数据目录: ${paths.dataDir}`);
   if (config) {
@@ -1759,6 +2469,10 @@ export async function main(argv: string[]): Promise<number> {
       "source-id": { type: "string" },
       force: { type: "boolean" },
       json: { type: "boolean" },
+      "refresh-summary": { type: "boolean" },
+      "skip-tasks": { type: "boolean" },
+      "expected-version": { type: "string" },
+      patch: { type: "string" },
       "claude-json": { type: "string" },
       log: { type: "boolean" },
       every: { type: "string" },
@@ -1780,7 +2494,12 @@ export async function main(argv: string[]): Promise<number> {
       runInit(paths, values);
       return 0;
     case "server":
+      if (positionals[1] === "test") {
+        return await runServerTest(paths, positionals[2], values.json === true);
+      }
       return runServer(paths, positionals[1]);
+    case "config":
+      return await runConfigCommand(paths, positionals.slice(1), values);
     case "statusline-cache":
       return runStatuslineCache(paths, positionals[1]);
     case "claude-profiles":
@@ -1788,16 +2507,31 @@ export async function main(argv: string[]): Promise<number> {
     case "otel-headers":
       return runOtelHeaders(paths);
     case "otel-relay":
+      if (positionals[1] === "restart") {
+        const result = restartOtelRelayService(appBundleOf(), legacyAgents());
+        if (values.json) {
+          console.log(JSON.stringify(result));
+        } else if (result.ok) {
+          console.log(result.output);
+        } else {
+          console.error(result.output);
+        }
+        return result.ok ? 0 : 1;
+      }
       return await runOtelRelay(paths);
     case "bind-history":
-      return runBindHistory(paths);
+      return runBindHistory(paths, values.json === true);
     case "scan":
       await runScan(paths, values.json === true);
       return 0;
     case "sync":
-      return runSync(paths);
+      return runSync(paths, {
+        json: values.json === true,
+        refreshSummary: values["refresh-summary"] === true,
+        skipTasks: values["skip-tasks"] === true,
+      });
     case "status":
-      runStatus(paths);
+      runStatus(paths, values.json === true);
       return 0;
     case "tasks":
       return await runTasks(paths, positionals.slice(1), trailing, values);

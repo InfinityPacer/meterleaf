@@ -133,25 +133,32 @@ export function registerIngestRoutes(
 }
 
 /**
- * 采集器用同一把写入密钥读取订阅额度摘要，交给本机会话；网页数据接口仍只认 GitHub 登录。
- * 报表首次计算期间返回 202，采集器保留上一份摘要。
+ * 采集器用同一把写入密钥读取订阅额度摘要，交给本机会话与菜单栏应用；网页数据接口仍只认 GitHub 登录。
+ * 报表首次计算期间返回 202，采集器保留上一份摘要；`?refresh=1` 表示手动触发的活跃刷新。
  */
 export function registerQuotaSummaryRoute(
   app: FastifyInstance,
   keys: readonly IngestKey[],
-  read: () => Promise<QuotaSummary>,
+  read: (options?: { activeRefresh?: boolean }) => Promise<QuotaSummary>,
 ) {
   if (!keys.length) return;
-  app.get(QUOTA_SUMMARY_PATH, async (request, reply) => {
-    reply.header("Cache-Control", "no-store");
-    if (!matchIngestKey(request.headers.authorization, keys))
-      return reply.code(401).send({ error: "invalid ingest key" });
-    try {
-      return await read();
-    } catch (error) {
-      if ((error as { code?: unknown } | null)?.code === "ERR_REPORT_BUILDING")
-        return reply.code(202).send({ status: "building" });
-      throw error;
-    }
-  });
+  app.get<{ Querystring: { refresh?: string } }>(
+    QUOTA_SUMMARY_PATH,
+    async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!matchIngestKey(request.headers.authorization, keys))
+        return reply.code(401).send({ error: "invalid ingest key" });
+      const activeRefresh =
+        request.query.refresh === "1" || request.query.refresh === "true";
+      try {
+        return await read({ activeRefresh });
+      } catch (error) {
+        if (
+          (error as { code?: unknown } | null)?.code === "ERR_REPORT_BUILDING"
+        )
+          return reply.code(202).send({ status: "building" });
+        throw error;
+      }
+    },
+  );
 }

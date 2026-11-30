@@ -449,6 +449,58 @@ export function uninstallLaunchd(
   return steps;
 }
 
+/**
+ * 仅定向重启 OTEL 本机中继，不打断每分钟运行的同步任务。
+ * 优先使用 launchctl kickstart -k；未加载时按当前安装模式尝试重新启用中继任务。
+ */
+export function restartOtelRelayService(
+  bundle: string | null,
+  legacy: readonly LegacyAgent[],
+): { ok: boolean; method: string; output: string } {
+  requireDarwin("otel-relay restart");
+  const target = `${domain()}/${OTEL_RELAY_LABEL}`;
+  const kicked = spawn(["/bin/launchctl", "kickstart", "-k", target]);
+  if (kicked.ok) {
+    return {
+      ok: true,
+      method: "launchctl-kickstart",
+      output: kicked.output || `已重启 ${OTEL_RELAY_LABEL}`,
+    };
+  }
+  const legacyRelay = legacy.find((item) => item.label === OTEL_RELAY_LABEL);
+  if (legacyRelay && existsSync(legacyRelay.path)) {
+    spawn(["/bin/launchctl", "bootout", target]);
+    const loaded = spawn([
+      "/bin/launchctl",
+      "bootstrap",
+      domain(),
+      legacyRelay.path,
+    ]);
+    return {
+      ok: loaded.ok,
+      method: "legacy-bootstrap",
+      output: loaded.output || `已重新加载 ${OTEL_RELAY_LABEL}`,
+    };
+  }
+  if (bundle) {
+    const status = serviceStatus(bundle, OTEL_RELAY_PLIST);
+    if (status !== "not-registered") {
+      helper(bundle, "unregister", OTEL_RELAY_PLIST);
+    }
+    const registered = helper(bundle, "register", OTEL_RELAY_PLIST);
+    return {
+      ok: registered.ok && registered.status === "enabled",
+      method: "smappservice-reregister",
+      output: registered.output || `OTEL 中继状态: ${registered.status}`,
+    };
+  }
+  return {
+    ok: false,
+    method: "none",
+    output: kicked.output || "未找到已安装的 OTEL 中继后台任务",
+  };
+}
+
 const logLimitBytes = 1024 * 1024;
 
 /** 追加一行日志；超过 1 MiB 时保留一份 .1 旧文件，避免后台任务无限增长。 */
