@@ -118,6 +118,8 @@ interface CacheEntry {
   value: LedgerView;
   lastUsed: number;
   refreshing: boolean;
+  // TEMP(quota-drift): 供 awaitRefresh 等待正在进行的刷新更新完 entry.value。
+  refreshTask?: Promise<void>;
   lastError: SafeErrorSummary | null;
   sync?: SyncStatus;
   /** 已排队或已落盘内容的摘要；未知时为 undefined，下次持久化必定写入。 */
@@ -189,8 +191,10 @@ function expireWindow(window: AccountWindow | null, now: number) {
     deltaPercent: null,
     reason: "expired",
   };
+  // TEMP(quota-drift): 窗口过期清零后不得残留漂移估算标记。
+  const { estimated: _estimated, ...rest } = window;
   return {
-    ...window,
+    ...rest,
     percent: 0,
     state: "expired" as const,
     stale: true,
@@ -363,6 +367,8 @@ export class ViewService {
     basis: UsdBasis,
     sync?: SyncStatus,
     refresh = true,
+    // TEMP(quota-drift): 允许摘要读取在账本 revision 推进时等待本次增量刷新完成再返回。
+    awaitRefresh = false,
   ): Promise<ReportView> {
     if (this.closed)
       return Promise.reject(reportError("ERR_REPORT_WORKER_UNAVAILABLE"));
@@ -373,13 +379,33 @@ export class ViewService {
       cached.lastUsed = this.now();
       if (currentSync) cached.sync = currentSync;
       const refreshSync = currentSync ?? cached.sync;
+      let refreshTask: Promise<void> | undefined;
       if (
         refresh &&
         !cached.refreshing &&
         !this.closed &&
         (refreshSync || !this.getSyncStatus)
       ) {
-        void this.refreshEntry(cached, refreshSync, "read");
+        refreshTask = this.refreshEntry(cached, refreshSync, "read");
+      }
+      // TEMP(quota-drift): 等待刷新写回最新 entry.value；若进入时已有旧刷新在途，结束后再补刷一次以纳入最新写入。
+      if (awaitRefresh && refresh) {
+        const pending = refreshTask ?? cached.refreshTask;
+        if (pending) {
+          const waitedExisting = !refreshTask;
+          return pending.then(async () => {
+            let latest = this.cache.get(key) ?? cached;
+            if (
+              waitedExisting &&
+              !this.closed &&
+              (refreshSync || !this.getSyncStatus)
+            ) {
+              await this.refreshEntry(latest, refreshSync, "read");
+              latest = this.cache.get(key) ?? latest;
+            }
+            return this.publicResult(latest, currentSync);
+          });
+        }
       }
       return Promise.resolve(this.publicResult(cached, currentSync));
     }
@@ -874,8 +900,12 @@ export class ViewService {
         });
       })
       .finally(() => {
-        if (this.cache.get(entry.key) === entry) entry.refreshing = false;
+        if (this.cache.get(entry.key) === entry) {
+          entry.refreshing = false;
+          if (entry.refreshTask === task) entry.refreshTask = undefined;
+        }
       });
+    entry.refreshTask = task;
     return task;
   }
 
