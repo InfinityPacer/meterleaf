@@ -385,6 +385,29 @@ final class AppStore {
     commitAccountDisplay(order: base, grouping: nil)
   }
 
+  /// 将拖拽完成的可见账户顺序一次写回总排序表，保持未展示账户在原槽位不动。
+  func applyVisibleAccountOrder(_ nextVisibleIds: [String]) {
+    let currentVisibleIds = orderedAccounts.map(\.id)
+    guard nextVisibleIds.count == currentVisibleIds.count,
+          Set(nextVisibleIds) == Set(currentVisibleIds),
+          nextVisibleIds != currentVisibleIds else {
+      return
+    }
+    let visibleSet = Set(currentVisibleIds)
+    var base = currentOrderBase()
+    var slotIndices: [Int] = []
+    var seen = Set<String>()
+    for (idx, id) in base.enumerated() where visibleSet.contains(id) && !seen.contains(id) {
+      seen.insert(id)
+      slotIndices.append(idx)
+    }
+    guard slotIndices.count == nextVisibleIds.count else { return }
+    for (i, slotIdx) in slotIndices.enumerated() {
+      base[slotIdx] = nextVisibleIds[i]
+    }
+    commitAccountDisplay(order: base, grouping: nil)
+  }
+
   func moveAccountStep(id: String, direction: Int, withinGroup groupIds: Set<String>? = nil) {
     let list = groupIds == nil
       ? orderedAccounts.map(\.id)

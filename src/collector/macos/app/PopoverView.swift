@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// 放在浮窗顶栏与底栏背景中的原生拖拽层，在无边框 NSPanel 内可靠触发系统窗口拖动，
-/// 不拦截前景按钮与卡片点击。
+/// 放在浮窗顶栏与底栏背景中的原生拖拽层，在禁用全局背景拖拽的无边框 NSPanel 内
+/// 通过 performDrag 显式触发系统窗口拖动，既不拦截前景按钮，也不干扰卡片排序拖拽。
 private struct WindowDragSurface: NSViewRepresentable {
   func makeNSView(context: Context) -> NSView {
     DragHandlingView()
@@ -11,10 +11,123 @@ private struct WindowDragSurface: NSViewRepresentable {
   func updateNSView(_ nsView: NSView, context: Context) {}
 
   private final class DragHandlingView: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
       window?.performDrag(with: event)
+    }
+  }
+}
+
+/// 排序拖拽期间在列表上下边缘 60Hz 驱动外层 NSScrollView 平滑滚动，并在滚动推进后回调更新卡片位置与换位。
+@MainActor
+final class DragAutoScroller {
+  weak var scrollView: NSScrollView?
+  private var timer: Timer?
+  private var onScrollTick: (() -> Void)?
+  var pointerViewportY: CGFloat = 0
+  var viewportHeight: CGFloat = 0
+
+  var currentScrollY: CGFloat {
+    guard let sv = scrollView else { return 0 }
+    return max(0, sv.documentVisibleRect.origin.y)
+  }
+
+  func start(onScrollTick: @escaping () -> Void) {
+    stop()
+    self.onScrollTick = onScrollTick
+    let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.tick()
+      }
+    }
+    RunLoop.main.add(t, forMode: .common)
+    timer = t
+  }
+
+  func stop() {
+    timer?.invalidate()
+    timer = nil
+    onScrollTick = nil
+  }
+
+  /// 执行单帧边缘滚动计算；暴露给集成测试验证滚动方向与边界钳位。
+  @discardableResult
+  func stepScrollOnce() -> Bool {
+    guard let sv = scrollView,
+          let doc = sv.documentView else {
+      return false
+    }
+    let visibleRect = sv.documentVisibleRect
+    let maxY = max(0, doc.bounds.height - visibleRect.height)
+    guard maxY > 1 else { return false }
+
+    let vh = viewportHeight > 0 ? viewportHeight : visibleRect.height
+    let edgeZone = min(64, vh * 0.24)
+    guard edgeZone > 1 else { return false }
+
+    let deltaY: CGFloat
+    if pointerViewportY < edgeZone {
+      let ratio = min(max((edgeZone - pointerViewportY) / edgeZone, 0), 1.5)
+      let step = 3.0 + ratio * 10.0
+      deltaY = doc.isFlipped ? -step : step
+    } else if pointerViewportY > vh - edgeZone {
+      let ratio = min(max((pointerViewportY - (vh - edgeZone)) / edgeZone, 0), 1.5)
+      let step = 3.0 + ratio * 10.0
+      deltaY = doc.isFlipped ? step : -step
+    } else {
+      return false
+    }
+
+    let nextY = min(max(visibleRect.origin.y + deltaY, 0), maxY)
+    guard abs(nextY - visibleRect.origin.y) > 0.25 else { return false }
+    sv.contentView.scroll(to: NSPoint(x: visibleRect.origin.x, y: nextY))
+    sv.reflectScrolledClipView(sv.contentView)
+    return true
+  }
+
+  private func tick() {
+    if stepScrollOnce() {
+      onScrollTick?()
+    }
+  }
+}
+
+private struct ScrollViewFinder: NSViewRepresentable {
+  let scroller: DragAutoScroller
+
+  func makeNSView(context: Context) -> NSView {
+    let view = PassthroughView()
+    DispatchQueue.main.async { [weak view] in
+      if let sv = view?.enclosingScrollView {
+        scroller.scrollView = sv
+      }
+    }
+    return view
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {
+    DispatchQueue.main.async { [weak nsView] in
+      if let sv = nsView?.enclosingScrollView, scroller.scrollView !== sv {
+        scroller.scrollView = sv
+      }
+    }
+  }
+
+  private final class PassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+}
+
+private extension View {
+  @ViewBuilder
+  func onTapIf(_ enabled: Bool, perform action: @escaping () -> Void) -> some View {
+    if enabled {
+      self.onTapGesture(perform: action)
+    } else {
+      self
     }
   }
 }
@@ -23,6 +136,21 @@ struct PopoverView: View {
   @Bindable var store: AppStore
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  // 排序拖拽状态（保持 VStack 布局静止，邻居卡片用 offset 让位，彻底消除换位跳动与光标错位）
+  @State private var draggingAccountId: String? = nil
+  @State private var draggingGroupIds: Set<String>? = nil
+  @State private var dragMovableIds: [String] = []
+  @State private var dragSourceIndex: Int = 0
+  @State private var dragTargetIndex: Int = 0
+  @State private var dragStartPointerViewportY: CGFloat = 0
+  @State private var dragStartScrollY: CGFloat = 0
+  @State private var dragVisualOffsetY: CGFloat = 0
+  @State private var isSettlingDrag: Bool = false
+  @State private var settleWorkItem: DispatchWorkItem? = nil
+  @State private var pendingCommitOrder: [String]? = nil
+  @State private var cardFrames: [String: CGRect] = [:]
+  @State private var autoScroller = DragAutoScroller()
 
   private var colors: MeterleafColors {
     MeterleafColors(scheme: scheme, palette: store.palette)
@@ -42,6 +170,38 @@ struct PopoverView: View {
         .stroke(colors.glassBorder, lineWidth: 0.75)
     )
     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .onChange(of: store.isEditingOrder) { _, editing in
+      if !editing {
+        flushPendingCommitAndReset()
+      }
+    }
+    .onDisappear {
+      flushPendingCommitAndReset()
+    }
+  }
+
+  private func flushPendingCommitAndReset() {
+    settleWorkItem?.cancel()
+    settleWorkItem = nil
+    autoScroller.stop()
+    let pending = pendingCommitOrder
+    pendingCommitOrder = nil
+    var tx = Transaction()
+    tx.disablesAnimations = true
+    withTransaction(tx) {
+      if let pending {
+        store.applyVisibleAccountOrder(pending)
+      }
+      draggingAccountId = nil
+      draggingGroupIds = nil
+      dragMovableIds = []
+      dragSourceIndex = 0
+      dragTargetIndex = 0
+      dragStartPointerViewportY = 0
+      dragStartScrollY = 0
+      dragVisualOffsetY = 0
+      isSettlingDrag = false
+    }
   }
 
   // MARK: - 2-Metric Hero Header (今日金额 + 今日 Tokens)
@@ -77,6 +237,7 @@ struct PopoverView: View {
               .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
           }
         }
+        .allowsHitTesting(false)
         Spacer(minLength: 4)
         HStack(spacing: 5) {
           if canReorder {
@@ -143,11 +304,13 @@ struct PopoverView: View {
           }
         }
       }
+      .allowsHitTesting(false)
 
       Text(subMetricsText(today: today))
         .font(.system(size: 11.5).monospacedDigit())
         .foregroundStyle(colors.muted)
         .lineLimit(1)
+        .allowsHitTesting(false)
     }
     .padding(.horizontal, 16)
     .padding(.top, 14)
@@ -186,7 +349,7 @@ struct PopoverView: View {
           .padding(.vertical, 6)
       } else {
         ScrollView(.vertical, showsIndicators: false) {
-          LazyVStack(spacing: 8) {
+          VStack(spacing: 8) {
             if store.isEditingOrder {
               HStack(spacing: 6) {
                 Image(systemName: "hand.draw")
@@ -254,9 +417,17 @@ struct PopoverView: View {
           .padding(.horizontal, 12)
           .padding(.top, 2)
           .padding(.bottom, 14)
+          .coordinateSpace(name: "accountListContent")
+          .background(ScrollViewFinder(scroller: autoScroller))
         }
         .scrollIndicators(.hidden)
         .frame(maxHeight: 468)
+        .coordinateSpace(name: "accountScrollViewport")
+        .onGeometryChange(for: CGFloat.self) { proxy in
+          proxy.size.height
+        } action: { height in
+          autoScroller.viewportHeight = height
+        }
         .mask(
           VStack(spacing: 0) {
             Color.black
@@ -281,11 +452,14 @@ struct PopoverView: View {
     groupIds: Set<String>?,
     now: Date
   ) -> some View {
+    let isDragging = store.isEditingOrder && draggingAccountId == account.id
+    let lifted = isDragging && !isSettlingDrag
     let card = AccountCardView(
       account: account,
       isLocal: store.isLocalAccount(account),
       expanded: !store.isEditingOrder && store.expandedAccounts.contains(account.id),
       editingOrder: store.isEditingOrder,
+      isDragging: lifted,
       canMoveUp: index > 0,
       canMoveDown: index + 1 < total,
       colors: colors,
@@ -310,17 +484,225 @@ struct PopoverView: View {
 
     return Group {
       if store.isEditingOrder {
+        let shiftY = neighborShiftY(for: account.id)
+        let visualOffsetY = isDragging ? dragVisualOffsetY : shiftY
         card
-          .draggable(account.id)
-          .dropDestination(for: String.self) { items, _ in
-            guard let dragged = items.first, dragged != account.id else { return false }
-            store.reorderAccount(activeId: dragged, overId: account.id, withinGroup: groupIds)
-            return true
+          .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("accountListContent"))
+          } action: { rect in
+            if draggingAccountId == nil {
+              cardFrames[account.id] = rect
+            }
           }
+          .scaleEffect(lifted ? 1.015 : 1.0)
+          .shadow(
+            color: lifted ? Color.black.opacity(scheme == .dark ? 0.42 : 0.16) : .clear,
+            radius: lifted ? 14 : 0,
+            y: lifted ? 6 : 0
+          )
+          .gesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named("accountScrollViewport"))
+              .onChanged { value in
+                handleCardDragChanged(accountId: account.id, groupIds: groupIds, value: value)
+              }
+              .onEnded { _ in
+                handleCardDragEnded(accountId: account.id)
+              }
+          )
+          .offset(y: visualOffsetY)
+          .zIndex(isDragging ? 10 : 0)
       } else {
         card
       }
     }
+  }
+
+  /// 拖拽期间静止的邻居卡片根据目标槽位做纯视觉让位，绝不改写 VStack 顺序。
+  private func neighborShiftY(for accountId: String) -> CGFloat {
+    guard let activeId = draggingAccountId,
+          activeId != accountId,
+          let activeFrame = cardFrames[activeId],
+          let idx = dragMovableIds.firstIndex(of: accountId) else {
+      return 0
+    }
+    let stride = activeFrame.height + 8
+    if dragSourceIndex < dragTargetIndex {
+      if idx > dragSourceIndex && idx <= dragTargetIndex {
+        return -stride
+      }
+    } else if dragSourceIndex > dragTargetIndex {
+      if idx >= dragTargetIndex && idx < dragSourceIndex {
+        return stride
+      }
+    }
+    return 0
+  }
+
+  /// 计算当被拖卡片落到第 targetIdx 位时，该槽位在内容坐标系中的顶边 Y。
+  private func landingSlotTop(for targetIdx: Int, activeId: String) -> CGFloat {
+    guard let firstId = dragMovableIds.first,
+          let baseTop = cardFrames[firstId]?.minY else {
+      return cardFrames[activeId]?.minY ?? 0
+    }
+    let others = dragMovableIds.filter { $0 != activeId }
+    let clamped = min(max(targetIdx, 0), others.count)
+    var y = baseTop
+    for i in 0..<clamped {
+      let h = cardFrames[others[i]]?.height ?? 0
+      y += h + 8
+    }
+    return y
+  }
+
+  /// 用 closest-center 策略在所有候选落位中挑选距离被拖卡片中心最近的索引，严格单调、零抖动。
+  private func computeTargetIndex(visualMidY: CGFloat, activeId: String, activeHeight: CGFloat) -> Int {
+    guard let firstId = dragMovableIds.first,
+          let baseTop = cardFrames[firstId]?.minY else {
+      return dragSourceIndex
+    }
+    let others = dragMovableIds.filter { $0 != activeId }
+    var bestIdx = 0
+    var bestDist = CGFloat.greatestFiniteMagnitude
+    var y = baseTop
+    for k in 0...others.count {
+      let center = y + activeHeight / 2
+      let dist = abs(visualMidY - center)
+      if dist < bestDist {
+        bestDist = dist
+        bestIdx = k
+      }
+      if k < others.count {
+        y += (cardFrames[others[k]]?.height ?? 0) + 8
+      }
+    }
+    return bestIdx
+  }
+
+  private func handleCardDragChanged(
+    accountId: String,
+    groupIds: Set<String>?,
+    value: DragGesture.Value
+  ) {
+    if isSettlingDrag {
+      flushPendingCommitAndReset()
+    }
+
+    autoScroller.pointerViewportY = value.location.y
+
+    if draggingAccountId != accountId {
+      let allIds = store.orderedAccounts.map(\.id)
+      let movable = groupIds == nil ? allIds : allIds.filter { groupIds!.contains($0) }
+      guard let srcIdx = movable.firstIndex(of: accountId) else { return }
+
+      draggingAccountId = accountId
+      draggingGroupIds = groupIds
+      dragMovableIds = movable
+      dragSourceIndex = srcIdx
+      dragTargetIndex = srcIdx
+      dragStartPointerViewportY = value.startLocation.y
+      dragStartScrollY = autoScroller.currentScrollY
+      isSettlingDrag = false
+      autoScroller.start {
+        syncDraggedCardPosition()
+      }
+    }
+
+    syncDraggedCardPosition()
+  }
+
+  private func syncDraggedCardPosition() {
+    guard let activeId = draggingAccountId,
+          !isSettlingDrag,
+          let activeFrame = cardFrames[activeId],
+          activeFrame.height > 0 else {
+      return
+    }
+
+    let mouseDeltaDown = autoScroller.pointerViewportY - dragStartPointerViewportY
+    let scrollDeltaDown = autoScroller.currentScrollY - dragStartScrollY
+    var nextOffsetY = mouseDeltaDown + scrollDeltaDown
+
+    if let firstId = dragMovableIds.first,
+       let lastId = dragMovableIds.last,
+       let firstFrame = cardFrames[firstId],
+       let lastFrame = cardFrames[lastId] {
+      let minOffsetY = (firstFrame.minY - 8) - activeFrame.minY
+      let maxOffsetY = (lastFrame.maxY - activeFrame.height + 8) - activeFrame.minY
+      if maxOffsetY >= minOffsetY {
+        nextOffsetY = min(max(nextOffsetY, minOffsetY), maxOffsetY)
+      }
+    }
+
+    // 被拖卡片的偏移不做弹簧动画，确保 1:1 严格锁死在鼠标下方。
+    dragVisualOffsetY = nextOffsetY
+
+    let visualMidY = activeFrame.midY + nextOffsetY
+    let nextTarget = computeTargetIndex(
+      visualMidY: visualMidY,
+      activeId: activeId,
+      activeHeight: activeFrame.height
+    )
+    if nextTarget != dragTargetIndex {
+      if reduceMotion {
+        dragTargetIndex = nextTarget
+      } else {
+        withAnimation(.spring(duration: 0.22, bounce: 0.06)) {
+          dragTargetIndex = nextTarget
+        }
+      }
+    }
+  }
+
+  private func handleCardDragEnded(accountId: String) {
+    guard draggingAccountId == accountId, !isSettlingDrag else { return }
+    autoScroller.stop()
+
+    let finalTarget = dragTargetIndex
+    let sourceIdx = dragSourceIndex
+    let activeFrame = cardFrames[accountId]
+    let targetOffsetY: CGFloat = {
+      guard let activeFrame else { return 0 }
+      return landingSlotTop(for: finalTarget, activeId: accountId) - activeFrame.minY
+    }()
+
+    var nextVisibleOrder: [String]? = nil
+    if finalTarget != sourceIdx {
+      var visible = store.orderedAccounts.map(\.id)
+      let allowed: (String) -> Bool = { id in
+        draggingGroupIds == nil || draggingGroupIds!.contains(id)
+      }
+      var slotIndices: [Int] = []
+      var slotIds: [String] = []
+      for (i, id) in visible.enumerated() where allowed(id) {
+        slotIndices.append(i)
+        slotIds.append(id)
+      }
+      if let from = slotIds.firstIndex(of: accountId),
+         finalTarget >= 0, finalTarget < slotIds.count {
+        let moved = slotIds.remove(at: from)
+        slotIds.insert(moved, at: finalTarget)
+        for (i, slotIdx) in slotIndices.enumerated() {
+          visible[slotIdx] = slotIds[i]
+        }
+        nextVisibleOrder = visible
+      }
+    }
+    pendingCommitOrder = nextVisibleOrder
+
+    if reduceMotion {
+      flushPendingCommitAndReset()
+      return
+    }
+
+    isSettlingDrag = true
+    withAnimation(.spring(duration: 0.16, bounce: 0.0)) {
+      dragVisualOffsetY = targetOffsetY
+    }
+    let work = DispatchWorkItem {
+      flushPendingCommitAndReset()
+    }
+    settleWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.17, execute: work)
   }
 
   private func reorderMiniButton(symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -534,6 +916,7 @@ private struct AccountCardView: View {
   let isLocal: Bool
   let expanded: Bool
   let editingOrder: Bool
+  let isDragging: Bool
   let canMoveUp: Bool
   let canMoveDown: Bool
   let colors: MeterleafColors
@@ -734,14 +1117,15 @@ private struct AccountCardView: View {
     .background(colors.cardSurface)
     .overlay(
       RoundedRectangle(cornerRadius: 13, style: .continuous)
-        .stroke(editingOrder ? colors.accentLine : colors.line, lineWidth: editingOrder ? 0.8 : 0.5)
+        .stroke(
+          isDragging ? colors.accent : (editingOrder ? colors.accentLine : colors.line),
+          lineWidth: isDragging ? 1.4 : (editingOrder ? 0.8 : 0.5)
+        )
     )
     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-    .onTapGesture {
-      if expandable {
-        onToggleExpand()
-      }
+    .onTapIf(expandable) {
+      onToggleExpand()
     }
   }
 

@@ -261,7 +261,10 @@ final class StatusBarController: NSObject {
       p.isOpaque = false
       p.backgroundColor = .clear
       p.hasShadow = true
-      p.isMovableByWindowBackground = true
+      // 浮窗仅由顶栏与底栏的 WindowDragSurface 主动触发 performDrag，
+      // 禁用全局背景拖拽，避免拦截账户卡片的拖拽排序手势。
+      p.isMovable = true
+      p.isMovableByWindowBackground = false
       p.level = .statusBar
       p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
       p.contentView = hosting
