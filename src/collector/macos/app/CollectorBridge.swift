@@ -45,12 +45,13 @@ final class CollectorBridge: Sendable {
   var collectorLogURL: URL { logsDirURL.appendingPathComponent("collector.log") }
   var collectorErrLogURL: URL { logsDirURL.appendingPathComponent("collector.err.log") }
 
-  /// 清理从终端继承的覆盖变量，避免图形界面误读写其他目录。
+  /// 清理从终端继承的覆盖变量，避免图形界面与后台任务来源路径不一致。
   private func scrubbedEnvironment() -> [String: String] {
     var env = ProcessInfo.processInfo.environment
     env.removeValue(forKey: "CLAUDE_CONFIG_DIR")
     env.removeValue(forKey: "METERLEAF_COLLECTOR_HOME")
     env.removeValue(forKey: "METERLEAF_CLAUDE_JSON")
+    env.removeValue(forKey: "CODEX_HOME")
     if let preview = previewDir {
       env["METERLEAF_COLLECTOR_HOME"] = preview.path
     }

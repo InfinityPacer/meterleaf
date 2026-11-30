@@ -154,26 +154,40 @@ export async function runTask(
         // 进程组已全部退出。
       }
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), task.timeoutSeconds * 1000);
-    });
-    // 只有限时到了任务本身还没退出才算超时；自己正常退出的任务保留真实退出码。
-    const outcome = await Promise.race([child.exited, deadline]);
-    clearTimeout(timer);
-    const timedOut = outcome === "timeout";
-    // 任务结束后，它留在同一进程组里的子进程一起结束，不在后台越积越多。
-    killGroup();
-    if (timedOut) {
-      await Promise.race([child.exited, Bun.sleep(2000)]);
-    }
-    return {
-      ...base,
-      durationMs: now().getTime() - started.getTime(),
-      exitCode: timedOut ? null : (outcome as number),
-      timedOut,
-      output: tail(readOutput(outputPath)),
+    const onAbortSignal = () => {
+      killGroup();
     };
+    process.once("SIGTERM", onAbortSignal);
+    process.once("SIGINT", onAbortSignal);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(
+          () => resolve("timeout"),
+          task.timeoutSeconds * 1000,
+        );
+      });
+      // 只有限时到了任务本身还没退出才算超时；自己正常退出的任务保留真实退出码。
+      const outcome = await Promise.race([child.exited, deadline]);
+      clearTimeout(timer);
+      const timedOut = outcome === "timeout";
+      // 任务结束后，它留在同一进程组里的子进程一起结束，不在后台越积越多。
+      killGroup();
+      if (timedOut) {
+        await Promise.race([child.exited, Bun.sleep(2000)]);
+      }
+      return {
+        ...base,
+        durationMs: now().getTime() - started.getTime(),
+        exitCode: timedOut ? null : (outcome as number),
+        timedOut,
+        output: tail(readOutput(outputPath)),
+      };
+    } finally {
+      clearTimeout(timer);
+      process.off("SIGTERM", onAbortSignal);
+      process.off("SIGINT", onAbortSignal);
+    }
   } catch (error) {
     if (outputFd !== null) closeSync(outputFd);
     return {
@@ -244,6 +258,7 @@ export async function runDueTasks(
   tasks: CollectorTask[],
   claudeConfigDirs: string[],
   now: () => Date = () => new Date(),
+  logger: { log(line: string): void; error(line: string): void } = console,
 ) {
   for (const task of tasks) {
     if (!isTaskDue(task, state.getMeta(lastRunKey(task.name)) ?? null, now()))
@@ -254,9 +269,9 @@ export async function runDueTasks(
     const output = result.output ? `\n${result.output}` : "";
     if (taskSucceeded(result)) {
       // 成功且没有输出的轮次不写日志，任务每几分钟跑一次也不会把日志撑大。
-      if (output) console.log(line + output);
+      if (output) logger.log(line + output);
     } else {
-      console.error(line + output);
+      logger.error(line + output);
     }
   }
 }

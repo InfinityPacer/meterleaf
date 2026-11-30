@@ -30,9 +30,15 @@ struct PopoverView: View {
   private var headerSection: some View {
     let today = store.quotaSummary?.summary.today
     let dayShort = MeterleafFormat.shanghaiDayShort(today?.date)
-    let eyebrow = store.reportDelayed
-      ? "今天 \(dayShort) · API 折算估值 · 报表刷新延迟"
-      : "今天 \(dayShort) · API 折算估值"
+    let isCurrentDay = today == nil || store.isTodaySummaryCurrent
+    let eyebrow: String = {
+      if !isCurrentDay {
+        return "历史缓存 \(dayShort) · API 折算估值 · 等待今日更新"
+      }
+      return store.reportDelayed
+        ? "今天 \(dayShort) · API 折算估值 · 报表刷新延迟"
+        : "今天 \(dayShort) · API 折算估值"
+    }()
 
     return HStack(alignment: .top, spacing: 12) {
       VStack(alignment: .leading, spacing: 4) {

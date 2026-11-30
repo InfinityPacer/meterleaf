@@ -241,3 +241,165 @@ test("sync --json writes sync-status.json on invalid config and reports busy whe
     release?.();
   }
 });
+
+test("malformed config.json with unquoted key never leaks plaintext key in status, validate, or sync-status.json", async () => {
+  const home = makeTempHome();
+  const dataDir = join(home, "data");
+  const configFile = join(dataDir, "config.json");
+  const secretKey = "mlk_super_secret_must_never_leak_9876543210";
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "https://meterleaf.example.test",
+      sourceId: "claude-code-test",
+      key: secretKey,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    },
+    true,
+  );
+  // Hand-edited broken JSON with unquoted key token
+  writeFileSync(
+    configFile,
+    `{"server":"https://meterleaf.example.test","sourceId":"claude-code-test","key":${secretKey}}`,
+  );
+
+  const env = {
+    HOME: home,
+    METERLEAF_COLLECTOR_HOME: dataDir,
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  };
+
+  const validateRes = await runCli(env, ["config", "validate", "--json"]);
+  expect(validateRes.code).toBe(1);
+  expect(validateRes.stdout).not.toContain(secretKey);
+  expect(JSON.parse(validateRes.stdout).ok).toBe(false);
+
+  const statusRes = await runCli(env, ["status", "--json"]);
+  expect(statusRes.code).toBe(0);
+  expect(statusRes.stdout).not.toContain(secretKey);
+
+  const syncRes = await runCli(env, ["sync", "--json"]);
+  expect(syncRes.code).toBe(2);
+  expect(syncRes.stdout).not.toContain(secretKey);
+  const statusOnDisk = readFileSync(join(dataDir, SYNC_STATUS_FILE), "utf8");
+  expect(statusOnDisk).not.toContain(secretKey);
+});
+
+test("sync --json keeps stdout pure JSON even when a due extra task prints output", async () => {
+  const home = makeTempHome();
+  const dataDir = join(home, "data");
+  const configFile = join(dataDir, "config.json");
+  const noisyTask = join(home, "noisy-task.sh");
+  writeFileSync(noisyTask, "#!/bin/sh\necho noisy-task-stdout-line\n");
+  chmodSync(noisyTask, 0o755);
+
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "http://127.0.0.1:1",
+      sourceId: "claude-code-test",
+      key: generateKey(),
+      createdAt: "2026-11-30T00:00:00.000Z",
+      codex: { enabled: false },
+      opencode: { enabled: false },
+      agy: { enabled: false },
+      omp: { enabled: false },
+      commandcode: { enabled: false },
+      tasks: [
+        {
+          name: "noisy",
+          command: [noisyTask],
+          everyMinutes: 1,
+          timeoutSeconds: 10,
+        },
+      ],
+    },
+    true,
+  );
+
+  const env = {
+    HOME: home,
+    METERLEAF_COLLECTOR_HOME: dataDir,
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  };
+
+  const res = await runCli(env, ["sync", "--json"]);
+  // Outbox is empty so sync succeeds while the due task runs in finally; stdout MUST still be a single valid JSON object.
+  const parsed = JSON.parse(res.stdout);
+  expect(parsed.outcome).toBe("ran");
+  expect(res.stdout).not.toContain("noisy-task-stdout-line");
+  expect(res.stderr).toContain("noisy-task-stdout-line");
+});
+
+test("config set --json re-reads and checks expected-version after receiving stdin so concurrent edits are never lost", async () => {
+  const home = makeTempHome();
+  const dataDir = join(home, "data");
+  const configFile = join(dataDir, "config.json");
+  const key = generateKey();
+
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "https://initial.example.test",
+      sourceId: "claude-code-test",
+      key,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    },
+    true,
+  );
+
+  const env = {
+    HOME: home,
+    METERLEAF_COLLECTOR_HOME: dataDir,
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  };
+
+  const getRes = await runCli(env, ["config", "get", "--json"]);
+  const initialVersion = JSON.parse(getRes.stdout).version as string;
+
+  // Spawn `config set` waiting on stdin, mutate config.json externally before closing stdin.
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      "src/collector/main.ts",
+      "config",
+      "set",
+      "--json",
+      "--expected-version",
+      initialVersion,
+    ],
+    {
+      env: { ...process.env, ...env },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+
+  await Bun.sleep(150);
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "https://external-edit.example.test",
+      sourceId: "claude-code-test",
+      key,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    },
+    true,
+  );
+
+  proc.stdin.write(JSON.stringify({ otelRelay: { port: 4328 } }));
+  proc.stdin.end();
+  const code = await proc.exited;
+  const stdout = await new Response(proc.stdout).text();
+  expect(code).toBe(1);
+  expect(JSON.parse(stdout).conflict).toBe(true);
+  // External edit MUST remain intact on disk.
+  expect(JSON.parse(readFileSync(configFile, "utf8")).server).toBe(
+    "https://external-edit.example.test",
+  );
+});

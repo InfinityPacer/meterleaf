@@ -419,6 +419,13 @@ enum MeterleafFormat {
     return isoWithFractional.date(from: raw) ?? isoBasic.date(from: raw)
   }
 
+  static func shanghaiTodayDateString(now: Date = Date()) -> String {
+    let formatter = DateFormatter()
+    formatter.timeZone = shanghaiTimeZone
+    formatter.dateFormat = "yyyy-MM-dd"
+    return formatter.string(from: now)
+  }
+
   static func shanghaiDayShort(_ dateString: String?) -> String {
     guard let dateString, dateString.count >= 10 else {
       let formatter = DateFormatter()

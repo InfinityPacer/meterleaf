@@ -531,29 +531,7 @@ async function runConfigCommand(
     return 0;
   }
   if (action === "set") {
-    if (!inspected.ok) {
-      console.log(
-        JSON.stringify({
-          ok: false,
-          missing: inspected.missing,
-          error: inspected.error,
-          issues: inspected.issues,
-        }),
-      );
-      return 1;
-    }
-    const expected = values["expected-version"];
-    if (expected && expected !== inspected.version) {
-      console.log(
-        JSON.stringify({
-          ok: false,
-          conflict: true,
-          version: inspected.version,
-          error: "配置文件已被外部修改，请重新加载后再保存",
-        }),
-      );
-      return 1;
-    }
+    // 先收齐完整补丁再加锁重读与校验版本，避免等待 stdin 期间覆盖外部保存的更改。
     let rawPatch = values.patch;
     if (rawPatch === undefined) {
       rawPatch = await new Response(Bun.stdin.stream()).text();
@@ -574,32 +552,78 @@ async function runConfigCommand(
       );
       return 2;
     }
-    const merged = applyConfigPatch(inspected.config, patch);
-    if (!merged.ok) {
+    mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
+    const configLockPath = join(paths.dataDir, "config.lock");
+    let releaseConfigLock: (() => void) | null = null;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      releaseConfigLock = acquireLock(configLockPath);
+      if (releaseConfigLock) break;
+      await Bun.sleep(50);
+    }
+    if (!releaseConfigLock) {
       console.log(
         JSON.stringify({
           ok: false,
-          error: merged.error,
-          issues: merged.issues,
+          conflict: true,
+          error: "配置正在被另一进程修改，请稍后重试",
         }),
       );
       return 1;
     }
-    const previousPort =
-      inspected.config.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT;
-    const nextPort = merged.config.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT;
-    saveConfig(paths.dataDir, paths.configFile, merged.config, true);
-    const savedRaw = readFileSync(paths.configFile, "utf8");
-    const newVersion = configContentVersion(savedRaw);
-    console.log(
-      JSON.stringify({
-        ok: true,
-        version: newVersion,
-        otelPortChanged: previousPort !== nextPort,
-        config: sanitizeConfigForUi(merged.config),
-      }),
-    );
-    return 0;
+    try {
+      const current = inspectConfig(paths.configFile);
+      if (!current.ok) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            missing: current.missing,
+            error: current.error,
+            issues: current.issues,
+          }),
+        );
+        return 1;
+      }
+      const expected = values["expected-version"];
+      if (expected && expected !== current.version) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            conflict: true,
+            version: current.version,
+            error: "配置文件已被外部修改，请重新加载后再保存",
+          }),
+        );
+        return 1;
+      }
+      const merged = applyConfigPatch(current.config, patch);
+      if (!merged.ok) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            error: merged.error,
+            issues: merged.issues,
+          }),
+        );
+        return 1;
+      }
+      const previousPort =
+        current.config.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT;
+      const nextPort = merged.config.otelRelay?.port ?? DEFAULT_OTEL_RELAY_PORT;
+      saveConfig(paths.dataDir, paths.configFile, merged.config, true);
+      const savedRaw = readFileSync(paths.configFile, "utf8");
+      const newVersion = configContentVersion(savedRaw);
+      console.log(
+        JSON.stringify({
+          ok: true,
+          version: newVersion,
+          otelPortChanged: previousPort !== nextPort,
+          config: sanitizeConfigForUi(merged.config),
+        }),
+      );
+      return 0;
+    } finally {
+      releaseConfigLock();
+    }
   }
   console.error(
     "用法: meterleaf-collector config get|validate|set [--expected-version <hash>] [--patch <json>]",
@@ -1269,7 +1293,11 @@ function persistSyncStatusSafe(
 
 async function runSync(
   paths: CollectorPaths,
-  options: { json?: boolean; refreshSummary?: boolean } = {},
+  options: {
+    json?: boolean;
+    refreshSummary?: boolean;
+    skipTasks?: boolean;
+  } = {},
 ): Promise<number> {
   const json = options.json === true;
   const emitJson = (payload: {
@@ -1430,13 +1458,20 @@ async function runSync(
     finalExitCode = 1;
     return 1;
   } finally {
-    if (state) {
+    if (state && !options.skipTasks) {
       try {
         await runDueTasks(
           state,
           paths,
           config.tasks ?? [],
           claudeConfigDirs(paths, config),
+          () => new Date(),
+          json
+            ? {
+                log: (line) => console.error(line),
+                error: (line) => console.error(line),
+              }
+            : console,
         );
       } catch (error) {
         logErr(
@@ -2435,6 +2470,7 @@ export async function main(argv: string[]): Promise<number> {
       force: { type: "boolean" },
       json: { type: "boolean" },
       "refresh-summary": { type: "boolean" },
+      "skip-tasks": { type: "boolean" },
       "expected-version": { type: "string" },
       patch: { type: "string" },
       "claude-json": { type: "string" },
@@ -2492,6 +2528,7 @@ export async function main(argv: string[]): Promise<number> {
       return runSync(paths, {
         json: values.json === true,
         refreshSummary: values["refresh-summary"] === true,
+        skipTasks: values["skip-tasks"] === true,
       });
     case "status":
       runStatus(paths, values.json === true);

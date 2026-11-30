@@ -76,6 +76,8 @@ final class AppStore {
   var otelActivePort: Int = 4319
   var otelPortDraft: String = "4319"
   var serverUrlDraft: String = ""
+  private var lastLoadedServerUrl: String = ""
+  private var lastLoadedOtelPort: Int = 4319
   var taskOutputs: [String: (error: Bool, text: String)] = [:]
   var runningTasks: Set<String> = []
   var scanOutput: (error: Bool, text: String)? = nil
@@ -173,7 +175,7 @@ final class AppStore {
     onStatusBarNeedsUpdate?()
   }
 
-  func refreshCollectorStatus() async {
+  func refreshCollectorStatus(forceResetDrafts: Bool = false) async {
     let output = await bridge.runCLI(["status", "--json"], timeoutSeconds: 15)
     guard let data = output.stdout.data(using: .utf8),
           let decoded = try? JSONDecoder().decode(CollectorStatusJSON.self, from: data) else {
@@ -185,13 +187,18 @@ final class AppStore {
     }
     if let cfg = decoded.config {
       lastValidServer = cfg.server
-      if serverUrlDraft.isEmpty || !savingConfig {
+      // 保留用户正在编辑的未保存草稿，仅在首次加载、未改动或显式保存/重载后同步。
+      if forceResetDrafts || serverUrlDraft.isEmpty || serverUrlDraft == lastLoadedServerUrl {
         serverUrlDraft = cfg.server
       }
+      lastLoadedServerUrl = cfg.server
+
+      let prevPortText = String(lastLoadedOtelPort)
       otelActivePort = decoded.otelPort
-      if !restartingOtel {
+      if forceResetDrafts || otelPortDraft.isEmpty || otelPortDraft == prevPortText {
         otelPortDraft = String(decoded.otelPort)
       }
+      lastLoadedOtelPort = decoded.otelPort
     }
     self.recentLogs = bridge.readRecentLogs(maxLines: 80)
     onStatusBarNeedsUpdate?()
@@ -294,13 +301,24 @@ final class AppStore {
     return (shortMax, longMax)
   }
 
+  var isTodaySummaryCurrent: Bool {
+    guard let date = quotaSummary?.summary.today?.date else { return false }
+    return date == MeterleafFormat.shanghaiTodayDateString()
+  }
+
   var todayUsdCompact: String {
-    MeterleafFormat.formatUsdCompactMenubar(quotaSummary?.summary.today?.usd)
+    guard isTodaySummaryCurrent else { return "—" }
+    return MeterleafFormat.formatUsdCompactMenubar(quotaSummary?.summary.today?.usd)
   }
 
   var reportDelayed: Bool {
     guard let summary = quotaSummary?.summary else { return false }
     if summary.reportStatus?.lastError != nil || summary.reportStatus?.rebuilding == true {
+      return true
+    }
+    let now = Date()
+    if let repAsOf = MeterleafFormat.parseISO(summary.reportAsOf ?? quotaSummary?.fetchedAt),
+       now.timeIntervalSince(repAsOf) > 10 * 60 {
       return true
     }
     if let asOf = MeterleafFormat.parseISO(summary.asOf),
@@ -323,7 +341,11 @@ final class AppStore {
     guard syncFeedback != .syncing else { return }
     syncFeedback = .syncing
     Task {
-      let output = await bridge.runCLI(["sync", "--json", "--refresh-summary"], timeoutSeconds: 45)
+      // 交互式手动刷新跳过耗时的额外定时任务，由后台每分钟 sync 继续按计划调度。
+      let output = await bridge.runCLI(
+        ["sync", "--json", "--refresh-summary", "--skip-tasks"],
+        timeoutSeconds: 120
+      )
       if let data = output.stdout.data(using: .utf8),
          let decoded = try? JSONDecoder().decode(SyncCommandResult.self, from: data) {
         if let st = decoded.status {
@@ -413,7 +435,7 @@ final class AppStore {
       if let data = output.stdout.data(using: .utf8),
          let decoded = try? JSONDecoder().decode(ConfigSetResult.self, from: data) {
         if decoded.ok {
-          await refreshCollectorStatus()
+          await refreshCollectorStatus(forceResetDrafts: true)
           if restartOtelIfChanged && decoded.otelPortChanged == true {
             await restartOtelRelay()
           } else {
@@ -421,7 +443,7 @@ final class AppStore {
           }
         } else if decoded.conflict == true {
           saveBannerMessage = (.warn, "配置文件已被外部修改，已重新加载最新内容")
-          await refreshCollectorStatus()
+          await refreshCollectorStatus(forceResetDrafts: true)
         } else {
           saveBannerMessage = (.error, decoded.error ?? "配置保存失败")
         }
@@ -483,8 +505,10 @@ final class AppStore {
     guard !runningTasks.contains(name) else { return }
     runningTasks.insert(name)
     taskOutputs[name] = (false, "正在运行 \(name)…")
+    let configuredTimeout = collectorStatus?.tasks.first(where: { $0.name == name })?.timeoutSeconds ?? 120
+    let cliTimeout = TimeInterval(max(30, min(configuredTimeout, 600) + 20))
     Task {
-      let output = await bridge.runCLI(["tasks", "run", name, "--json"], timeoutSeconds: 120)
+      let output = await bridge.runCLI(["tasks", "run", name, "--json"], timeoutSeconds: cliTimeout)
       runningTasks.remove(name)
       if let data = output.stdout.data(using: .utf8),
          let decoded = try? JSONDecoder().decode(TaskRunResult.self, from: data) {

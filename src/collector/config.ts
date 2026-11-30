@@ -292,13 +292,14 @@ export function inspectConfig(path: string): ConfigInspection {
   let json: unknown;
   try {
     json = JSON.parse(raw);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+  } catch {
+    // 禁止透传解析器原文：手工编辑遗漏引号时，错误文本可能夹带明文写入密钥。
+    const message = "配置文件 JSON 语法无效，请检查引号、逗号与括号格式";
     return {
       ok: false,
       missing: false,
-      error: `配置文件 JSON 语法无效: ${detail}`,
-      issues: [{ path: "", message: detail }],
+      error: message,
+      issues: [{ path: "", message }],
       version,
     };
   }
