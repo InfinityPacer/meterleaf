@@ -111,7 +111,8 @@ import {
   SortableAccountList,
 } from "./components/AccountSortable";
 import { useAccountArchive } from "./lib/use-account-archive";
-import { accountInitial, withAccountAliases } from "./lib/account-aliases";
+import { withAccountAliases } from "./lib/account-aliases";
+import { AccountAvatarMark } from "./components/AccountAvatar";
 import { planBadge } from "./lib/plan";
 import { Segmented } from "./components/Segmented";
 import {
@@ -448,7 +449,7 @@ function AccountRow({
           data-kind={account.kind}
           aria-hidden="true"
         >
-          {accountInitial(account.name)}
+          <AccountAvatarMark platform={account.platform} name={account.name} />
         </span>
         <span className="account-name">
           {/*

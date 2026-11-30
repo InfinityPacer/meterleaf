@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, ChevronUp, Users } from "lucide-react";
 import type { ReactNode } from "react";
-import { accountInitial } from "../lib/account-aliases";
+import { AccountAvatarMark } from "./AccountAvatar";
 import { groupAccountsByPlatform } from "../lib/account-groups";
 import { planBadge } from "../lib/plan";
 import type { LedgerView } from "../../shared/ledger-view";
@@ -269,7 +269,10 @@ export function MobileHome({
               data-kind={account.kind}
               aria-hidden="true"
             >
-              {accountInitial(account.name)}
+              <AccountAvatarMark
+                platform={account.platform}
+                name={account.name}
+              />
             </span>
             <span className="mobile-home-account-name">
               <strong title={account.name}>{account.name}</strong>

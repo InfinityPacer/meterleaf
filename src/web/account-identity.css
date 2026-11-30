@@ -73,7 +73,7 @@
   gap: 8px;
 }
 
-/* 头像显示账户名首字，按账户类型区分：订阅用强调色，API 与未知用灰阶。 */
+/* 头像显示单色厂商简标（未知平台回退账户名首字），底色与线条按账户类型区分：订阅用强调色，API 与未知用灰阶。 */
 .account-avatar,
 .mobile-home-account-avatar {
   display: grid;
@@ -83,6 +83,11 @@
   font-size: 16px;
   font-weight: 600;
   line-height: 1;
+}
+.account-avatar-mark {
+  width: 56%;
+  height: 56%;
+  display: block;
 }
 .account-avatar[data-kind="api"],
 .mobile-home-account-avatar[data-kind="api"] {

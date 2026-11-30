@@ -525,8 +525,11 @@ private struct AccountCardView: View {
               .foregroundStyle(colors.faint)
           }
 
-          Text(account.initialLetter)
-            .font(.system(size: 12, weight: .semibold))
+          AccountAvatarMark(
+            platform: account.platform,
+            initial: account.initialLetter,
+            iconSize: 13.5
+          )
             .foregroundStyle(avatarForeground)
             .frame(width: 24, height: 24)
             .background(avatarBackground)

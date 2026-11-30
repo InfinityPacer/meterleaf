@@ -56,7 +56,7 @@ CSS 变量或 Tailwind 的令牌类（`bg-background`、`text-muted-foreground`�
   桌面在 `src/web/desktop.css`。两边共用的组件样式放在组件旁的 CSS 文件里。
 - 间距以 4px 为单位，常用 8px 与 12px，区块之间 24px。
 - 账户身份（头像、名称、套餐徽标）的样式统一在 `src/web/account-identity.css`，最后加载，总览、
-  账户详情抽屉和手机首页看到的是同一个样子。头像颜色只表示账户类型（订阅、API、未知），不表示厂商。
+  账户详情抽屉和手机首页看到的是同一个样子。已知平台在头像内显示单色厂商简标，未知或自定义平台回退账户名首字；头像底色与线条色只表示账户类型（订阅、API、未知），不引入厂商彩色。
 - 套餐徽标只用强度区分档位，档位在 `src/web/lib/plan.ts` 定义。入门一档与未分档套餐（如 Go、Plus、
   Team、Business、OpenCode Go）统一用灰色描边，中间二档是强调色浅底，最高三档是强调色实底。同档的
   Claude、ChatGPT 与 Google 套餐外观相同。
