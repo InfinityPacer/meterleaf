@@ -295,7 +295,7 @@ try {
 
       if (layout === "app") {
         const trigger = page.getByRole("button", {
-          name: "筛选与计价",
+          name: "筛选",
           exact: true,
         });
         await expect(trigger).toBeVisible();

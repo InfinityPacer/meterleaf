@@ -443,7 +443,7 @@ async function assertOverviewChartControl(mobileApp: boolean) {
     await expect(button).toHaveAttribute("aria-pressed", "true");
     await expect.poll(readStoredChart).toBe(value);
     await expect(chart).toHaveAttribute("data-chart-style", value);
-    // 饼图按模型汇总，不再提供时间粒度；App 布局的时间粒度在「筛选与计价」面板里。
+    // 饼图按模型汇总，不再提供时间粒度；App 布局的时间粒度在「筛选」面板里。
     await expect(
       scope.getByRole("heading", {
         name: value === "pie" ? "消耗占比" : "消耗趋势",
@@ -773,7 +773,7 @@ async function assertSortingAndArchiveBehavior(width: number) {
   await ready();
   const rows = page.locator("[data-manageable]");
   await expect(rows).toHaveCount(4);
-  const filter = page.getByRole("button", { name: "筛选与计价", exact: true });
+  const filter = page.getByRole("button", { name: "筛选", exact: true });
   if (await filter.isVisible()) {
     await filter.click();
     const dialog = page.getByRole("dialog");

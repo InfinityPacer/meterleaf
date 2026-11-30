@@ -356,9 +356,7 @@ async function ready() {
           ".mobile-period-presets > button:not(.date-range-trigger)",
         ),
       ).toHaveText(["全部", "7 天", "30 天"]);
-      await expect(
-        page.getByRole("button", { name: "筛选与计价" }),
-      ).toBeVisible();
+      await expect(page.getByRole("button", { name: "筛选" })).toBeVisible();
       await expect(page.locator(".app-period .trend-panel")).toBeVisible();
       await expect(page.locator(".app-period .model-panel")).toBeHidden();
       await expect(
@@ -740,7 +738,7 @@ try {
     .click();
   await ready();
   // 总览的筛选面板只放时间粒度；模型与账户拆分交给统计报表。
-  await page.getByRole("button", { name: "筛选与计价" }).click();
+  await page.getByRole("button", { name: "筛选" }).click();
   const filterDialog = page.getByRole("dialog");
   await expect(filterDialog).toBeVisible();
   const filterBox = await page.locator(".mobile-filter-sheet").boundingBox();
@@ -761,12 +759,12 @@ try {
   ).toBeVisible();
   await expect(filterDialog.getByRole("combobox")).toHaveCount(0);
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await expect(page.getByRole("button", { name: "筛选与计价" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "筛选" })).toBeFocused();
   await navigation
     .getByRole("button", { name: "统计报表", exact: true })
     .click();
   await ready();
-  await page.getByRole("button", { name: "筛选与计价" }).click();
+  await page.getByRole("button", { name: "筛选" }).click();
   await expect(filterDialog).toBeVisible();
   await page.getByRole("combobox", { name: "模型筛选" }).click();
   await page.getByRole("option", { name: "GPT 6 Astra", exact: true }).click();
@@ -774,8 +772,8 @@ try {
   await expect(page.locator(".mobile-filter-summary")).toContainText(
     "GPT 6 Astra",
   );
-  await expect(page.getByRole("button", { name: "筛选与计价" })).toBeFocused();
-  await page.getByRole("button", { name: "筛选与计价" }).click();
+  await expect(page.getByRole("button", { name: "筛选" })).toBeFocused();
+  await page.getByRole("button", { name: "筛选" }).click();
   await page.getByRole("combobox", { name: "模型筛选" }).click();
   await page.getByRole("option", { name: "全部模型", exact: true }).click();
   await page.getByRole("button", { name: "完成", exact: true }).click();

@@ -52,7 +52,7 @@ export function MobileFilters({
           variant="outline"
           className="mobile-filter-trigger"
           onClick={() => setOpen(true)}
-          aria-label="筛选与计价"
+          aria-label="筛选"
           aria-haspopup="dialog"
           aria-expanded={open}
         >
@@ -64,7 +64,7 @@ export function MobileFilters({
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent side="bottom" className="mobile-filter-sheet">
           <SheetHeader>
-            <SheetTitle>筛选与计价</SheetTitle>
+            <SheetTitle>筛选</SheetTitle>
             <SheetDescription>{summary}</SheetDescription>
           </SheetHeader>
           <div className="mobile-filter-fields">{children}</div>
