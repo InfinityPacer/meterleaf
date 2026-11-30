@@ -200,6 +200,14 @@
     gap: 10px;
   }
 
+  .app-shell .filterbar .filters > button[data-size="icon"] {
+    width: var(--control-height);
+    height: var(--control-height);
+    min-width: var(--control-height);
+    min-height: var(--control-height);
+    border-radius: var(--radius-sm);
+  }
+
   .app-shell .filterbar .filter-select-trigger,
   .app-shell .filterbar .date-range-trigger {
     min-height: var(--control-height);
