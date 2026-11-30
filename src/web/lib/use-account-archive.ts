@@ -9,6 +9,10 @@ interface ArchiveState {
   plans?: Record<string, string>;
   /** 本地标记为共享的账户 ID 列表；旧版服务端没有该字段。 */
   shared?: string[];
+  /** 服务端统一保存的账户展示顺序；旧版服务端没有该字段。 */
+  order?: string[];
+  /** 服务端统一保存的按平台分组偏好；旧版服务端没有该字段。 */
+  grouping?: boolean;
   writable: boolean;
 }
 const key = ["account-archive"];
@@ -26,6 +30,8 @@ export function useAccountArchive() {
           hidden: [],
           aliases: {},
           shared: [],
+          order: [],
+          grouping: false,
           writable: false,
         };
       const response = await fetch("/api/accounts/archive");
@@ -41,7 +47,9 @@ export function useAccountArchive() {
         | { id: string; hidden: true }
         | { id: string; alias: string | null }
         | { id: string; plan: string | null }
-        | { id: string; shared: boolean },
+        | { id: string; shared: boolean }
+        | { order: string[] }
+        | { grouping: boolean },
     ) => {
       const response = await fetch("/api/accounts/archive", {
         method: "PUT",

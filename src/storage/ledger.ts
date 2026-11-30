@@ -883,6 +883,39 @@ export class LedgerStore {
     })();
   }
 
+  /** 跨端同步的账户展示顺序（稳定账户 ID 列表）；未配置时返回空数组。 */
+  accountOrder(): string[] {
+    return this.getState<string[]>("local:account-order") ?? [];
+  }
+
+  setAccountOrder(order: readonly string[]): string[] {
+    return this.db.transaction(() => {
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const raw of order) {
+        const id = raw.trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        cleaned.push(id);
+        if (cleaned.length >= 500) break;
+      }
+      this.setState("local:account-order", cleaned);
+      return cleaned;
+    })();
+  }
+
+  /** 跨端同步的「按平台分组展示」偏好；默认关闭。 */
+  accountGrouping(): boolean {
+    return this.getState<boolean>("local:account-grouping") ?? false;
+  }
+
+  setAccountGrouping(grouping: boolean): boolean {
+    return this.db.transaction(() => {
+      this.setState("local:account-grouping", grouping);
+      return grouping;
+    })();
+  }
+
   savePage(
     sourceId: string,
     mode: "incremental" | "sweep",

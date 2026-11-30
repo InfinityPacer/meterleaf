@@ -57,12 +57,20 @@ final class AppStore {
   let bridge: CollectorBridge
   private var watcher: DataDirectoryWatcher?
   private var periodicTimer: Timer?
+  private var resetTimer: Timer?
 
   // 本地读入的状态
   var quotaSummary: LocalQuotaSummary?
   var syncStatus: SyncStatusSnapshot?
   var collectorStatus: CollectorStatusJSON?
   var recentLogs: [(line: String, isError: Bool)] = []
+  var clockNow: Date = Date()
+
+  // 跨端统一排序与分组（从服务端 quota-summary 同步，编辑时先本地乐观更新再提交服务端）
+  var accountOrder: [String] = []
+  var accountGrouping: Bool = false
+  var isEditingOrder: Bool = false
+  var savingAccountDisplay: Bool = false
 
   // 界面状态与偏好
   var selectedTab: SettingsTab = .general
@@ -88,9 +96,11 @@ final class AppStore {
   var launchAtLoginEnabled: Bool = false
   var serviceActionBusy = false
 
-  // 菜单栏刷新通知回调（由 StatusBarController 注册）
+  // 菜单栏与浮窗回调
   var onStatusBarNeedsUpdate: (() -> Void)?
+  var onPopoverLayoutChanged: (() -> Void)?
   var onOpenSettingsRequested: ((SettingsTab) -> Void)?
+  var appearanceOverrideLocked = false
 
   var menubarMode: MenuBarDisplayMode {
     didSet {
@@ -103,6 +113,13 @@ final class AppStore {
     didSet {
       UserDefaults.standard.set(palette.rawValue, forKey: "meterleaf.accentPalette")
       onStatusBarNeedsUpdate?()
+    }
+  }
+
+  var appearanceMode: AppearanceMode {
+    didSet {
+      UserDefaults.standard.set(appearanceMode.rawValue, forKey: "meterleaf.appearanceMode")
+      applyAppearance()
     }
   }
 
@@ -131,11 +148,23 @@ final class AppStore {
     } else {
       self.palette = .jade
     }
+    if let raw = UserDefaults.standard.string(forKey: "meterleaf.appearanceMode"),
+       let appMode = AppearanceMode(rawValue: raw) {
+      self.appearanceMode = appMode
+    } else {
+      self.appearanceMode = .system
+    }
     refreshLaunchAtLoginState()
     loadLocalFiles()
   }
 
+  func applyAppearance() {
+    guard !appearanceOverrideLocked else { return }
+    NSApp.appearance = appearanceMode.nsAppearance
+  }
+
   func startMonitoring() {
+    applyAppearance()
     watcher = DataDirectoryWatcher(bridge: bridge) { [weak self] in
       self?.handleFilesystemChange()
     }
@@ -144,6 +173,7 @@ final class AppStore {
     periodicTimer?.invalidate()
     periodicTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
       Task { @MainActor [weak self] in
+        self?.clockNow = Date()
         self?.loadLocalFiles()
         self?.onStatusBarNeedsUpdate?()
       }
@@ -159,6 +189,8 @@ final class AppStore {
     watcher = nil
     periodicTimer?.invalidate()
     periodicTimer = nil
+    resetTimer?.invalidate()
+    resetTimer = nil
   }
 
   private func handleFilesystemChange() {
@@ -169,10 +201,45 @@ final class AppStore {
   }
 
   func loadLocalFiles() {
-    self.quotaSummary = bridge.readLocalQuotaSummary()
+    self.clockNow = Date()
+    let loaded = bridge.readLocalQuotaSummary()
+    self.quotaSummary = loaded
+    if let summary = loaded?.summary, !savingAccountDisplay {
+      if let serverOrder = summary.order {
+        self.accountOrder = serverOrder
+      }
+      if let serverGrouping = summary.grouping {
+        self.accountGrouping = serverGrouping
+      }
+    }
     self.syncStatus = bridge.readLocalSyncStatus() ?? collectorStatus?.syncStatus
     self.recentLogs = bridge.readRecentLogs(maxLines: 80)
+    scheduleNextResetTimer()
     onStatusBarNeedsUpdate?()
+    onPopoverLayoutChanged?()
+  }
+
+  /// 按所有窗口里最早的未来 resetsAt 精准设一次性定时器，浮窗打开期间跨重置点立即切到过期态。
+  private func scheduleNextResetTimer() {
+    resetTimer?.invalidate()
+    resetTimer = nil
+    guard let accounts = quotaSummary?.summary.accounts else { return }
+    let now = Date()
+    let nextReset = accounts
+      .flatMap { $0.windows.values }
+      .compactMap { MeterleafFormat.parseISO($0.resetsAt) }
+      .filter { $0 > now }
+      .min()
+    guard let nextReset else { return }
+    let delay = max(1.0, min(nextReset.timeIntervalSince(now) + 0.5, 86_400))
+    resetTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.clockNow = Date()
+        self?.scheduleNextResetTimer()
+        self?.onStatusBarNeedsUpdate?()
+        self?.onPopoverLayoutChanged?()
+      }
+    }
   }
 
   func refreshCollectorStatus(forceResetDrafts: Bool = false) async {
@@ -187,7 +254,6 @@ final class AppStore {
     }
     if let cfg = decoded.config {
       lastValidServer = cfg.server
-      // 保留用户正在编辑的未保存草稿，仅在首次加载、未改动或显式保存/重载后同步。
       if forceResetDrafts || serverUrlDraft.isEmpty || serverUrlDraft == lastLoadedServerUrl {
         serverUrlDraft = cfg.server
       }
@@ -204,7 +270,7 @@ final class AppStore {
     onStatusBarNeedsUpdate?()
   }
 
-  // MARK: - Computed Health & Menu Bar Metrics
+  // MARK: - Computed Health & Account Ordering
 
   var effectiveSyncStatus: SyncStatusSnapshot? {
     syncStatus ?? collectorStatus?.syncStatus
@@ -254,48 +320,178 @@ final class AppStore {
     quotaSummary?.logins.allAccounts ?? []
   }
 
-  /// 本机活跃账户集合（成员与本机登录重合优先），无匹配时回退全部摘要账户。
-  var prioritizedAccounts: [QuotaSummaryAccount] {
+  /// 严格遵循服务端统一排序（绝不随实时用量上下跳动），未在排序表中的新账户按服务端返回顺序追加。
+  var orderedAccounts: [QuotaSummaryAccount] {
     guard let accounts = quotaSummary?.summary.accounts else { return [] }
-    let locals = localAccountIds
-    return accounts.sorted { a, b in
-      let aLocal = !locals.isDisjoint(with: a.members)
-      let bLocal = !locals.isDisjoint(with: b.members)
-      if aLocal != bLocal { return aLocal }
-      return (a.highestActivePercent ?? -1) > (b.highestActivePercent ?? -1)
-    }
+    guard !accountOrder.isEmpty else { return accounts }
+    let rank = Dictionary(uniqueKeysWithValues: accountOrder.enumerated().map { ($1, $0) })
+    return accounts.enumerated().sorted { lhs, rhs in
+      let lRank = rank[lhs.element.id] ?? Int.max
+      let rRank = rank[rhs.element.id] ?? Int.max
+      if lRank != rRank { return lRank < rRank }
+      return lhs.offset < rhs.offset
+    }.map(\.element)
+  }
+
+  var groupedAccounts: [AccountPlatformGroup] {
+    PlatformGroups.group(orderedAccounts)
+  }
+
+  var effectiveGrouping: Bool {
+    accountGrouping && groupedAccounts.count > 1
   }
 
   func isLocalAccount(_ account: QuotaSummaryAccount) -> Bool {
     !localAccountIds.isDisjoint(with: account.members)
   }
 
-  var highestMenubarPercent: Double? {
-    let now = Date()
-    let accounts = prioritizedAccounts
+  // MARK: - Server-Synced Reorder & Grouping Mutations
+
+  private func currentOrderBase() -> [String] {
+    let visibleIds = orderedAccounts.map(\.id)
+    if accountOrder.isEmpty { return visibleIds }
+    var merged = accountOrder
+    let existing = Set(merged)
+    for id in visibleIds where !existing.contains(id) {
+      merged.append(id)
+    }
+    return merged
+  }
+
+  func reorderAccount(activeId: String, overId: String, withinGroup groupIds: Set<String>? = nil) {
+    guard activeId != overId else { return }
+    let visibleSet = Set(orderedAccounts.map(\.id))
+    let allowed: (String) -> Bool = { id in
+      visibleSet.contains(id) && (groupIds == nil || groupIds!.contains(id))
+    }
+    var base = currentOrderBase()
+    var slotIndices: [Int] = []
+    var slotIds: [String] = []
+    for (idx, id) in base.enumerated() where allowed(id) {
+      slotIndices.append(idx)
+      slotIds.append(id)
+    }
+    guard let from = slotIds.firstIndex(of: activeId),
+          let to = slotIds.firstIndex(of: overId) else { return }
+    let moved = slotIds.remove(at: from)
+    slotIds.insert(moved, at: to)
+    for (i, slotIdx) in slotIndices.enumerated() {
+      base[slotIdx] = slotIds[i]
+    }
+    commitAccountDisplay(order: base, grouping: nil)
+  }
+
+  func moveAccountStep(id: String, direction: Int, withinGroup groupIds: Set<String>? = nil) {
+    let list = groupIds == nil
+      ? orderedAccounts.map(\.id)
+      : orderedAccounts.map(\.id).filter { groupIds!.contains($0) }
+    guard let idx = list.firstIndex(of: id) else { return }
+    let targetIdx = idx + direction
+    guard targetIdx >= 0, targetIdx < list.count else { return }
+    reorderAccount(activeId: id, overId: list[targetIdx], withinGroup: groupIds)
+  }
+
+  func movePlatformGroup(groupKey: String, direction: Int) {
+    let groups = groupedAccounts
+    let movable = groups.filter { !$0.isOther }
+    guard let from = movable.firstIndex(where: { $0.key == groupKey }) else { return }
+    let to = from + direction
+    guard to >= 0, to < movable.count else { return }
+
+    var nextMovable = movable
+    nextMovable.swapAt(from, to)
+    let nextGroups = nextMovable + groups.filter { $0.isOther }
+    let visibleSet = Set(orderedAccounts.map(\.id))
+    var base = currentOrderBase()
+    let flattened = nextGroups.flatMap { $0.accounts.map(\.id) }.filter { visibleSet.contains($0) }
+
+    var slotIndices: [Int] = []
+    var seen = Set<String>()
+    for (idx, id) in base.enumerated() where visibleSet.contains(id) && !seen.contains(id) {
+      seen.insert(id)
+      slotIndices.append(idx)
+    }
+    guard slotIndices.count == flattened.count else { return }
+    for (i, slotIdx) in slotIndices.enumerated() {
+      base[slotIdx] = flattened[i]
+    }
+    commitAccountDisplay(order: base, grouping: nil)
+  }
+
+  func setAccountGrouping(_ enabled: Bool) {
+    commitAccountDisplay(order: nil, grouping: enabled)
+  }
+
+  private func commitAccountDisplay(order: [String]?, grouping: Bool?) {
+    if let order { self.accountOrder = order }
+    if let grouping { self.accountGrouping = grouping }
+    onPopoverLayoutChanged?()
+    savingAccountDisplay = true
+
+    var args = ["account-display", "--json"]
+    if let order,
+       let data = try? JSONSerialization.data(withJSONObject: order),
+       let text = String(data: data, encoding: .utf8) {
+      args.append(contentsOf: ["--order", text])
+    }
+    if let grouping {
+      args.append(contentsOf: ["--grouping", grouping ? "true" : "false"])
+    }
+    Task {
+      let output = await bridge.runCLI(args, timeoutSeconds: 15)
+      savingAccountDisplay = false
+      if let data = output.stdout.data(using: .utf8),
+         let decoded = try? JSONDecoder().decode(AccountDisplaySyncResult.self, from: data),
+         decoded.ok {
+        if let serverOrder = decoded.order { self.accountOrder = serverOrder }
+        if let serverGrouping = decoded.grouping { self.accountGrouping = serverGrouping }
+      }
+      self.loadLocalFiles()
+    }
+  }
+
+  // MARK: - Menu Bar Metrics
+
+  var highestMenubarWindow: (percent: Double, estimated: Bool, platform: String?)? {
+    let now = clockNow
+    let accounts = orderedAccounts
     let locals = accounts.filter { isLocalAccount($0) }
     let target = locals.isEmpty ? accounts : locals
-    return target
-      .flatMap { $0.windows.values }
-      .compactMap { MeterleafFormat.effectivePercent(window: $0, now: now) }
-      .max()
+    var best: (percent: Double, estimated: Bool, platform: String?)? = nil
+    for acc in target {
+      for w in acc.windows.values {
+        guard MeterleafFormat.effectiveState(window: w, now: now) == "active",
+              let pct = MeterleafFormat.effectivePercent(window: w, now: now) else { continue }
+        if best == nil || pct > best!.percent {
+          best = (pct, w.estimated == true, acc.platform)
+        }
+      }
+    }
+    return best
   }
 
   var menubarDualBarPercents: (short: Double?, long: Double?) {
-    let now = Date()
-    let accounts = prioritizedAccounts
+    let now = clockNow
+    let accounts = orderedAccounts
     let locals = accounts.filter { isLocalAccount($0) }
     let target = locals.isEmpty ? accounts : locals
     let shortMax = target
       .flatMap { acc -> [QuotaSummaryWindow] in
         [acc.windows["fiveHour"], acc.windows["fiveHourThirdParty"]].compactMap { $0 }
       }
+      .filter { MeterleafFormat.effectiveState(window: $0, now: now) == "active" }
       .compactMap { MeterleafFormat.effectivePercent(window: $0, now: now) }
       .max()
     let longMax = target
       .flatMap { acc -> [QuotaSummaryWindow] in
-        [acc.windows["sevenDay"], acc.windows["sevenDayThirdParty"], acc.windows["monthly"]].compactMap { $0 }
+        [
+          acc.windows["sevenDay"],
+          acc.windows["sevenDayThirdParty"],
+          acc.windows["sevenDayFable"],
+          acc.windows["monthly"],
+        ].compactMap { $0 }
       }
+      .filter { MeterleafFormat.effectiveState(window: $0, now: now) == "active" }
       .compactMap { MeterleafFormat.effectivePercent(window: $0, now: now) }
       .max()
     return (shortMax, longMax)
@@ -303,7 +499,7 @@ final class AppStore {
 
   var isTodaySummaryCurrent: Bool {
     guard let date = quotaSummary?.summary.today?.date else { return false }
-    return date == MeterleafFormat.shanghaiTodayDateString()
+    return date == MeterleafFormat.shanghaiTodayDateString(now: clockNow)
   }
 
   var todayUsdCompact: String {
@@ -316,7 +512,7 @@ final class AppStore {
     if summary.reportStatus?.lastError != nil || summary.reportStatus?.rebuilding == true {
       return true
     }
-    let now = Date()
+    let now = clockNow
     if let repAsOf = MeterleafFormat.parseISO(summary.reportAsOf ?? quotaSummary?.fetchedAt),
        now.timeIntervalSince(repAsOf) > 10 * 60 {
       return true
@@ -341,7 +537,6 @@ final class AppStore {
     guard syncFeedback != .syncing else { return }
     syncFeedback = .syncing
     Task {
-      // 交互式手动刷新跳过耗时的额外定时任务，由后台每分钟 sync 继续按计划调度。
       let output = await bridge.runCLI(
         ["sync", "--json", "--refresh-summary", "--skip-tasks"],
         timeoutSeconds: 120
@@ -366,7 +561,6 @@ final class AppStore {
       }
       self.loadLocalFiles()
       await self.refreshCollectorStatus()
-      // 短暂反馈后恢复常规状态展示
       try? await Task.sleep(for: .seconds(6))
       if self.syncFeedback == .justNow || self.syncFeedback == .busy {
         self.syncFeedback = .none
@@ -392,6 +586,7 @@ final class AppStore {
     } else {
       expandedAccounts.insert(id)
     }
+    onPopoverLayoutChanged?()
   }
 
   func testServerConnection() {

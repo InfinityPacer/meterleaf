@@ -4,6 +4,7 @@ import { createApp } from "../src/server/app";
 import { defaultPriceBook } from "../src/domain/default-prices";
 import { LedgerStore } from "../src/storage/ledger";
 import {
+  COLLECTOR_ACCOUNT_DISPLAY_PATH,
   QUOTA_SUMMARY_PATH,
   buildQuotaSummary,
   buildTodaySummary,
@@ -350,4 +351,70 @@ test("refresh=1 query param forwards activeRefresh to quotaSummary handler", asy
     headers: { authorization: `Bearer ${key}` },
   });
   expect(seen).toEqual([false, true]);
+});
+
+test("buildQuotaSummary sorts accounts by server order and includes grouping preference", () => {
+  const summary = buildQuotaSummary(
+    "2026-11-30T08:00:00.000Z",
+    [
+      account({ id: "mac:a", name: "Alpha" }),
+      account({ id: "mac:b", name: "Beta" }),
+      account({ id: "mac:c", name: "Gamma" }),
+    ],
+    { archived: [], hidden: [], aliases: {} },
+    {},
+    { order: ["mac:c", "mac:a"], grouping: true },
+  );
+  expect(summary.accounts.map((item) => item.id)).toEqual([
+    "mac:c",
+    "mac:a",
+    "mac:b",
+  ]);
+  expect(summary.order).toEqual(["mac:c", "mac:a"]);
+  expect(summary.grouping).toBe(true);
+});
+
+test("collector account-display route updates order and grouping with ingest key even under GitHub auth", async () => {
+  const store = new LedgerStore(":memory:", defaultPriceBook);
+  const app = createApp({
+    snapshot: () => ({}) as LedgerSnapshot,
+    ingest: { keys: [{ sourceId: "mac", sha256: digest }], save() {} },
+    accountArchive: {
+      read: () => store.archivedAccounts(),
+      write: (id, archived) => store.setAccountArchived(id, archived),
+      hidden: () => store.hiddenAccounts(),
+      hide: (id) => store.hideAccount(id),
+      aliases: () => store.accountAliases(),
+      setAlias: (id, alias) => store.setAccountAlias(id, alias),
+      order: () => store.accountOrder(),
+      setOrder: (order) => store.setAccountOrder(order),
+      grouping: () => store.accountGrouping(),
+      setGrouping: (grouping) => store.setAccountGrouping(grouping),
+    },
+    githubAuth: {
+      clientId: "client-id",
+      clientSecret: "client-secret-value",
+      users: ["someone"],
+      publicUrl: "https://meterleaf.example.test",
+      sessionDays: 30,
+    },
+  });
+
+  const unauth = await app.inject({
+    method: "PUT",
+    url: COLLECTOR_ACCOUNT_DISPLAY_PATH,
+    payload: { order: ["mac:b", "mac:a"] },
+  });
+  expect(unauth.statusCode).toBe(401);
+
+  const ok = await app.inject({
+    method: "PUT",
+    url: COLLECTOR_ACCOUNT_DISPLAY_PATH,
+    headers: { authorization: `Bearer ${key}` },
+    payload: { order: ["mac:b", "mac:a", "mac:b"], grouping: true },
+  });
+  expect(ok.statusCode).toBe(200);
+  expect(ok.json()).toEqual({ order: ["mac:b", "mac:a"], grouping: true });
+  expect(store.accountOrder()).toEqual(["mac:b", "mac:a"]);
+  expect(store.accountGrouping()).toBe(true);
 });

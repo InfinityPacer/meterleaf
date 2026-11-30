@@ -11,6 +11,7 @@ import { encodeLedger } from "../shared/ledger-wire";
 import type { SyncStatus } from "./sync";
 import { registerResponseCompression } from "./response-compression";
 import {
+  registerCollectorAccountDisplayRoute,
   registerIngestRoutes,
   registerQuotaSummaryRoute,
   type IngestTarget,
@@ -51,6 +52,11 @@ interface AppOptions {
     /** 本地标记为共享的账户列表；不支持的账本不提供。 */
     shared?(): string[];
     setShared?(id: string, shared: boolean): string[];
+    /** 跨端同步的账户展示顺序与平台分组偏好；不支持的账本不提供。 */
+    order?(): string[];
+    setOrder?(order: string[]): string[];
+    grouping?(): boolean;
+    setGrouping?(grouping: boolean): boolean;
   };
   snapshot: (days: number, dateRange?: DateRange) => LedgerSnapshot;
   view?: (query: ViewQuery, refresh?: boolean) => Promise<LedgerView>;
@@ -169,6 +175,16 @@ export function createApp({
     // 同一把写入密钥也接收 Claude Code 的 OTEL 日志；只补充请求归属。
     registerOtelRoutes(app, ingest, diagnostics);
     if (quotaSummary) registerQuotaSummaryRoute(app, ingest.keys, quotaSummary);
+    if (accountArchive?.setOrder || accountArchive?.setGrouping) {
+      registerCollectorAccountDisplayRoute(app, ingest.keys, {
+        read: () => ({
+          order: accountArchive.order?.() ?? [],
+          grouping: accountArchive.grouping?.() ?? false,
+        }),
+        setOrder: accountArchive.setOrder,
+        setGrouping: accountArchive.setGrouping,
+      });
+    }
   }
   const displayState = () => ({
     archived: accountArchive?.read() ?? [],
@@ -176,6 +192,8 @@ export function createApp({
     aliases: accountArchive?.aliases() ?? {},
     plans: accountArchive?.plans?.() ?? {},
     shared: accountArchive?.shared?.() ?? [],
+    order: accountArchive?.order?.() ?? [],
+    grouping: accountArchive?.grouping?.() ?? false,
     writable: Boolean(accountArchive),
   });
   app.get("/api/accounts/archive", displayState);
@@ -200,6 +218,8 @@ export function createApp({
         // null 恢复自动识别。
         z.object({ id, plan: z.enum(manualAccountPlans).nullable() }).strict(),
         z.object({ id, shared: z.boolean() }).strict(),
+        z.object({ order: z.array(id).max(500) }).strict(),
+        z.object({ grouping: z.boolean() }).strict(),
       ])
       .safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "归档参数无效" });
@@ -210,7 +230,13 @@ export function createApp({
       return reply.code(503).send({ error: "当前账本不支持指定套餐" });
     if ("shared" in change && !accountArchive.setShared)
       return reply.code(503).send({ error: "当前账本不支持共享账户标记" });
-    if ("hidden" in change) accountArchive.hide(change.id);
+    if ("order" in change && !accountArchive.setOrder)
+      return reply.code(503).send({ error: "当前账本不支持账户排序" });
+    if ("grouping" in change && !accountArchive.setGrouping)
+      return reply.code(503).send({ error: "当前账本不支持平台分组" });
+    if ("order" in change) accountArchive.setOrder!(change.order);
+    else if ("grouping" in change) accountArchive.setGrouping!(change.grouping);
+    else if ("hidden" in change) accountArchive.hide(change.id);
     else if ("plan" in change) accountArchive.setPlan!(change.id, change.plan);
     else if ("shared" in change)
       accountArchive.setShared!(change.id, change.shared);
@@ -219,23 +245,29 @@ export function createApp({
     else accountArchive.write(change.id, change.archived);
     diagnostics.info("account.display_updated", {
       action:
-        "hidden" in change
-          ? "hide"
-          : "plan" in change
-            ? change.plan
-              ? "set-plan"
-              : "reset-plan"
-            : "shared" in change
-              ? change.shared
-                ? "mark-shared"
-                : "unmark-shared"
-              : "alias" in change
-                ? change.alias
-                  ? "rename"
-                  : "reset-name"
-                : change.archived
-                  ? "archive"
-                  : "restore",
+        "order" in change
+          ? "reorder"
+          : "grouping" in change
+            ? change.grouping
+              ? "enable-grouping"
+              : "disable-grouping"
+            : "hidden" in change
+              ? "hide"
+              : "plan" in change
+                ? change.plan
+                  ? "set-plan"
+                  : "reset-plan"
+                : "shared" in change
+                  ? change.shared
+                    ? "mark-shared"
+                    : "unmark-shared"
+                  : "alias" in change
+                    ? change.alias
+                      ? "rename"
+                      : "reset-name"
+                    : change.archived
+                      ? "archive"
+                      : "restore",
     });
     return displayState();
   });

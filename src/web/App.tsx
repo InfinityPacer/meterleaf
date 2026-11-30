@@ -806,18 +806,57 @@ function OverviewQuotas({
 export function App() {
   const queryClient = useQueryClient();
   const { paused: liveUpdatesPaused } = useLiveUpdates();
-  const [accountOrder, setAccountOrder] = usePreference<string[]>(
+  const [localAccountOrder, setLocalAccountOrder] = usePreference<string[]>(
     "account-order",
     prefs.accountOrder,
     [],
   );
-  const [accountGrouping, setAccountGrouping] = usePreference<boolean>(
-    "account-grouping",
-    prefs.accountGrouping,
-    false,
-  );
+  const [localAccountGrouping, setLocalAccountGrouping] =
+    usePreference<boolean>("account-grouping", prefs.accountGrouping, false);
   const [editingAccountOrder, setEditingAccountOrder] = useState(false);
   const accountArchive = useAccountArchive();
+  const serverDisplayWritable = Boolean(accountArchive.data?.writable);
+  const serverOrder = accountArchive.data?.order;
+  const serverGrouping = accountArchive.data?.grouping;
+  // 服务端可写且已保存顺序时以服务端为准（跨端统一）；首次升级服务端尚无顺序时，保留并自动迁移本机已有顺序。
+  const accountOrder =
+    serverDisplayWritable && serverOrder && serverOrder.length > 0
+      ? serverOrder
+      : localAccountOrder;
+  const accountGrouping =
+    serverDisplayWritable && serverGrouping !== undefined
+      ? serverGrouping
+      : localAccountGrouping;
+  const migratedLocalOrderRef = useRef(false);
+  useEffect(() => {
+    if (
+      !migratedLocalOrderRef.current &&
+      serverDisplayWritable &&
+      serverOrder !== undefined &&
+      serverOrder.length === 0 &&
+      localAccountOrder.length > 0
+    ) {
+      migratedLocalOrderRef.current = true;
+      accountArchive.mutation.mutate({ order: localAccountOrder });
+    }
+  }, [
+    serverDisplayWritable,
+    serverOrder,
+    localAccountOrder,
+    accountArchive.mutation,
+  ]);
+  const setAccountOrder = (next: string[]) => {
+    setLocalAccountOrder(next);
+    if (serverDisplayWritable) {
+      accountArchive.mutation.mutate({ order: next });
+    }
+  };
+  const setAccountGrouping = (next: boolean) => {
+    setLocalAccountGrouping(next);
+    if (serverDisplayWritable) {
+      accountArchive.mutation.mutate({ grouping: next });
+    }
+  };
   const accountMerge = useAccountMerge();
   const [accountToMerge, setAccountToMerge] = useState<LedgerAccount | null>(
     null,

@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // 仅开发包支持预览外观/形态参数，用于自动化截图验收，不影响正式包用户偏好。
     if bridge.isDevBundle {
       if let appearanceName = launchOptions.forcedAppearance {
+        store.appearanceOverrideLocked = true
         NSApp.appearance = NSAppearance(named: appearanceName)
       }
       if let pal = launchOptions.forcedPalette {

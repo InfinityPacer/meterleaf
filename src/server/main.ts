@@ -200,6 +200,18 @@ async function main() {
             invalidateQuotaSummary();
             return result;
           },
+          order: () => store.accountOrder(),
+          setOrder: (order) => {
+            const result = store.setAccountOrder(order);
+            invalidateQuotaSummary();
+            return result;
+          },
+          grouping: () => store.accountGrouping(),
+          setGrouping: (grouping) => {
+            const result = store.setAccountGrouping(grouping);
+            invalidateQuotaSummary();
+            return result;
+          },
         }
       : undefined,
     view: reports
@@ -284,6 +296,8 @@ async function main() {
               reportAsOf: view.asOf,
               reportStatus: view.reportStatus,
               today: buildTodaySummary(todayDate, view.view),
+              order: store!.accountOrder(),
+              grouping: store!.accountGrouping(),
             },
           );
         }

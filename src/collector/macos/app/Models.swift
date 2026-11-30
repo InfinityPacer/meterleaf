@@ -45,6 +45,8 @@ struct QuotaSummary: Codable, Equatable, Sendable {
   let reportAsOf: String?
   let reportStatus: QuotaSummaryReportStatus?
   let today: QuotaSummaryToday?
+  let order: [String]?
+  let grouping: Bool?
   let accounts: [QuotaSummaryAccount]
 }
 
@@ -113,6 +115,7 @@ struct QuotaSummaryWindow: Codable, Equatable, Sendable {
     let usd: String?
     let deltaPercent: Double?
     let reason: String?
+    let methods: [String: String]?
   }
 
   struct QuotaForecast: Codable, Equatable, Sendable {
@@ -397,10 +400,206 @@ struct BindHistoryResult: Codable, Equatable, Sendable {
   let error: String?
 }
 
-// MARK: - Formatting & Display Helpers (Aligned with quota-display.ts & DESIGN.md)
+struct AccountDisplaySyncResult: Codable, Equatable, Sendable {
+  let ok: Bool
+  let order: [String]?
+  let grouping: Bool?
+  let error: String?
+}
+
+// MARK: - Plan Badge (1:1 Port of src/web/lib/plan.ts)
+
+struct PlanBadgeInfo: Equatable, Sendable {
+  let label: String
+  let tier: Int? // 1, 2, 3, or nil (untiered)
+}
+
+enum PlanCatalog {
+  private static let knownPlans: [String: [String: PlanBadgeInfo]] = [
+    "anthropic": [
+      "pro": PlanBadgeInfo(label: "Pro", tier: 1),
+      "max-5x": PlanBadgeInfo(label: "Max", tier: 2),
+      "max-20x": PlanBadgeInfo(label: "Ultra", tier: 3),
+      "team-standard": PlanBadgeInfo(label: "Team Standard", tier: 1),
+      "team-premium": PlanBadgeInfo(label: "Team Premium", tier: 2),
+      "max": PlanBadgeInfo(label: "Max", tier: nil),
+      "ultra": PlanBadgeInfo(label: "Ultra", tier: 3),
+      "team": PlanBadgeInfo(label: "Team", tier: nil),
+      "enterprise": PlanBadgeInfo(label: "Enterprise", tier: nil),
+    ],
+    "openai": [
+      "free": PlanBadgeInfo(label: "Free", tier: nil),
+      "go": PlanBadgeInfo(label: "Go", tier: nil),
+      "plus": PlanBadgeInfo(label: "Plus", tier: 1),
+      "prolite": PlanBadgeInfo(label: "Pro 10x", tier: 2),
+      "pro": PlanBadgeInfo(label: "Pro 20x", tier: 3),
+      "pro500": PlanBadgeInfo(label: "Pro 50x", tier: 3),
+      "team": PlanBadgeInfo(label: "Team", tier: nil),
+      "business": PlanBadgeInfo(label: "Business", tier: nil),
+    ],
+    "google": [
+      "free": PlanBadgeInfo(label: "Free", tier: nil),
+      "individual": PlanBadgeInfo(label: "Free", tier: nil),
+      "google ai plus": PlanBadgeInfo(label: "Plus", tier: nil),
+      "google ai pro": PlanBadgeInfo(label: "Pro", tier: 1),
+      "plus": PlanBadgeInfo(label: "Plus", tier: nil),
+      "pro": PlanBadgeInfo(label: "Pro", tier: 1),
+      "google ai ultra": PlanBadgeInfo(label: "Ultra", tier: 2),
+      "ultra-5x": PlanBadgeInfo(label: "Ultra 5x", tier: 2),
+      "ultra-20x": PlanBadgeInfo(label: "Ultra 20x", tier: 3),
+      "gemini enterprise": PlanBadgeInfo(label: "Enterprise", tier: nil),
+      "gemini enterprise plus": PlanBadgeInfo(label: "Enterprise Plus", tier: nil),
+    ],
+    "opencode-go": [
+      "go": PlanBadgeInfo(label: "Go", tier: nil),
+      "go-plus": PlanBadgeInfo(label: "Go Plus", tier: nil),
+    ],
+    "commandcode": [
+      "free": PlanBadgeInfo(label: "Free", tier: nil),
+      "pro": PlanBadgeInfo(label: "Pro", tier: nil),
+      "max": PlanBadgeInfo(label: "Max", tier: nil),
+      "team": PlanBadgeInfo(label: "Team", tier: nil),
+      "enterprise": PlanBadgeInfo(label: "Enterprise", tier: nil),
+    ],
+  ]
+
+  private static func commandCodePlanLabel(_ value: String) -> String {
+    let words = value
+      .replacingOccurrences(of: "[_-]+", with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .split(whereSeparator: \.isWhitespace)
+    return words.map { word in
+      let s = String(word)
+      return s.prefix(1).uppercased() + s.dropFirst()
+    }.joined(separator: " ")
+  }
+
+  static func badge(plan: String?, platform: String?, kind: String?) -> PlanBadgeInfo? {
+    let value = (plan ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = value.lowercased()
+    if value.isEmpty || lower == "unknown" || lower == "未提供" {
+      return kind == "api" ? PlanBadgeInfo(label: "API", tier: nil) : nil
+    }
+    let plat = (platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if let known = knownPlans[plat]?[lower] {
+      return known
+    }
+    if plat == "commandcode" {
+      return PlanBadgeInfo(label: commandCodePlanLabel(value), tier: nil)
+    }
+    var normalized = value.replacingOccurrences(
+      of: "^max-(\\d+x)$",
+      with: "max $1",
+      options: [.regularExpression, .caseInsensitive]
+    )
+    for keyword in ["pro", "plus", "max", "team", "enterprise"] {
+      let titled = keyword.prefix(1).uppercased() + keyword.dropFirst()
+      normalized = normalized.replacingOccurrences(
+        of: "\\b\(keyword)\\b",
+        with: titled,
+        options: [.regularExpression, .caseInsensitive]
+      )
+    }
+    return PlanBadgeInfo(label: normalized, tier: nil)
+  }
+}
+
+// MARK: - Platform Grouping (1:1 Port of src/web/lib/account-groups.ts)
+
+struct AccountPlatformGroup: Identifiable, Equatable {
+  var id: String { key }
+  let key: String
+  let label: String
+  let isOther: Bool
+  let accounts: [QuotaSummaryAccount]
+}
+
+enum PlatformGroups {
+  static let otherKey = "other"
+
+  private static let knownLabels: [String: String] = [
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "google": "Google",
+    "opencode-go": "OpenCode Go",
+    "commandcode": "Command Code",
+    "other": "其他",
+  ]
+
+  static func normalizeKey(_ platform: String?) -> String {
+    let trimmed = (platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed.lowercased() == "unknown" {
+      return otherKey
+    }
+    return trimmed.lowercased()
+  }
+
+  static func label(for key: String, rawPlatform: String?) -> String {
+    let normalized = normalizeKey(key)
+    if let known = knownLabels[normalized] {
+      return known
+    }
+    let raw = (rawPlatform ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let fallback = raw.isEmpty ? key.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+    if fallback != fallback.lowercased() {
+      return fallback
+    }
+    let parts = fallback
+      .replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+      .split(whereSeparator: \.isWhitespace)
+    return parts.map { part in
+      let s = String(part)
+      return s.prefix(1).uppercased() + s.dropFirst()
+    }.joined(separator: " ")
+  }
+
+  static func group(_ accounts: [QuotaSummaryAccount]) -> [AccountPlatformGroup] {
+    var orderKeys: [String] = []
+    var rawByKey: [String: String] = [:]
+    var hasUpperByKey: [String: Bool] = [:]
+    var listByKey: [String: [QuotaSummaryAccount]] = [:]
+
+    for acc in accounts {
+      let key = normalizeKey(acc.platform)
+      let trimmed = (acc.platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasUpper = !trimmed.isEmpty && trimmed != trimmed.lowercased()
+      if listByKey[key] == nil {
+        orderKeys.append(key)
+        rawByKey[key] = trimmed
+        hasUpperByKey[key] = hasUpper
+        listByKey[key] = [acc]
+      } else {
+        listByKey[key]?.append(acc)
+        if hasUpperByKey[key] == false && hasUpper {
+          rawByKey[key] = trimmed
+          hasUpperByKey[key] = true
+        }
+      }
+    }
+
+    var regular: [AccountPlatformGroup] = []
+    var other: AccountPlatformGroup?
+    for key in orderKeys {
+      guard let items = listByKey[key] else { continue }
+      let isOther = key == otherKey
+      let grp = AccountPlatformGroup(
+        key: key,
+        label: label(for: key, rawPlatform: rawByKey[key]),
+        isOther: isOther,
+        accounts: items
+      )
+      if isOther { other = grp } else { regular.append(grp) }
+    }
+    if let other { regular.append(other) }
+    return regular
+  }
+}
+
+// MARK: - Formatting & Display Helpers (1:1 Aligned with report.ts & quota-display.ts)
 
 enum MeterleafFormat {
   static let shanghaiTimeZone = TimeZone(identifier: "Asia/Shanghai")!
+  static let weekSeconds: TimeInterval = 7 * 24 * 60 * 60
 
   nonisolated(unsafe) static let isoWithFractional: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
@@ -450,13 +649,6 @@ enum MeterleafFormat {
     return formatter.string(from: date)
   }
 
-  static func shanghaiMonthDay(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.timeZone = shanghaiTimeZone
-    formatter.dateFormat = "MM/dd"
-    return formatter.string(from: date)
-  }
-
   static func shanghaiFullTimestamp(_ date: Date) -> String {
     let formatter = DateFormatter()
     formatter.timeZone = shanghaiTimeZone
@@ -473,6 +665,7 @@ enum MeterleafFormat {
     return "\(seconds / 86400) 天前"
   }
 
+  /// 对齐 src/web/lib/report.ts 的 usdFormat：千分位分隔、低于一美分自动扩位并去尾零、负号在前。
   static func formatUsd(_ raw: String?) -> String {
     guard let raw, let value = Double(raw), value.isFinite else { return "—" }
     return formatUsdNumber(value)
@@ -480,38 +673,86 @@ enum MeterleafFormat {
 
   static func formatUsdNumber(_ value: Double) -> String {
     guard value.isFinite else { return "—" }
-    if value == 0 { return "$0.00" }
-    let absVal = abs(value)
-    if absVal >= 100 {
-      return String(format: "$%.2f", value)
+    let digits: Int
+    if value == 0 {
+      digits = 2
+    } else {
+      let exp = Int(floor(log10(abs(value))))
+      digits = min(8, max(2, 2 - exp))
     }
-    if absVal >= 0.01 {
-      return String(format: "$%.2f", value)
-    }
-    return String(format: "$%.4f", value)
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "en_US")
+    formatter.numberStyle = .currency
+    formatter.currencyCode = "USD"
+    formatter.currencySymbol = "$"
+    formatter.minimumFractionDigits = 2
+    formatter.maximumFractionDigits = digits
+    formatter.roundingMode = .halfUp
+    return formatter.string(from: NSNumber(value: value)) ?? String(format: "$%.2f", value)
   }
 
   static func formatUsdCompactMenubar(_ raw: String?) -> String {
     guard let raw, let value = Double(raw), value.isFinite else { return "—" }
-    let rounded = (value * 10).rounded() / 10
-    return String(format: "$%.1f", rounded)
+    let rounded = (value * 10.0).rounded(.toNearestOrAwayFromZero) / 10.0
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "en_US")
+    formatter.numberStyle = .currency
+    formatter.currencyCode = "USD"
+    formatter.currencySymbol = "$"
+    formatter.minimumFractionDigits = 1
+    formatter.maximumFractionDigits = 1
+    formatter.roundingMode = .halfUp
+    return formatter.string(from: NSNumber(value: rounded)) ?? String(format: "$%.1f", rounded)
   }
 
-  static func formatUsdRoundedWhole(_ raw: String?) -> String? {
-    guard let raw, let value = Double(raw), value.isFinite else { return nil }
-    if value >= 10 {
-      return String(format: "$%.0f", value.rounded())
-    }
-    return String(format: "$%.1f", value)
+  static func formatInteger(_ value: Int) -> String {
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "en_US")
+    formatter.numberStyle = .decimal
+    return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
   }
 
+  /// 对齐 src/web/lib/report.ts 的 compact：>= 1,000 统一 2 位小数、四舍五入、无 1000.0K 进位溢出、含 T 档。
   static func formatTokens(_ value: Double?) -> String {
     guard let value, value.isFinite else { return "—" }
+    let sign = value < 0 ? "-" : ""
     let absVal = abs(value)
-    if absVal >= 1_000_000_000 { return String(format: "%.2fB", value / 1_000_000_000) }
-    if absVal >= 1_000_000 { return String(format: "%.1fM", value / 1_000_000) }
-    if absVal >= 1_000 { return String(format: "%.1fK", value / 1_000) }
-    return "\(Int(value.rounded()))"
+    if absVal < 1_000 {
+      return "\(sign)\(formatInteger(Int(absVal.rounded(.toNearestOrAwayFromZero))))"
+    }
+    let units: [(Double, String)] = [
+      (1_000, "K"),
+      (1_000_000, "M"),
+      (1_000_000_000, "B"),
+      (1_000_000_000_000, "T"),
+    ]
+    var idx = 0
+    while idx + 1 < units.count && absVal >= units[idx + 1].0 {
+      idx += 1
+    }
+    var scaled = (absVal / units[idx].0 * 100.0).rounded(.toNearestOrAwayFromZero) / 100.0
+    if scaled >= 1000.0 && idx + 1 < units.count {
+      idx += 1
+      scaled = (absVal / units[idx].0 * 100.0).rounded(.toNearestOrAwayFromZero) / 100.0
+    }
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "en_US")
+    formatter.numberStyle = .decimal
+    formatter.minimumFractionDigits = 2
+    formatter.maximumFractionDigits = 2
+    formatter.roundingMode = .halfUp
+    let num = formatter.string(from: NSNumber(value: scaled)) ?? String(format: "%.2f", scaled)
+    return "\(sign)\(num)\(units[idx].1)"
+  }
+
+  static func formatDecimalOne(_ value: Double) -> String {
+    let formatter = NumberFormatter()
+    formatter.locale = Locale(identifier: "en_US")
+    formatter.numberStyle = .decimal
+    formatter.minimumFractionDigits = 1
+    formatter.maximumFractionDigits = 1
+    formatter.roundingMode = .halfUp
+    return formatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
   }
 
   static func formatCredits(_ credits: AccountCredits) -> String {
@@ -523,8 +764,26 @@ enum MeterleafFormat {
     formatter.numberStyle = .decimal
     formatter.minimumFractionDigits = 2
     formatter.maximumFractionDigits = 2
+    formatter.roundingMode = .halfUp
     formatter.locale = Locale(identifier: "en_US")
     return formatter.string(from: NSNumber(value: value)) ?? raw
+  }
+
+  static func creditsBalanceExact(_ credits: AccountCredits) -> String? {
+    guard !credits.unlimited, let raw = credits.balance?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty, Double(raw) != nil else { return nil }
+    if raw.contains(".") {
+      return raw.replacingOccurrences(of: "\\.?0+$", with: "", options: .regularExpression)
+    }
+    return raw
+  }
+
+  static func creditsTooltip(_ credits: AccountCredits) -> String {
+    if credits.unlimited { return "上游账户 Credits 不限量" }
+    if let exact = creditsBalanceExact(credits) {
+      return "上游账户 Credits 剩余余额 \(exact)"
+    }
+    return "上游账户 Credits 剩余余额"
   }
 
   static func hasVisibleCredits(_ credits: AccountCredits?) -> Bool {
@@ -532,33 +791,7 @@ enum MeterleafFormat {
     return credits.unlimited || (credits.hasCredits && credits.balance != nil)
   }
 
-  /// 三档套餐视觉强度：3 = 最高档实底强调、2 = 中高档浅底强调、1 = 常规灰描边。
-  static func planTier(plan: String, platform: String?) -> Int {
-    let lower = plan.lowercased()
-    if lower.contains("20x") || lower == "ultra" || lower.contains("max 20") || lower.contains("pro 200") {
-      return 3
-    }
-    if lower.contains("5x") || lower.contains("max") || lower.contains("ultra") || lower.contains("team") {
-      return 2
-    }
-    return 1
-  }
-
-  static func planDisplayLabel(_ plan: String) -> String {
-    let lower = plan.lowercased()
-    switch lower {
-    case "max-20x": return "Max 20x"
-    case "max-5x": return "Max 5x"
-    case "ultra-20x": return "Ultra 20x"
-    case "ultra-5x": return "Ultra 5x"
-    case "prolite": return "Pro"
-    case "go": return "Go"
-    case "plus": return "Plus"
-    case "pro": return "Pro"
-    case "api": return "API"
-    default: return plan.isEmpty ? "订阅" : plan
-    }
-  }
+  // MARK: - Quota State & Rules (Aligned with src/web/lib/quota-display.ts)
 
   static func effectiveState(window: QuotaSummaryWindow, now: Date = Date()) -> String {
     if let reset = parseISO(window.resetsAt), reset <= now {
@@ -576,128 +809,173 @@ enum MeterleafFormat {
       window.percent == 0
   }
 
+  static func recentlyEnded(window: QuotaSummaryWindow, now: Date = Date()) -> Bool {
+    guard let endedAt = parseISO(window.resetsAt) else { return false }
+    return now.timeIntervalSince(endedAt) < weekSeconds
+  }
+
   static func effectivePercent(window: QuotaSummaryWindow, now: Date = Date()) -> Double? {
-    guard effectiveState(window: window, now: now) != "expired", let pct = window.percent, pct.isFinite else {
+    guard effectiveState(window: window, now: now) != "expired",
+          let pct = window.percent, pct.isFinite else {
       return nil
     }
     return min(max(pct, 0), 100)
   }
 
-  static func percentText(window: QuotaSummaryWindow, platform: String?, now: Date = Date()) -> String {
-    guard let pct = effectivePercent(window: window, now: now) else { return "—" }
-    let prefix = window.estimated == true ? "~" : ""
-    if platform == "commandcode" {
-      if pct >= 99.95 && pct < 100 { return "\(prefix)99.9%" }
-      let rounded = (pct * 10).rounded() / 10
-      return rounded.truncatingRemainder(dividingBy: 1) == 0
-        ? "\(prefix)\(Int(rounded))%"
-        : "\(prefix)\(String(format: "%.1f", rounded))%"
-    }
-    return "\(prefix)\(Int(pct.rounded()))%"
+  static func periodKnown(window: QuotaSummaryWindow, now: Date = Date()) -> Bool {
+    effectiveState(window: window, now: now) != "expired" &&
+      window.startsAt != nil && !(window.startsAt?.isEmpty ?? true)
   }
 
-  static func resetLabel(window: QuotaSummaryWindow, isShort: Bool, now: Date = Date()) -> String {
-    guard let resetDate = parseISO(window.resetsAt) else { return "未知重置" }
-    // 取整到最近分钟，避免 15:59 与 16:00 抖动
-    let rounded = Date(timeIntervalSince1970: (resetDate.timeIntervalSince1970 / 60.0).rounded() * 60.0)
-    if effectiveState(window: window, now: now) == "expired" {
-      return "\(shanghaiTimeHHmm(rounded)) 已重置"
+  static func partialMonthlyVisible(window: QuotaSummaryWindow, now: Date = Date()) -> Bool {
+    effectiveState(window: window, now: now) != "expired" &&
+      (effectivePercent(window: window, now: now) != nil || !(window.resetsAt ?? "").isEmpty)
+  }
+
+  /// 对齐 quota-display.ts 的 quotaPercentText / quotaLabel（不把 99.6 错四舍五入为 100%）。
+  static func percentRawText(percent: Double, platform: String?) -> String {
+    if platform == "commandcode" {
+      if percent >= 99.95 && percent < 100 { return "99.9" }
+      let rounded = (percent * 10.0).rounded(.toNearestOrAwayFromZero) / 10.0
+      return rounded.truncatingRemainder(dividingBy: 1) == 0
+        ? "\(Int(rounded))"
+        : formatDecimalOne(rounded)
     }
+    if percent >= 99.5 && percent < 100 {
+      return "99.9"
+    }
+    if percent.truncatingRemainder(dividingBy: 1) == 0 {
+      return "\(Int(percent))"
+    }
+    let rounded = (percent * 10.0).rounded(.toNearestOrAwayFromZero) / 10.0
+    return rounded.truncatingRemainder(dividingBy: 1) == 0
+      ? "\(Int(rounded))"
+      : formatDecimalOne(rounded)
+  }
+
+  static func percentStatusLabel(window: QuotaSummaryWindow, platform: String?, now: Date = Date()) -> String {
+    guard let pct = effectivePercent(window: window, now: now) else { return "N/A" }
+    let prefix = window.estimated == true ? "~" : ""
+    return "已用 \(prefix)\(percentRawText(percent: pct, platform: platform))%"
+  }
+
+  static func menubarPercentText(percent: Double, estimated: Bool, platform: String?) -> String {
+    let prefix = estimated ? "~" : ""
+    return "\(prefix)\(percentRawText(percent: percent, platform: platform))%"
+  }
+
+  /// 对齐 QuotaWindow.tsx：当天仅显示 HH:mm 重置，跨天统一显示 MM/dd HH:mm 重置；缺值显示「重置未知」。
+  static func resetLabel(window: QuotaSummaryWindow, now: Date = Date()) -> String {
+    guard let resetDate = parseISO(window.resetsAt) else { return "重置未知" }
+    let rounded = Date(timeIntervalSince1970: (resetDate.timeIntervalSince1970 / 60.0).rounded() * 60.0)
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = shanghaiTimeZone
     if calendar.isDate(rounded, inSameDayAs: now) {
       return "\(shanghaiTimeHHmm(rounded)) 重置"
     }
-    if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
-       calendar.isDate(rounded, inSameDayAs: tomorrow) {
-      return "明天 \(shanghaiTimeHHmm(rounded)) 重置"
-    }
-    return isShort
-      ? "\(shanghaiMonthDayTime(rounded)) 重置"
-      : "\(shanghaiMonthDay(rounded)) 重置"
+    return "\(shanghaiMonthDayTime(rounded)) 重置"
   }
 
-  /// 与网页版 QuotaWindow.tsx 对齐的节奏预测行（预计用完时间 / 重置前预计余量 + 悬停速率说明）。
+  /// 等待窗口右侧仅在 expired 且 resetsAt 有效时展示「HH:mm 已重置」，否则省略（对齐 quotaWaitingReset）。
+  static func waitingResetLabel(window: QuotaSummaryWindow, now: Date = Date()) -> String? {
+    guard effectiveState(window: window, now: now) == "expired",
+          let resetDate = parseISO(window.resetsAt) else { return nil }
+    let rounded = Date(timeIntervalSince1970: (resetDate.timeIntervalSince1970 / 60.0).rounded() * 60.0)
+    return "\(shanghaiTimeHHmm(rounded)) 已重置"
+  }
+
+  static func estimateDescription(window: QuotaSummaryWindow, shared: Bool) -> String {
+    if window.estimate?.reason == "disabled" {
+      return shared
+        ? "共享账户含未采集的外部消费，不推算整周期金额"
+        : "该窗口不按比例外推整周期金额"
+    }
+    switch window.estimate?.methods?["usd"] {
+    case "rough":
+      return "粗估值，按本周期已观测消费与比例加权推算，早期波动较大"
+    case "previous-period":
+      return "参考上一周期估值，本周期观测仍少"
+    case "blended":
+      return "综合上一周期与本周期观测，随本周期样本增加逐步调整"
+    default:
+      return "按同周期多段消费与比例变化的中位数推算，不代表供应商承诺额度"
+    }
+  }
+
+  /// 对齐 quotaForecastSummary 与 quotaForecastDetailParts。
   static func forecastLine(
     window: QuotaSummaryWindow,
     isShort: Bool,
     now: Date = Date()
-  ) -> (text: String, urgent: Bool, tooltip: String)? {
+  ) -> (text: String, urgent: Bool, tooltip: String, detailHeadline: String, rates: [String])? {
     guard effectiveState(window: window, now: now) == "active",
           let forecast = window.forecast else {
       return nil
     }
-    let basis: String = {
-      if isShort, let rate = forecast.cycleRatePerDay {
-        return String(format: "按本周期均速 %.1f%%/小时推算", rate / 24.0)
-      }
-      if forecast.method == "blended-48h",
-         let cycle = forecast.cycleRatePerDay,
-         let recent = forecast.recent48hRatePerDay {
-        return String(format: "按本周期 %.1f%%/天 与近 48h %.1f%%/天 混合推算", cycle, recent)
-      }
+    var rates: [String] = []
+    if isShort, let rate = forecast.cycleRatePerDay {
+      rates.append("本周期 \(formatDecimalOne(rate / 24.0))%/小时")
+    } else {
       if let cycle = forecast.cycleRatePerDay {
-        return String(format: "按本周期均速 %.1f%%/天 推算", cycle)
+        rates.append("本周期 \(formatDecimalOne(cycle))%/天")
       }
-      return ""
-    }()
+      if let recent = forecast.recent48hRatePerDay {
+        rates.append("近 48h \(formatDecimalOne(recent))%/天")
+      }
+    }
+    let basis = rates.isEmpty ? "" : "按 \(rates.joined(separator: " · ")) 推算"
 
     if forecast.status == "depleting", let depletesDate = parseISO(forecast.depletesAt) {
       let hours = max(0, depletesDate.timeIntervalSince(now) / 3600.0)
       let urgent = isShort ? hours <= 1.0 : hours <= 12.0
       let text: String
       if hours < 1 {
-        text = "预计约 \(max(1, Int((hours * 60).rounded()))) 分钟后用完"
+        text = "预计约 \(max(1, Int((hours * 60.0).rounded(.toNearestOrAwayFromZero)))) 分钟后用完"
       } else if hours < 10 {
-        let half = (hours * 2).rounded() / 2
-        let num = half.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(half))" : String(format: "%.1f", half)
+        let half = (hours * 2.0).rounded(.toNearestOrAwayFromZero) / 2.0
+        let num = half.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(half))" : formatDecimalOne(half)
         text = "预计约 \(num) 小时后用完"
       } else if hours < 48 {
-        text = "预计约 \(Int(hours.rounded())) 小时后用完"
+        text = "预计约 \(Int(hours.rounded(.toNearestOrAwayFromZero))) 小时后用完"
       } else {
-        let days = ((hours / 24.0) * 2).rounded() / 2
-        let num = days.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(days))" : String(format: "%.1f", days)
+        let days = ((hours / 24.0) * 2.0).rounded(.toNearestOrAwayFromZero) / 2.0
+        let num = days.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(days))" : formatDecimalOne(days)
         text = "预计约 \(num) 天后用完"
       }
       let exact = shanghaiMonthDayTime(depletesDate)
       let tip = basis.isEmpty ? "预计 \(exact) 用完" : "预计 \(exact) 用完 · \(basis)"
-      return (text, urgent, tip)
+      return (text, urgent, tip, text, rates)
     }
 
     if let rem = forecast.projectedRemainingPercent {
-      let clamped = max(0, min(100, Int(rem.rounded())))
+      let clamped = max(0, min(100, Int(rem.rounded(.toNearestOrAwayFromZero))))
       let text = "重置前预计余 \(clamped)%"
+      var detailParts = [text]
+      if !isShort,
+         window.estimate?.reason == "eligible",
+         let estRaw = window.estimate?.usd, let estUsd = Double(estRaw),
+         let spentRaw = window.periodUsd, let spentUsd = Double(spentRaw),
+         let pct = window.percent, pct < 100 {
+        let currentRemPct = 100.0 - pct
+        if currentRemPct > 0 {
+          let leftoverUsd = max(estUsd - spentUsd, 0) * (rem / currentRemPct)
+          if leftoverUsd > 0 {
+            detailParts.append("约合 \(formatUsdNumber(leftoverUsd)) 额度")
+          }
+        }
+      }
       let tip = basis.isEmpty ? "按当前节奏\(text)" : "按当前节奏\(text) · \(basis)"
-      return (text, false, tip)
+      return (text, false, tip, detailParts.joined(separator: "，"), rates)
     }
     return nil
   }
 
-  /// 窗口底栏右侧量级或状态信息（对齐网页版 Tokens · 请求数，同时兼容旧服务端仅提供 remaining.usd）。
-  static func windowFooterRightNote(
-    window: QuotaSummaryWindow,
-    shared: Bool,
-    now: Date = Date()
-  ) -> (text: String, urgent: Bool) {
-    if let pct = effectivePercent(window: window, now: now), pct >= 100 {
-      return ("已达上限", true)
-    }
-    if shared {
-      return ("共享账户", false)
-    }
-    if let tokens = window.periodTokens, let reqs = window.periodRequests {
-      return ("\(formatTokens(tokens)) Tokens · \(reqs) 次", false)
-    }
-    if let reqs = window.periodRequests, reqs > 0 {
-      return ("\(reqs) 次请求", false)
-    }
-    if let tokens = window.periodTokens, tokens > 0 {
-      return ("\(formatTokens(tokens)) Tokens", false)
-    }
-    if let remUsd = formatUsdRoundedWhole(window.remaining.usd) {
-      return ("剩余约 \(remUsd)", false)
-    }
-    return ("", false)
+  /// 窗口底栏右侧始终保留 Tokens · 请求数（对齐 QuotaWindow.tsx，不再被共享账户或已达上限覆盖）。
+  static func windowVolumeText(window: QuotaSummaryWindow, local: Bool) -> String {
+    guard local else { return "N/A Tokens · N/A 次" }
+    let tokensStr = window.periodTokens.map { formatTokens($0) } ?? "N/A"
+    let reqsStr = window.periodRequests.map { formatInteger($0) } ?? "N/A"
+    return "\(tokensStr) Tokens · \(reqsStr) 次"
   }
 }
 
@@ -709,6 +987,7 @@ struct DisplayWindowItem: Identifiable, Equatable {
   let isShort: Bool
   let waiting: Bool
   let unopened: Bool
+  let independent: Bool
 }
 
 extension QuotaSummaryAccount {
@@ -716,93 +995,172 @@ extension QuotaSummaryAccount {
     windows["fiveHourThirdParty"] != nil || windows["sevenDayThirdParty"] != nil
   }
 
-  private func makeDisplayItem(key: String, label: String, isShort: Bool, now: Date) -> DisplayWindowItem? {
-    guard let w = windows[key] else { return nil }
-    let st = MeterleafFormat.effectiveState(window: w, now: now)
-    let unopened = MeterleafFormat.isUnopened(window: w, now: now)
-    let waiting = st == "expired" || (st == "unknown" && !unopened && w.percent == nil)
-    return DisplayWindowItem(
-      id: "\(id):\(key)",
-      key: key,
-      label: label,
-      window: w,
-      isShort: isShort,
-      waiting: waiting,
-      unopened: unopened
-    )
-  }
-
-  /// 按网页版 quota-display.ts 规则划分主展示窗口与展开区次级窗口：
-  /// 双池账户按池独立折叠已用尽周额度对应的 5h 窗口，保证活跃池的 7d 直接可见。
-  func partitionedWindows(now: Date = Date()) -> (primary: [DisplayWindowItem], secondary: [DisplayWindowItem]) {
-    if isThirdPartyPool {
-      var primary: [DisplayWindowItem] = []
-      var secondary: [DisplayWindowItem] = []
-
-      let g5 = makeDisplayItem(key: "fiveHour", label: "Gemini 5h", isShort: true, now: now)
-      let g7 = makeDisplayItem(key: "sevenDay", label: "Gemini 7d", isShort: false, now: now)
-      let c5 = makeDisplayItem(key: "fiveHourThirdParty", label: "Claude 5h", isShort: true, now: now)
-      let c7 = makeDisplayItem(key: "sevenDayThirdParty", label: "Claude 7d", isShort: false, now: now)
-
-      let g7Exhausted = g7.flatMap { MeterleafFormat.effectivePercent(window: $0.window, now: now) } == 100
-      let c7Exhausted = c7.flatMap { MeterleafFormat.effectivePercent(window: $0.window, now: now) } == 100
-
-      if g7Exhausted {
-        if let g7 { primary.append(g7) }
-        if let g5 { secondary.append(g5) }
-      } else {
-        if let g5, !g5.waiting { primary.append(g5) }
-        if let g7 { primary.append(g7) }
-        if let g5, g5.waiting { secondary.append(g5) }
-      }
-
-      if c7Exhausted {
-        if let c7 { primary.append(c7) }
-        if let c5 { secondary.append(c5) }
-      } else {
-        if let c5, !c5.waiting { primary.append(c5) }
-        if let c7 { primary.append(c7) }
-        if let c5, c5.waiting { secondary.append(c5) }
-      }
-
-      if primary.isEmpty {
-        return (secondary, [])
-      }
-      return (primary, secondary)
-    }
-
-    var primary: [DisplayWindowItem] = []
-    var secondary: [DisplayWindowItem] = []
-    let w5 = makeDisplayItem(key: "fiveHour", label: "5 小时", isShort: true, now: now)
-    let w7 = makeDisplayItem(key: "sevenDay", label: "7 天", isShort: false, now: now)
-    let wm = makeDisplayItem(key: "monthly", label: platform == "commandcode" ? "账单周期" : "月度", isShort: false, now: now)
-    let wf = makeDisplayItem(key: "sevenDayFable", label: "Fable 周额度", isShort: false, now: now)
-
-    let w7Exhausted = w7.flatMap { MeterleafFormat.effectivePercent(window: $0.window, now: now) } == 100
-    if w7Exhausted {
-      if let w7 { primary.append(w7) }
-      if let w5 { secondary.append(w5) }
-      if let wm { secondary.append(wm) }
-      if let wf { secondary.append(wf) }
-    } else {
-      if let w5 { primary.append(w5) }
-      if let w7 { primary.append(w7) }
-      if let wm { primary.append(wm) }
-      if let wf { secondary.append(wf) }
-    }
-    return (primary, secondary)
-  }
-
-  var highestActivePercent: Double? {
-    let now = Date()
-    return windows.values
-      .compactMap { MeterleafFormat.effectivePercent(window: $0, now: now) }
-      .max()
+  var planBadge: PlanBadgeInfo? {
+    PlanCatalog.badge(plan: plan, platform: platform, kind: kind)
   }
 
   var initialLetter: String {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let first = trimmed.first else { return "M" }
+    guard let first = trimmed.first else { return "?" }
     return String(first).uppercased()
+  }
+
+  /// 1:1 复刻 src/web/lib/quota-display.ts 的 visibleQuotaWindows / withExtraQuotaWindows / accountQuotaWindows。
+  func visibleWindows(now: Date = Date()) -> (primary: [DisplayWindowItem], collapsed: [DisplayWindowItem]) {
+    let independent = platform == "commandcode"
+
+    func selectPool(
+      fiveKey: String,
+      fiveLabel: String,
+      sevenKey: String,
+      sevenLabel: String,
+      includeUnopened: Bool
+    ) -> (shown: [DisplayWindowItem], hidden: [DisplayWindowItem]) {
+      var active: [DisplayWindowItem] = []
+      let fiveW = windows[fiveKey]
+      let sevenW = windows[sevenKey]
+
+      if let w = fiveW,
+         MeterleafFormat.effectiveState(window: w, now: now) == "active",
+         MeterleafFormat.effectivePercent(window: w, now: now) != nil {
+        active.append(DisplayWindowItem(
+          id: "\(id):\(fiveKey)", key: fiveKey, label: fiveLabel,
+          window: w, isShort: true, waiting: false, unopened: false, independent: independent
+        ))
+      }
+      if let w = sevenW {
+        if MeterleafFormat.effectiveState(window: w, now: now) == "active",
+           MeterleafFormat.effectivePercent(window: w, now: now) != nil {
+          active.append(DisplayWindowItem(
+            id: "\(id):\(sevenKey)", key: sevenKey, label: sevenLabel,
+            window: w, isShort: false, waiting: false, unopened: false, independent: independent
+          ))
+        } else if includeUnopened && MeterleafFormat.isUnopened(window: w, now: now) {
+          active.append(DisplayWindowItem(
+            id: "\(id):\(sevenKey)", key: sevenKey, label: sevenLabel,
+            window: w, isShort: false, waiting: false, unopened: true, independent: independent
+          ))
+        }
+      }
+
+      // 7d 已耗尽时紧凑展示只保留 7d，把 5h 放入展开区
+      if let exhaustedWeek = active.first(where: {
+        $0.key == sevenKey && !$0.unopened && MeterleafFormat.effectivePercent(window: $0.window, now: now) == 100
+      }) {
+        let rest = active.filter { $0.key != sevenKey }
+        return ([exhaustedWeek], rest)
+      }
+
+      // 7d 有效且未用满、上游报过 5h 但暂不可用时保留 5h 等待占位
+      if let week = active.first(where: { $0.key == sevenKey }),
+         let w5 = fiveW,
+         active.first?.key == sevenKey {
+        let waiting5 = DisplayWindowItem(
+          id: "\(id):\(fiveKey)", key: fiveKey, label: fiveLabel,
+          window: w5, isShort: true, waiting: true, unopened: false, independent: independent
+        )
+        return ([waiting5, week], [])
+      }
+
+      // 5h 有效（非 unopened）且 7d 刚结束不足 7 天时保留 7d 等待占位
+      if !active.contains(where: { $0.key == sevenKey }),
+         let w7 = sevenW,
+         active.contains(where: { !$0.unopened }),
+         MeterleafFormat.recentlyEnded(window: w7, now: now) {
+        let waiting7 = DisplayWindowItem(
+          id: "\(id):\(sevenKey)", key: sevenKey, label: sevenLabel,
+          window: w7, isShort: false, waiting: true, unopened: false, independent: independent
+        )
+        return (active + [waiting7], [])
+      }
+
+      return (active, [])
+    }
+
+    if isThirdPartyPool {
+      let gemini = selectPool(
+        fiveKey: "fiveHour", fiveLabel: "Gemini 5h",
+        sevenKey: "sevenDay", sevenLabel: "Gemini 7d",
+        includeUnopened: true
+      )
+      let thirdParty = selectPool(
+        fiveKey: "fiveHourThirdParty", fiveLabel: "Claude 5h",
+        sevenKey: "sevenDayThirdParty", sevenLabel: "Claude 7d",
+        includeUnopened: true
+      )
+      return (gemini.shown + thirdParty.shown, gemini.hidden + thirdParty.hidden)
+    }
+
+    let base = selectPool(
+      fiveKey: "fiveHour", fiveLabel: "5h",
+      sevenKey: "sevenDay", sevenLabel: "7d",
+      includeUnopened: false
+    )
+    var shown = base.shown
+    var collapsed = base.hidden
+
+    let exhaustedWeekOnly = shown.count == 1 &&
+      shown[0].key == "sevenDay" &&
+      MeterleafFormat.effectivePercent(window: shown[0].window, now: now) == 100
+
+    // Fable 周额度（直接展示在主卡片，不折叠；7d 已用尽时让位进折叠区）
+    if let fableW = windows["sevenDayFable"] {
+      let fableItem: DisplayWindowItem? = {
+        if MeterleafFormat.effectiveState(window: fableW, now: now) == "active",
+           MeterleafFormat.effectivePercent(window: fableW, now: now) != nil {
+          return DisplayWindowItem(
+            id: "\(id):sevenDayFable", key: "sevenDayFable", label: "Fable",
+            window: fableW, isShort: false, waiting: false, unopened: false, independent: independent
+          )
+        }
+        if MeterleafFormat.recentlyEnded(window: fableW, now: now),
+           shown.contains(where: { $0.key == "sevenDay" && !$0.waiting }) {
+          return DisplayWindowItem(
+            id: "\(id):sevenDayFable", key: "sevenDayFable", label: "Fable",
+            window: fableW, isShort: false, waiting: true, unopened: false, independent: independent
+          )
+        }
+        return nil
+      }()
+      if let fableItem {
+        if exhaustedWeekOnly { collapsed.append(fableItem) }
+        else { shown.append(fableItem) }
+      }
+    }
+
+    // 月度 / Command Code 账单周期（永不占位；Command Code 支持独立可见性）
+    if let monthW = windows["monthly"] {
+      let visible = independent
+        ? MeterleafFormat.partialMonthlyVisible(window: monthW, now: now)
+        : (MeterleafFormat.effectiveState(window: monthW, now: now) == "active" &&
+            MeterleafFormat.effectivePercent(window: monthW, now: now) != nil)
+      if visible {
+        let label = independent ? "账单周期" : "1m"
+        let item = DisplayWindowItem(
+          id: "\(id):monthly", key: "monthly", label: label,
+          window: monthW, isShort: false, waiting: false, unopened: false, independent: independent
+        )
+        if exhaustedWeekOnly { collapsed.append(item) }
+        else { shown.append(item) }
+      }
+    }
+
+    return (shown, collapsed)
+  }
+
+  /// 最近一次有效采样时刻（覆盖账户、所有窗口及 Codex 额外 Credits）。
+  var latestSampledAt: Date? {
+    let all = ([sampledAt, credits?.sampledAt] + windows.values.map { $0.sampledAt })
+      .compactMap { MeterleafFormat.parseISO($0) }
+    return all.max()
+  }
+
+  /// 无有效窗口且无 Credits 时的兜底文案（对齐网页版 report.ts:732-736）。
+  func emptyQuotaMessage(now: Date = Date()) -> String {
+    let hasAnyHistory = !windows.isEmpty
+    if hasAnyHistory, let latest = latestSampledAt {
+      return "额度数据已过期，最近更新于 \(MeterleafFormat.shanghaiMonthDayTime(latest))"
+    }
+    return "暂未收到额度数据"
   }
 }

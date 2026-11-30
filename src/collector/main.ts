@@ -89,7 +89,10 @@ import {
   resolveExclusiveClaudeLogins,
   writeQuotaSummary,
 } from "./quota-summary";
-import { QUOTA_SUMMARY_PATH } from "../shared/quota-summary";
+import {
+  COLLECTOR_ACCOUNT_DISPLAY_PATH,
+  QUOTA_SUMMARY_PATH,
+} from "../shared/quota-summary";
 import type { SourceReaderReport } from "./sources";
 import { CollectorState, type UsageTotals } from "./state";
 import {
@@ -469,6 +472,137 @@ async function runServerTest(
       server: target,
       httpStatus: null,
       latencyMs: Date.now() - started,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** 经由采集器向服务端同步账户展示顺序与平台分组偏好，明文密钥不出 CLI，并同步更新本地 quota-summary.json。 */
+async function runAccountDisplay(
+  paths: CollectorPaths,
+  values: {
+    order?: string;
+    grouping?: string;
+    json?: boolean;
+  },
+): Promise<number> {
+  const json = values.json === true;
+  const emit = (payload: {
+    ok: boolean;
+    order?: string[];
+    grouping?: boolean;
+    error?: string;
+  }) => {
+    if (json) console.log(JSON.stringify(payload));
+    else if (payload.ok) console.log("已同步账户展示偏好");
+    else console.error(payload.error ?? "同步账户展示偏好失败");
+    return payload.ok ? 0 : 1;
+  };
+  const inspected = inspectConfig(paths.configFile);
+  if (!inspected.ok) return emit({ ok: false, error: inspected.error });
+
+  const body: { order?: string[]; grouping?: boolean } = {};
+  if (values.order !== undefined) {
+    try {
+      const parsed = JSON.parse(values.order) as unknown;
+      if (
+        !Array.isArray(parsed) ||
+        !parsed.every((item) => typeof item === "string")
+      ) {
+        throw new Error("order 必须是字符串数组");
+      }
+      body.order = parsed;
+    } catch (error) {
+      return emit({
+        ok: false,
+        error: `无效的 --order: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+  if (values.grouping !== undefined) {
+    if (values.grouping === "true") body.grouping = true;
+    else if (values.grouping === "false") body.grouping = false;
+    else return emit({ ok: false, error: "--grouping 只能是 true 或 false" });
+  }
+  if (body.order === undefined && body.grouping === undefined) {
+    return emit({ ok: false, error: "至少提供 --order 或 --grouping 之一" });
+  }
+
+  try {
+    const response = await fetch(
+      `${inspected.config.server}${COLLECTOR_ACCOUNT_DISPLAY_PATH}`,
+      {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${inspected.config.key}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!response.ok) {
+      return emit({
+        ok: false,
+        error: `服务端返回 HTTP ${response.status}`,
+      });
+    }
+    const result = (await response.json()) as {
+      order?: string[];
+      grouping?: boolean;
+    };
+    // 立即同步更新本地 quota-summary.json，让菜单栏界面瞬时一致且不等下一轮轮询。
+    const summaryPath = join(paths.dataDir, QUOTA_SUMMARY_FILE);
+    try {
+      const existing = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+        schemaVersion: 1;
+        fetchedAt: string;
+        logins: {
+          claude: { configDir: string; account: string }[];
+          agy: {
+            appDataDir: string;
+            profile: string | null;
+            account: string;
+          }[];
+          codex: { channel: string; account: string }[];
+        };
+        summary: {
+          schemaVersion: 1;
+          asOf: string;
+          order?: string[];
+          grouping?: boolean;
+          accounts: { id: string }[];
+          [k: string]: unknown;
+        };
+      };
+      if (existing?.schemaVersion === 1 && existing.summary?.accounts) {
+        const nextOrder = result.order ?? body.order ?? existing.summary.order;
+        const nextGrouping =
+          result.grouping ?? body.grouping ?? existing.summary.grouping;
+        if (nextOrder) {
+          existing.summary.order = nextOrder;
+          const rank = new Map(nextOrder.map((id, idx) => [id, idx]));
+          existing.summary.accounts.sort(
+            (a, b) =>
+              (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity),
+          );
+        }
+        if (nextGrouping !== undefined) {
+          existing.summary.grouping = nextGrouping;
+        }
+        writeQuotaSummary(summaryPath, existing as never);
+      }
+    } catch {
+      // 本地摘要暂不存在或解析失败不影响服务端保存成功。
+    }
+    return emit({
+      ok: true,
+      order: result.order ?? body.order,
+      grouping: result.grouping ?? body.grouping,
+    });
+  } catch (error) {
+    return emit({
+      ok: false,
       error: error instanceof Error ? error.message : String(error),
     });
   }
@@ -2473,6 +2607,8 @@ export async function main(argv: string[]): Promise<number> {
       "skip-tasks": { type: "boolean" },
       "expected-version": { type: "string" },
       patch: { type: "string" },
+      order: { type: "string" },
+      grouping: { type: "string" },
       "claude-json": { type: "string" },
       log: { type: "boolean" },
       every: { type: "string" },
@@ -2500,6 +2636,8 @@ export async function main(argv: string[]): Promise<number> {
       return runServer(paths, positionals[1]);
     case "config":
       return await runConfigCommand(paths, positionals.slice(1), values);
+    case "account-display":
+      return await runAccountDisplay(paths, values);
     case "statusline-cache":
       return runStatuslineCache(paths, positionals[1]);
     case "claude-profiles":

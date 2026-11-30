@@ -49,6 +49,8 @@ test("account display API archives, restores and hides without invoking source s
         aliases: Record<string, string>;
         plans: Record<string, string>;
         shared: string[];
+        order: string[];
+        grouping: boolean;
         writable: boolean;
       }>(),
     ).toEqual({
@@ -57,6 +59,8 @@ test("account display API archives, restores and hides without invoking source s
       aliases: {},
       plans: {},
       shared: [],
+      order: [],
+      grouping: false,
       writable: true,
     });
     expect(

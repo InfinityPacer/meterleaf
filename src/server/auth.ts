@@ -2,7 +2,10 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { INGEST_BATCHES_PATH } from "../shared/ingest";
 import { OTEL_LOGS_PATH } from "../shared/otel";
-import { QUOTA_SUMMARY_PATH } from "../shared/quota-summary";
+import {
+  COLLECTOR_ACCOUNT_DISPLAY_PATH,
+  QUOTA_SUMMARY_PATH,
+} from "../shared/quota-summary";
 import { silentLogger, type DiagnosticsLogger } from "./diagnostics";
 
 /**
@@ -49,6 +52,7 @@ function isPublicPath(path: string) {
     path === INGEST_BATCHES_PATH ||
     path === OTEL_LOGS_PATH ||
     path === QUOTA_SUMMARY_PATH ||
+    path === COLLECTOR_ACCOUNT_DISPLAY_PATH ||
     path === "/favicon.svg" ||
     path === "/manifest.webmanifest" ||
     path === "/offline.html" ||

@@ -25,7 +25,7 @@ struct PopoverView: View {
     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
   }
 
-  // MARK: - Header
+  // MARK: - 2-Metric Hero Header (今日金额 + 今日 Tokens)
 
   private var headerSection: some View {
     let today = store.quotaSummary?.summary.today
@@ -33,15 +33,16 @@ struct PopoverView: View {
     let isCurrentDay = today == nil || store.isTodaySummaryCurrent
     let eyebrow: String = {
       if !isCurrentDay {
-        return "历史缓存 \(dayShort) · API 折算估值 · 等待今日更新"
+        return "历史缓存 \(dayShort) · 标准 API 估值"
       }
       return store.reportDelayed
-        ? "今天 \(dayShort) · API 折算估值 · 报表刷新延迟"
-        : "今天 \(dayShort) · API 折算估值"
+        ? "今天 \(dayShort) · 标准 API 估值 · 刷新延迟"
+        : "今天 \(dayShort) · 标准 API 估值"
     }()
+    let canReorder = store.orderedAccounts.count > 1
 
-    return HStack(alignment: .top, spacing: 12) {
-      VStack(alignment: .leading, spacing: 4) {
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(alignment: .center, spacing: 6) {
         HStack(spacing: 6) {
           Text(eyebrow)
             .font(.system(size: 11.5, weight: .medium))
@@ -57,46 +58,81 @@ struct PopoverView: View {
               .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
           }
         }
+        Spacer(minLength: 4)
+        HStack(spacing: 5) {
+          if canReorder {
+            GlassCircleButton(
+              symbol: store.isEditingOrder ? "checkmark" : "arrow.up.arrow.down",
+              help: store.isEditingOrder ? "完成排序" : "调整账户顺序（跨端同步）",
+              spinning: false,
+              active: store.isEditingOrder,
+              colors: colors
+            ) {
+              store.isEditingOrder.toggle()
+              store.onPopoverLayoutChanged?()
+            }
+          }
 
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          GlassCircleButton(
+            symbol: "arrow.clockwise",
+            help: "立即同步本机并更新摘要",
+            spinning: store.syncFeedback == .syncing && !reduceMotion,
+            active: false,
+            colors: colors
+          ) {
+            store.triggerManualSync()
+          }
+
+          GlassCircleButton(
+            symbol: "gearshape",
+            help: "打开采集器设置窗口",
+            spinning: false,
+            active: false,
+            colors: colors
+          ) {
+            store.openSettings()
+          }
+        }
+      }
+
+      // 主指标双列：今日费用 + 今日 Tokens
+      HStack(alignment: .firstTextBaseline, spacing: 18) {
+        VStack(alignment: .leading, spacing: 1) {
           Text(MeterleafFormat.formatUsd(today?.usd))
-            .font(.system(size: 27, weight: .semibold).monospacedDigit())
+            .font(.system(size: 26, weight: .semibold).monospacedDigit())
             .foregroundStyle(colors.ink)
             .tracking(-0.6)
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
         }
 
-        Text(subMetricsText(today: today))
-          .font(.system(size: 11.5).monospacedDigit())
-          .foregroundStyle(colors.muted)
-          .lineLimit(1)
-      }
+        if today != nil {
+          Rectangle()
+            .fill(colors.line)
+            .frame(width: 0.75, height: 20)
+            .offset(y: 2)
 
-      Spacer(minLength: 4)
-
-      HStack(spacing: 6) {
-        GlassCircleButton(
-          symbol: "arrow.clockwise",
-          help: "立即同步本机并更新摘要",
-          spinning: store.syncFeedback == .syncing && !reduceMotion,
-          colors: colors
-        ) {
-          store.triggerManualSync()
-        }
-
-        GlassCircleButton(
-          symbol: "gearshape",
-          help: "打开采集器设置窗口",
-          spinning: false,
-          colors: colors
-        ) {
-          store.openSettings()
+          HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(MeterleafFormat.formatTokens(today?.tokens))
+              .font(.system(size: 21, weight: .semibold).monospacedDigit())
+              .foregroundStyle(colors.ink)
+              .tracking(-0.4)
+              .lineLimit(1)
+            Text("Tokens")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(colors.muted)
+          }
         }
       }
-      .padding(.top, 2)
+
+      Text(subMetricsText(today: today))
+        .font(.system(size: 11.5).monospacedDigit())
+        .foregroundStyle(colors.muted)
+        .lineLimit(1)
     }
     .padding(.horizontal, 16)
-    .padding(.top, 16)
-    .padding(.bottom, 12)
+    .padding(.top, 14)
+    .padding(.bottom, 11)
   }
 
   private func subMetricsText(today: QuotaSummaryToday?) -> String {
@@ -107,20 +143,22 @@ struct PopoverView: View {
       return "等待首次取回服务端摘要"
     }
     var parts: [String] = []
-    parts.append("\(MeterleafFormat.formatTokens(today.tokens)) Tokens")
-    parts.append("\(today.requests) 次请求")
-    if store.reportDelayed, let repDate = MeterleafFormat.parseISO(store.quotaSummary?.summary.reportAsOf ?? store.quotaSummary?.fetchedAt) {
-      parts.append("采样于 \(MeterleafFormat.shanghaiTimeHHmm(repDate))")
-    } else if let hit = today.cacheRate, hit.isFinite {
-      parts.append(String(format: "缓存命中 %.1f%%", hit))
+    parts.append("\(MeterleafFormat.formatInteger(today.requests)) 次请求")
+    if let hit = today.cacheRate, hit.isFinite {
+      parts.append("缓存命中率 \(MeterleafFormat.formatDecimalOne(hit))%")
+    }
+    if store.reportDelayed,
+       let repDate = MeterleafFormat.parseISO(store.quotaSummary?.summary.reportAsOf ?? store.quotaSummary?.fetchedAt) {
+      parts.append("更新于 \(MeterleafFormat.shanghaiTimeHHmm(repDate))")
     }
     return parts.joined(separator: " · ")
   }
 
-  // MARK: - Accounts List
+  // MARK: - Accounts List (Flat or Platform-Grouped + Server-Synced Reorder)
 
   private var accountsSection: some View {
-    let accounts = store.prioritizedAccounts
+    let accounts = store.orderedAccounts
+    let now = store.clockNow
     return Group {
       if accounts.isEmpty {
         emptyAccountsCard
@@ -129,31 +167,139 @@ struct PopoverView: View {
       } else {
         ScrollView(.vertical, showsIndicators: true) {
           LazyVStack(spacing: 8) {
-            ForEach(accounts) { account in
-              AccountCardView(
-                account: account,
-                isLocal: store.isLocalAccount(account),
-                expanded: store.expandedAccounts.contains(account.id),
-                colors: colors,
-                onToggleExpand: {
-                  if reduceMotion {
-                    store.toggleAccountExpanded(account.id)
-                  } else {
-                    withAnimation(.spring(duration: 0.24, bounce: 0.08)) {
-                      store.toggleAccountExpanded(account.id)
+            if store.isEditingOrder {
+              HStack(spacing: 6) {
+                Image(systemName: "hand.draw")
+                  .font(.system(size: 11))
+                  .foregroundStyle(colors.accent)
+                Text("拖拽卡片或点上下箭头调整顺序，自动同步到所有端")
+                  .font(.system(size: 11))
+                  .foregroundStyle(colors.muted)
+                Spacer()
+              }
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+            }
+
+            if store.effectiveGrouping {
+              let groups = store.groupedAccounts
+              let movableGroups = groups.filter { !$0.isOther }
+              ForEach(groups) { group in
+                let groupIds = Set(group.accounts.map(\.id))
+                let movableIdx = movableGroups.firstIndex(where: { $0.key == group.key })
+                HStack(spacing: 6) {
+                  Text(group.label)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(colors.muted)
+                  Text("\(group.accounts.count)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(colors.faint)
+                  Spacer()
+                  if store.isEditingOrder && !group.isOther && movableGroups.count > 1, let idx = movableIdx {
+                    HStack(spacing: 4) {
+                      reorderMiniButton(symbol: "chevron.up", disabled: idx == 0) {
+                        store.movePlatformGroup(groupKey: group.key, direction: -1)
+                      }
+                      reorderMiniButton(symbol: "chevron.down", disabled: idx == movableGroups.count - 1) {
+                        store.movePlatformGroup(groupKey: group.key, direction: 1)
+                      }
                     }
                   }
                 }
-              )
+                .padding(.horizontal, 4)
+                .padding(.top, 4)
+
+                ForEach(Array(group.accounts.enumerated()), id: \.element.id) { idx, account in
+                  accountRowCard(
+                    account: account,
+                    index: idx,
+                    total: group.accounts.count,
+                    groupIds: groupIds,
+                    now: now
+                  )
+                }
+              }
+            } else {
+              ForEach(Array(accounts.enumerated()), id: \.element.id) { idx, account in
+                accountRowCard(
+                  account: account,
+                  index: idx,
+                  total: accounts.count,
+                  groupIds: nil,
+                  now: now
+                )
+              }
             }
           }
           .padding(.horizontal, 12)
           .padding(.top, 2)
           .padding(.bottom, 12)
         }
-        .frame(maxHeight: 456)
+        .frame(maxHeight: 468)
       }
     }
+  }
+
+  private func accountRowCard(
+    account: QuotaSummaryAccount,
+    index: Int,
+    total: Int,
+    groupIds: Set<String>?,
+    now: Date
+  ) -> some View {
+    let card = AccountCardView(
+      account: account,
+      isLocal: store.isLocalAccount(account),
+      expanded: !store.isEditingOrder && store.expandedAccounts.contains(account.id),
+      editingOrder: store.isEditingOrder,
+      canMoveUp: index > 0,
+      canMoveDown: index + 1 < total,
+      colors: colors,
+      now: now,
+      onToggleExpand: {
+        guard !store.isEditingOrder else { return }
+        if reduceMotion {
+          store.toggleAccountExpanded(account.id)
+        } else {
+          withAnimation(.spring(duration: 0.24, bounce: 0.08)) {
+            store.toggleAccountExpanded(account.id)
+          }
+        }
+      },
+      onMoveUp: {
+        store.moveAccountStep(id: account.id, direction: -1, withinGroup: groupIds)
+      },
+      onMoveDown: {
+        store.moveAccountStep(id: account.id, direction: 1, withinGroup: groupIds)
+      }
+    )
+
+    return Group {
+      if store.isEditingOrder {
+        card
+          .draggable(account.id)
+          .dropDestination(for: String.self) { items, _ in
+            guard let dragged = items.first, dragged != account.id else { return false }
+            store.reorderAccount(activeId: dragged, overId: account.id, withinGroup: groupIds)
+            return true
+          }
+      } else {
+        card
+      }
+    }
+  }
+
+  private func reorderMiniButton(symbol: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(disabled ? colors.faint.opacity(0.4) : colors.muted)
+        .frame(width: 20, height: 18)
+        .background(colors.soft)
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(disabled)
   }
 
   private var emptyAccountsCard: some View {
@@ -213,8 +359,6 @@ struct PopoverView: View {
       Button {
         if store.hasConfigError {
           store.openSettings(tab: .rules)
-        } else if store.hasSyncFailure {
-          store.openSettings(tab: .diagnostics)
         } else {
           store.openSettings(tab: .diagnostics)
         }
@@ -270,6 +414,9 @@ struct PopoverView: View {
   }
 
   private func footerHealthInfo() -> (dotColor: Color, textColor: Color, text: String, bold: Bool) {
+    if store.savingAccountDisplay {
+      return (colors.accent, colors.muted, "正在同步排序到服务端…", false)
+    }
     switch store.syncFeedback {
     case .syncing:
       return (colors.accent, colors.muted, "正在同步本机并更新摘要…", false)
@@ -293,7 +440,10 @@ struct PopoverView: View {
       let pendingNote = store.pendingTotal > 0 ? " · 待发送 \(store.pendingTotal) 条" : ""
       return (colors.danger, colors.danger, "最近推送失败\(pendingNote) · 点击排查", true)
     }
-    let rel = MeterleafFormat.relativeTimeText(from: store.effectiveSyncStatus?.lastSuccessAt ?? store.quotaSummary?.fetchedAt)
+    let rel = MeterleafFormat.relativeTimeText(
+      from: store.effectiveSyncStatus?.lastSuccessAt ?? store.quotaSummary?.fetchedAt,
+      now: store.clockNow
+    )
     let otelReady = store.collectorStatus?.services.otelRelay.status == "enabled"
       || store.collectorStatus?.services.otelRelay.status == "legacy-installed"
     let suffix = otelReady ? " · OTEL 就绪" : ""
@@ -307,6 +457,7 @@ private struct GlassCircleButton: View {
   let symbol: String
   let help: String
   let spinning: Bool
+  let active: Bool
   let colors: MeterleafColors
   let action: () -> Void
 
@@ -315,14 +466,14 @@ private struct GlassCircleButton: View {
   var body: some View {
     Button(action: action) {
       Image(systemName: symbol)
-        .font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(colors.muted)
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(active ? colors.accent : colors.muted)
         .rotationEffect(.degrees(spinning ? angle : 0))
-        .frame(width: 28, height: 28)
-        .background(colors.glassControl)
+        .frame(width: 26, height: 26)
+        .background(active ? colors.accentSoft : colors.glassControl)
         .overlay(
           Circle()
-            .stroke(colors.glassBorder, lineWidth: 0.5)
+            .stroke(active ? colors.accentLine : colors.glassBorder, lineWidth: 0.5)
         )
         .clipShape(Circle())
     }
@@ -347,25 +498,37 @@ private struct AccountCardView: View {
   let account: QuotaSummaryAccount
   let isLocal: Bool
   let expanded: Bool
+  let editingOrder: Bool
+  let canMoveUp: Bool
+  let canMoveDown: Bool
   let colors: MeterleafColors
+  let now: Date
   let onToggleExpand: () -> Void
+  let onMoveUp: () -> Void
+  let onMoveDown: () -> Void
 
   var body: some View {
-    let now = Date()
-    let parts = account.partitionedWindows(now: now)
+    let parts = account.visibleWindows(now: now)
     let hasCredits = MeterleafFormat.hasVisibleCredits(account.credits)
+    let forecastDetails = collectForecastDetails(windows: parts.primary + parts.collapsed)
     let sampledText = sampledFooterText()
-    let expandable = !parts.secondary.isEmpty || !sampledText.isEmpty
+    let expandable = !editingOrder && (!parts.collapsed.isEmpty || !forecastDetails.isEmpty || !sampledText.isEmpty)
 
     VStack(alignment: .leading, spacing: 9) {
       // Account Header
       HStack(spacing: 8) {
         HStack(spacing: 7) {
+          if editingOrder {
+            Image(systemName: "line.3.horizontal")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(colors.faint)
+          }
+
           Text(account.initialLetter)
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(account.kind == "api" ? colors.ink : colors.accent)
+            .foregroundStyle(avatarForeground)
             .frame(width: 24, height: 24)
-            .background(account.kind == "api" ? colors.soft : colors.accentSoft)
+            .background(avatarBackground)
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
           Text(account.name)
@@ -378,7 +541,7 @@ private struct AccountCardView: View {
             Image(systemName: "person.2")
               .font(.system(size: 11, weight: .medium))
               .foregroundStyle(colors.faint)
-              .help("共享账户（含外部设备消费，不外推整周期金额）")
+              .help("共享账户 · 含未采集的外部消费，不推算整周期美元金额")
           }
 
           if isLocal {
@@ -397,12 +560,34 @@ private struct AccountCardView: View {
         Spacer(minLength: 4)
 
         HStack(spacing: 6) {
-          PlanChip(
-            label: MeterleafFormat.planDisplayLabel(account.plan),
-            tier: MeterleafFormat.planTier(plan: account.plan, platform: account.platform),
-            colors: colors
-          )
-          if expandable {
+          if let badge = account.planBadge {
+            PlanChip(label: badge.label, tier: badge.tier, colors: colors)
+          }
+          if editingOrder {
+            HStack(spacing: 3) {
+              Button(action: onMoveUp) {
+                Image(systemName: "chevron.up")
+                  .font(.system(size: 10, weight: .semibold))
+                  .foregroundStyle(canMoveUp ? colors.ink : colors.faint.opacity(0.35))
+                  .frame(width: 20, height: 20)
+                  .background(colors.soft)
+                  .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+              }
+              .buttonStyle(.plain)
+              .disabled(!canMoveUp)
+
+              Button(action: onMoveDown) {
+                Image(systemName: "chevron.down")
+                  .font(.system(size: 10, weight: .semibold))
+                  .foregroundStyle(canMoveDown ? colors.ink : colors.faint.opacity(0.35))
+                  .frame(width: 20, height: 20)
+                  .background(colors.soft)
+                  .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+              }
+              .buttonStyle(.plain)
+              .disabled(!canMoveDown)
+            }
+          } else if expandable {
             Image(systemName: "chevron.down")
               .font(.system(size: 10.5, weight: .semibold))
               .foregroundStyle(colors.faint)
@@ -411,50 +596,63 @@ private struct AccountCardView: View {
         }
       }
 
-      // Primary Windows
-      VStack(spacing: 0) {
-        ForEach(Array(parts.primary.enumerated()), id: \.element.id) { index, item in
-          if index > 0 {
-            Divider()
-              .overlay(colors.lineSoft)
-              .padding(.vertical, 8)
+      // Primary Windows or Empty Fallback (1:1 Aligned with Web)
+      if parts.primary.isEmpty && !hasCredits {
+        Text(account.emptyQuotaMessage(now: now))
+          .font(.system(size: 11.5))
+          .foregroundStyle(colors.muted)
+          .padding(.vertical, 2)
+      } else {
+        VStack(spacing: 0) {
+          ForEach(Array(parts.primary.enumerated()), id: \.element.id) { index, item in
+            if index > 0 {
+              Divider()
+                .overlay(colors.lineSoft)
+                .padding(.vertical, 8)
+            }
+            WindowRowView(
+              item: item,
+              platform: account.platform,
+              shared: account.shared == true,
+              colors: colors,
+              now: now
+            )
           }
-          WindowRowView(
-            item: item,
-            platform: account.platform,
-            shared: account.shared == true,
-            colors: colors,
-            now: now
-          )
-        }
 
-        if hasCredits, let credits = account.credits {
-          if !parts.primary.isEmpty {
-            Divider()
-              .overlay(colors.lineSoft)
-              .padding(.vertical, 8)
-          }
-          HStack(alignment: .firstTextBaseline) {
-            Text("额外 Credits · 剩余余额")
-              .font(.system(size: 11.5))
-              .foregroundStyle(colors.muted)
-            Spacer()
-            Text(MeterleafFormat.formatCredits(credits))
-              .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-              .foregroundStyle(colors.ink)
+          if hasCredits, let credits = account.credits {
+            if !parts.primary.isEmpty {
+              Divider()
+                .overlay(colors.lineSoft)
+                .padding(.vertical, 8)
+            }
+            HStack(alignment: .firstTextBaseline) {
+              HStack(spacing: 4) {
+                Text("Credits")
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(colors.ink)
+                Text("· \(credits.unlimited ? "无上限" : "剩余余额")")
+                  .font(.system(size: 11.5))
+                  .foregroundStyle(colors.muted)
+              }
+              Spacer()
+              Text(MeterleafFormat.formatCredits(credits))
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(colors.ink)
+            }
+            .help(MeterleafFormat.creditsTooltip(credits))
           }
         }
       }
 
-      // Expanded Secondary Windows & Sampled Meta
+      // Expanded Details (Collapsed Windows + Forecast Basis + Last Sampled)
       if expanded && expandable {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
           Rectangle()
             .stroke(style: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
             .foregroundStyle(colors.line)
             .frame(height: 0.5)
 
-          ForEach(Array(parts.secondary.enumerated()), id: \.element.id) { index, item in
+          ForEach(Array(parts.collapsed.enumerated()), id: \.element.id) { index, item in
             if index > 0 {
               Divider().overlay(colors.lineSoft)
             }
@@ -465,6 +663,19 @@ private struct AccountCardView: View {
               colors: colors,
               now: now
             )
+          }
+
+          ForEach(forecastDetails, id: \.label) { detail in
+            VStack(alignment: .leading, spacing: 2) {
+              Text("\(detail.label) \(detail.headline)")
+                .font(.system(size: 11, weight: detail.urgent ? .medium : .regular).monospacedDigit())
+                .foregroundStyle(detail.urgent ? colors.forecastUrgent : colors.muted)
+              if !detail.rates.isEmpty {
+                Text(detail.rates.joined(separator: " · "))
+                  .font(.system(size: 10.5).monospacedDigit())
+                  .foregroundStyle(colors.faint)
+              }
+            }
           }
 
           HStack {
@@ -485,7 +696,7 @@ private struct AccountCardView: View {
     .background(colors.cardSurface)
     .overlay(
       RoundedRectangle(cornerRadius: 13, style: .continuous)
-        .stroke(colors.line, lineWidth: 0.5)
+        .stroke(editingOrder ? colors.accentLine : colors.line, lineWidth: editingOrder ? 0.8 : 0.5)
     )
     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
@@ -496,19 +707,38 @@ private struct AccountCardView: View {
     }
   }
 
-  private func sampledFooterText() -> String {
-    let dates = ([account.sampledAt] + account.windows.values.map { $0.sampledAt })
-      .compactMap { MeterleafFormat.parseISO($0) }
-    guard let latest = dates.max() else { return "" }
-    let time = MeterleafFormat.shanghaiTimeHHmm(latest)
-    if account.isThirdPartyPool {
-      return "\(time) 采样 · Gemini 与 Claude 双池同卡"
+  private var avatarForeground: Color {
+    switch account.kind {
+    case "subscription": return colors.accent
+    case "api": return colors.ink
+    default: return colors.muted
     }
-    return "\(time) 采样"
+  }
+
+  private var avatarBackground: Color {
+    account.kind == "subscription" ? colors.accentSoft : colors.soft
+  }
+
+  private func collectForecastDetails(
+    windows: [DisplayWindowItem]
+  ) -> [(label: String, headline: String, rates: [String], urgent: Bool)] {
+    var out: [(String, String, [String], Bool)] = []
+    for item in windows where !item.waiting && !item.unopened {
+      if let line = MeterleafFormat.forecastLine(window: item.window, isShort: item.isShort, now: now),
+         (!line.rates.isEmpty || line.detailHeadline != line.text) {
+        out.append((item.label, line.detailHeadline, line.rates, line.urgent))
+      }
+    }
+    return out
+  }
+
+  private func sampledFooterText() -> String {
+    guard let latest = account.latestSampledAt else { return "" }
+    return "额度更新于 \(MeterleafFormat.shanghaiMonthDayTime(latest))"
   }
 }
 
-// MARK: - Quota Window Row
+// MARK: - Quota Window Row (1:1 Aligned with src/web/components/QuotaWindow.tsx)
 
 private struct WindowRowView: View {
   let item: DisplayWindowItem
@@ -539,9 +769,11 @@ private struct WindowRowView: View {
             .foregroundStyle(colors.muted)
         }
         Spacer()
-        Text(MeterleafFormat.resetLabel(window: item.window, isShort: item.isShort, now: now))
-          .font(.system(size: 11).monospacedDigit())
-          .foregroundStyle(colors.muted)
+        if let ended = MeterleafFormat.waitingResetLabel(window: item.window, now: now) {
+          Text(ended)
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(colors.muted)
+        }
       }
       progressBar(percent: 0)
       HStack {
@@ -586,23 +818,32 @@ private struct WindowRowView: View {
   }
 
   private var activeView: some View {
-    let pct = MeterleafFormat.effectivePercent(window: item.window, now: now) ?? 0
-    let exhausted = pct >= 100
-    let usdText = MeterleafFormat.formatUsd(item.window.periodUsd)
-    let estUsd: String? = (!shared && !exhausted && item.window.estimate?.reason == "eligible")
-      ? item.window.estimate?.usd.map { MeterleafFormat.formatUsd($0) }
-      : nil
+    let pct = MeterleafFormat.effectivePercent(window: item.window, now: now)
+    let usable = pct != nil
+    let local = item.independent ? MeterleafFormat.periodKnown(window: item.window, now: now) : usable
+    let exhausted = (pct ?? 0) >= 100
+    let statusText = MeterleafFormat.percentStatusLabel(window: item.window, platform: platform, now: now)
+    let usdText = local ? MeterleafFormat.formatUsd(item.window.periodUsd) : "N/A"
+    let isLongWindow = item.key == "sevenDay"
+      || item.key == "sevenDayThirdParty"
+      || item.key == "sevenDayFable"
+      || item.key == "monthly"
+    let estUsd: String? = (
+      isLongWindow &&
+      !shared &&
+      usable &&
+      !exhausted &&
+      item.window.estimate?.reason == "eligible"
+    ) ? item.window.estimate?.usd.map { MeterleafFormat.formatUsd($0) } : nil
     let forecast = MeterleafFormat.forecastLine(
       window: item.window,
       isShort: item.isShort,
       now: now
     )
-    let note = MeterleafFormat.windowFooterRightNote(
-      window: item.window,
-      shared: shared,
-      now: now
-    )
-    let cacheRate = item.window.periodCacheRate
+    let cacheRate: Double? = (local && item.window.periodCacheRate?.isFinite == true)
+      ? item.window.periodCacheRate
+      : nil
+    let volumeText = MeterleafFormat.windowVolumeText(window: item.window, local: local)
 
     return VStack(alignment: .leading, spacing: 5) {
       HStack(alignment: .firstTextBaseline) {
@@ -610,22 +851,23 @@ private struct WindowRowView: View {
           Text(item.label)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(colors.ink)
-          Text("已用 \(MeterleafFormat.percentText(window: item.window, platform: platform, now: now))")
+          Text(statusText)
             .font(.system(size: 12, weight: exhausted ? .semibold : .medium).monospacedDigit())
             .foregroundStyle(exhausted ? colors.quotaAlert : colors.muted)
-          if let cacheRate, cacheRate.isFinite {
-            Text(String(format: "命中 %.1f%%", cacheRate))
+          if let cacheRate {
+            Text("· 命中 \(MeterleafFormat.formatDecimalOne(cacheRate))%")
               .font(.system(size: 11).monospacedDigit())
               .foregroundStyle(colors.faint)
+              .help("本周期缓存命中率，即缓存读取占输入的比例")
           }
         }
-        Spacer()
-        Text(MeterleafFormat.resetLabel(window: item.window, isShort: item.isShort, now: now))
+        Spacer(minLength: 4)
+        Text(MeterleafFormat.resetLabel(window: item.window, now: now))
           .font(.system(size: 11).monospacedDigit())
           .foregroundStyle(colors.muted)
       }
 
-      progressBar(percent: pct)
+      progressBar(percent: pct ?? 0)
 
       if let forecast {
         Text(forecast.text)
@@ -637,21 +879,20 @@ private struct WindowRowView: View {
       HStack(alignment: .firstTextBaseline, spacing: 6) {
         HStack(spacing: 0) {
           Text(usdText)
-            .font(.system(size: 11, weight: usdText == "—" ? .regular : .medium).monospacedDigit())
-            .foregroundStyle(usdText == "—" ? colors.muted : colors.ink)
+            .font(.system(size: 11, weight: (usdText == "—" || usdText == "N/A") ? .regular : .medium).monospacedDigit())
+            .foregroundStyle((usdText == "—" || usdText == "N/A") ? colors.muted : colors.ink)
           if let estUsd, estUsd != "—" {
-            Text(" · 预估 \(estUsd)")
+            Text(" · \(estUsd)")
               .font(.system(size: 11).monospacedDigit())
               .foregroundStyle(colors.muted)
+              .help("\(item.label) 预估 · \(MeterleafFormat.estimateDescription(window: item.window, shared: shared))")
           }
         }
         Spacer(minLength: 6)
-        if !note.text.isEmpty {
-          Text(note.text)
-            .font(.system(size: 11, weight: note.urgent ? .medium : .regular).monospacedDigit())
-            .foregroundStyle(note.urgent ? colors.forecastUrgent : colors.muted)
-            .lineLimit(1)
-        }
+        Text(volumeText)
+          .font(.system(size: 11).monospacedDigit())
+          .foregroundStyle(colors.muted)
+          .lineLimit(1)
       }
     }
   }

@@ -11,7 +11,12 @@ import {
   type IngestResult,
 } from "../shared/ingest";
 import type { OtelRequestAccount } from "../shared/otel";
-import { QUOTA_SUMMARY_PATH, type QuotaSummary } from "../shared/quota-summary";
+import { z } from "zod";
+import {
+  COLLECTOR_ACCOUNT_DISPLAY_PATH,
+  QUOTA_SUMMARY_PATH,
+  type QuotaSummary,
+} from "../shared/quota-summary";
 import type { IngestKey } from "./config";
 import type { DiagnosticsLogger } from "./diagnostics";
 
@@ -161,4 +166,50 @@ export function registerQuotaSummaryRoute(
       }
     },
   );
+}
+
+const collectorAccountDisplayPatchSchema = z
+  .object({
+    order: z.array(z.string().min(1).max(512)).max(500).optional(),
+    grouping: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (value) => value.order !== undefined || value.grouping !== undefined,
+    { message: "at least one field required" },
+  );
+
+/**
+ * 原生客户端经由本机采集器使用写入密钥同步账户展示顺序与平台分组偏好，
+ * 与网页端共享同一份服务端状态。
+ */
+export function registerCollectorAccountDisplayRoute(
+  app: FastifyInstance,
+  keys: readonly IngestKey[],
+  target: {
+    read: () => { order: string[]; grouping: boolean };
+    setOrder?: (order: string[]) => string[];
+    setGrouping?: (grouping: boolean) => boolean;
+  },
+) {
+  if (!keys.length) return;
+  app.put(COLLECTOR_ACCOUNT_DISPLAY_PATH, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (!matchIngestKey(request.headers.authorization, keys))
+      return reply.code(401).send({ error: "invalid ingest key" });
+    const parsed = collectorAccountDisplayPatchSchema.safeParse(request.body);
+    if (!parsed.success)
+      return reply.code(400).send({ error: "invalid account display patch" });
+    if (parsed.data.order !== undefined) {
+      if (!target.setOrder)
+        return reply.code(503).send({ error: "account order unsupported" });
+      target.setOrder(parsed.data.order);
+    }
+    if (parsed.data.grouping !== undefined) {
+      if (!target.setGrouping)
+        return reply.code(503).send({ error: "account grouping unsupported" });
+      target.setGrouping(parsed.data.grouping);
+    }
+    return target.read();
+  });
 }

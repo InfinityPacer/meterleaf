@@ -7,6 +7,8 @@ import type { AccountCredits, AccountWindow, LedgerAccount } from "./report";
  * 不含邮箱或请求明细；归档、隐藏、别名与共享标记按网页同样的规则在服务端应用。
  */
 export const QUOTA_SUMMARY_PATH = "/api/collector/v1/quota-summary";
+export const COLLECTOR_ACCOUNT_DISPLAY_PATH =
+  "/api/collector/v1/account-display";
 export const QUOTA_SUMMARY_SCHEMA_VERSION = 1;
 
 const windowKeys = [
@@ -78,6 +80,10 @@ export interface QuotaSummary {
   reportAsOf?: string;
   reportStatus?: QuotaSummaryReportStatus;
   today?: QuotaSummaryToday;
+  /** 服务端统一保存的账户展示顺序（稳定账户 ID 列表）；accounts 已按此排序。 */
+  order?: string[];
+  /** 服务端统一保存的按平台分组展示偏好。 */
+  grouping?: boolean;
   accounts: QuotaSummaryAccount[];
 }
 
@@ -85,6 +91,8 @@ export interface QuotaSummaryOptions {
   reportAsOf?: string;
   reportStatus?: QuotaSummaryReportStatus;
   today?: QuotaSummaryToday;
+  order?: readonly string[];
+  grouping?: boolean;
 }
 
 export interface AccountDisplayState {
@@ -153,6 +161,77 @@ export function buildQuotaSummary(
   options?: QuotaSummaryOptions,
 ): QuotaSummary {
   const excluded = new Set([...display.archived, ...display.hidden]);
+  const mappedAccounts = accounts
+    .filter(
+      (account) =>
+        (account.kind === "subscription" || hasQuotaOrCredits(account)) &&
+        !excluded.has(account.id),
+    )
+    .map((account) => {
+      const windows: QuotaSummaryAccount["windows"] = {};
+      for (const key of windowKeys) {
+        const window = account[key];
+        if (!window) continue;
+        windows[key] = {
+          percent: window.percent,
+          resetsAt: window.resetsAt,
+          sampledAt: window.sampledAt ?? null,
+          state: window.state ?? "unknown",
+          remaining: {
+            usd: remainingUsd(window),
+          },
+          ...(window.startsAt !== undefined
+            ? { startsAt: window.startsAt }
+            : {}),
+          ...(window.stale !== undefined ? { stale: window.stale } : {}),
+          ...(window.periodUsd !== undefined
+            ? { periodUsd: window.periodUsd }
+            : {}),
+          ...(window.periodRequests !== undefined
+            ? { periodRequests: window.periodRequests }
+            : {}),
+          ...(window.periodTokens !== undefined
+            ? { periodTokens: window.periodTokens }
+            : {}),
+          ...(window.periodCacheRate !== undefined
+            ? { periodCacheRate: window.periodCacheRate }
+            : {}),
+          ...(window.estimate !== undefined
+            ? { estimate: window.estimate }
+            : {}),
+          ...(window.forecast !== undefined
+            ? { forecast: window.forecast }
+            : {}),
+          // TEMP(quota-drift): 仅活跃窗口透传漂移估算标记，过期或未知窗口不带标记。
+          ...(window.state === "active" && window.estimated
+            ? { estimated: true }
+            : {}),
+        };
+      }
+      return {
+        id: account.id,
+        name: display.aliases[account.id] ?? account.name,
+        plan: account.plan,
+        platform: account.platform ?? null,
+        kind: account.kind,
+        ...(account.shared ? { shared: true } : {}),
+        ...(account.sampledAt !== undefined
+          ? { sampledAt: account.sampledAt }
+          : {}),
+        members: [...(members[account.id] ?? [account.id])],
+        windows,
+        ...(account.credits ? { credits: account.credits } : {}),
+      };
+    });
+
+  const order = options?.order;
+  if (order && order.length > 0) {
+    const rank = new Map(order.map((id, index) => [id, index]));
+    mappedAccounts.sort(
+      (a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity),
+    );
+  }
+
   return {
     schemaVersion: QUOTA_SUMMARY_SCHEMA_VERSION,
     asOf,
@@ -163,67 +242,8 @@ export function buildQuotaSummary(
       ? { reportStatus: options.reportStatus }
       : {}),
     ...(options?.today !== undefined ? { today: options.today } : {}),
-    accounts: accounts
-      .filter(
-        (account) =>
-          (account.kind === "subscription" || hasQuotaOrCredits(account)) &&
-          !excluded.has(account.id),
-      )
-      .map((account) => {
-        const windows: QuotaSummaryAccount["windows"] = {};
-        for (const key of windowKeys) {
-          const window = account[key];
-          if (!window) continue;
-          windows[key] = {
-            percent: window.percent,
-            resetsAt: window.resetsAt,
-            sampledAt: window.sampledAt ?? null,
-            state: window.state ?? "unknown",
-            remaining: {
-              usd: remainingUsd(window),
-            },
-            ...(window.startsAt !== undefined
-              ? { startsAt: window.startsAt }
-              : {}),
-            ...(window.stale !== undefined ? { stale: window.stale } : {}),
-            ...(window.periodUsd !== undefined
-              ? { periodUsd: window.periodUsd }
-              : {}),
-            ...(window.periodRequests !== undefined
-              ? { periodRequests: window.periodRequests }
-              : {}),
-            ...(window.periodTokens !== undefined
-              ? { periodTokens: window.periodTokens }
-              : {}),
-            ...(window.periodCacheRate !== undefined
-              ? { periodCacheRate: window.periodCacheRate }
-              : {}),
-            ...(window.estimate !== undefined
-              ? { estimate: window.estimate }
-              : {}),
-            ...(window.forecast !== undefined
-              ? { forecast: window.forecast }
-              : {}),
-            // TEMP(quota-drift): 仅活跃窗口透传漂移估算标记，过期或未知窗口不带标记。
-            ...(window.state === "active" && window.estimated
-              ? { estimated: true }
-              : {}),
-          };
-        }
-        return {
-          id: account.id,
-          name: display.aliases[account.id] ?? account.name,
-          plan: account.plan,
-          platform: account.platform ?? null,
-          kind: account.kind,
-          ...(account.shared ? { shared: true } : {}),
-          ...(account.sampledAt !== undefined
-            ? { sampledAt: account.sampledAt }
-            : {}),
-          members: [...(members[account.id] ?? [account.id])],
-          windows,
-          ...(account.credits ? { credits: account.credits } : {}),
-        };
-      }),
+    ...(order !== undefined ? { order: [...order] } : {}),
+    ...(options?.grouping !== undefined ? { grouping: options.grouping } : {}),
+    accounts: mappedAccounts,
   };
 }
