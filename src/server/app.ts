@@ -5,7 +5,7 @@ import fastifyStatic from "@fastify/static";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { dateRangeSchema, type DateRange } from "../shared/date-range";
-import type { LedgerSnapshot, UsdBasis } from "../shared/report";
+import type { LedgerSnapshot } from "../shared/report";
 import { silentLogger, type DiagnosticsLogger } from "./diagnostics";
 import { encodeLedger } from "../shared/ledger-wire";
 import type { SyncStatus } from "./sync";
@@ -52,16 +52,8 @@ interface AppOptions {
     shared?(): string[];
     setShared?(id: string, shared: boolean): string[];
   };
-  snapshot: (
-    days: number,
-    usdBasis?: UsdBasis,
-    dateRange?: DateRange,
-  ) => LedgerSnapshot;
-  view?: (
-    query: ViewQuery,
-    usdBasis?: UsdBasis,
-    refresh?: boolean,
-  ) => Promise<LedgerView>;
+  snapshot: (days: number, dateRange?: DateRange) => LedgerSnapshot;
+  view?: (query: ViewQuery, refresh?: boolean) => Promise<LedgerView>;
   webRoot?: string;
   diagnostics?: DiagnosticsLogger;
   /** 本机采集器的推送入口；未配置写入密钥时不注册。 */
@@ -254,12 +246,13 @@ export function createApp({
           .optional(),
         from: z.string().optional(),
         to: z.string().optional(),
+        /** 兼容旧版前端缓存可能携带的参数，服务端已统一单一标准 API 估值，忽略该值。 */
         usdBasis: z.enum(["subscription", "api"]).optional(),
         refresh: z.enum(["true", "false"]).default("true"),
         model: z.string().max(256).default("all"),
         account: z.string().max(256).default("all"),
         search: z.string().max(256).default(""),
-        unit: z.enum(["usd", "credits", "tokens"]).default("usd"),
+        unit: z.enum(["usd", "tokens"]).default("usd"),
         granularity: z.enum(["hour", "day", "week"]).default("day"),
         dimension: z
           .enum(["hour", "day", "week", "model", "account"])
@@ -314,11 +307,8 @@ export function createApp({
     const started = performance.now();
     try {
       return view
-        ? await view(query, q.usdBasis, q.refresh === "true")
-        : createLedgerView(
-            snapshot(query.filter.days, q.usdBasis, dateRange),
-            query,
-          );
+        ? await view(query, q.refresh === "true")
+        : createLedgerView(snapshot(query.filter.days, dateRange), query);
     } catch (error) {
       if (isReportBuilding(error)) {
         const body: ReportBuilding = { status: "building", since: error.since };
@@ -426,7 +416,7 @@ export function createApp({
         .code(400)
         .send({ error: "usdBasis must be subscription or api" });
     reply.header("Cache-Control", "no-store");
-    const result = snapshot(days, usdBasis, dateRange);
+    const result = snapshot(days, dateRange);
     return request.query.compact === "1" ? encodeLedger(result) : result;
   });
   app.setErrorHandler((error, request, reply) => {

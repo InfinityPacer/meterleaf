@@ -39,9 +39,6 @@ export interface UsageFact extends SourceRef {
   gatewayCost: string | null;
   gatewayBilled: string | null;
   upstreamUsd: string | null;
-  /** 只有来源能证明币种估值口径时，才可优先使用上游 USD 数值。 */
-  upstreamUsdBasis?: "subscription" | "api" | null;
-  upstreamCredits: string | null;
   metadata: Record<string, string | number | boolean | null>;
 }
 

@@ -21,7 +21,6 @@ function entry(key = "report", lastUsed = 1): CachedReport {
   return {
     key,
     query,
-    basis: "subscription",
     lastUsed,
     value: createLedgerView(
       {
@@ -44,7 +43,6 @@ function entry(key = "report", lastUsed = 1): CachedReport {
             cacheRead: 0,
             cacheWrite: 0,
             usd: "12345678901234567890.1234567890123456789",
-            credits: "1e-30",
             tier: "standard",
             quality: "estimated",
             priceVersion: "book:old-v1",
@@ -77,7 +75,6 @@ test("cache reopens with original query, old price version and exact decimal tex
       expect(cache.load()[0]!.value.records[0]!.usd).toBe(
         "12345678901234567890.1234567890123456789",
       );
-      expect(cache.load()[0]!.value.records[0]!.credits).toBe("1e-30");
     } finally {
       cache.close();
     }

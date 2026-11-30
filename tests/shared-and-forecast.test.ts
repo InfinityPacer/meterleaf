@@ -248,7 +248,6 @@ describe("shared accounts & dual-pool unopened display", () => {
         reasoning: 0,
       },
       upstreamUsd: null,
-      upstreamCredits: null,
       gatewayCost: null,
       gatewayBilled: null,
       metadata: {},
@@ -276,7 +275,7 @@ describe("shared accounts & dual-pool unopened display", () => {
       nowIso,
     );
 
-    const before = liveSnapshot(store, null, 7, nowIso, "subscription");
+    const before = liveSnapshot(store, null, 7, nowIso);
     const accBefore = before.accounts.find((a) => a.id === accountId)!;
     expect(accBefore.shared).toBeUndefined();
     expect(accBefore.sevenDay?.estimate?.reason).toBe("eligible");
@@ -284,8 +283,7 @@ describe("shared accounts & dual-pool unopened display", () => {
     const displayBefore = store.accountDisplayVersion();
 
     const app = createApp({
-      snapshot: (days, basis, range) =>
-        liveSnapshot(store, null, days, nowIso, basis, range),
+      snapshot: (days, range) => liveSnapshot(store, null, days, nowIso, range),
       accountArchive: {
         read: () => store.archivedAccounts(),
         write: (id, archived) => store.setAccountArchived(id, archived),
@@ -309,7 +307,7 @@ describe("shared accounts & dual-pool unopened display", () => {
     expect(put.json().shared).toEqual([accountId]);
     expect(store.accountDisplayVersion()).toBe(displayBefore + 1);
 
-    const after = liveSnapshot(store, null, 7, nowIso, "subscription");
+    const after = liveSnapshot(store, null, 7, nowIso);
     const accAfter = after.accounts.find((a) => a.id === accountId)!;
     expect(accAfter.shared).toBe(true);
     expect(accAfter.sevenDay?.percent).toBe(28);
@@ -374,7 +372,7 @@ describe("shared accounts & dual-pool unopened display", () => {
       },
       nowIso,
     );
-    const withPeer = liveSnapshot(store, null, 7, nowIso, "subscription");
+    const withPeer = liveSnapshot(store, null, 7, nowIso);
     const peerAcc = withPeer.accounts.find((a) => a.id === "local:agy-yearl")!;
     const sharedAcc = withPeer.accounts.find((a) => a.id === accountId)!;
     expect(peerAcc.sevenDay?.estimate?.reason).toBe("eligible");

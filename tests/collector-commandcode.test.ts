@@ -1106,7 +1106,6 @@ describe("omp 渠道规则补录", () => {
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
     };
     expect(fact.model).toBe("deepseek/deepseek-v4.1-flash");
     expect(valueUsage(fact, defaultPriceBook).usd.amount).not.toBeNull();

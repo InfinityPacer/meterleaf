@@ -5,7 +5,6 @@ import type {
   LedgerRecord,
   ReportFilter,
   ReportUnit,
-  UsdBasis,
 } from "../../shared/report";
 
 /** 内置价格表中的模型使用固定且互不相同的颜色，跨图表和页面保持一致。 */
@@ -305,9 +304,6 @@ function usdFormat(value: number) {
   }
   return format;
 }
-const creditsFormat = new Intl.NumberFormat("en-US", {
-  maximumFractionDigits: 1,
-});
 const localTimeFormats = new Map<string, Intl.DateTimeFormat>();
 
 export function compact(value: number | null) {
@@ -324,8 +320,7 @@ export function compactAxis(value: number) {
 
 export function amount(value: number | null, unit: ReportUnit) {
   if (value === null || !Number.isFinite(value)) return "N/A";
-  if (unit === "usd") return usdFormat(value).format(value);
-  return unit === "tokens" ? compact(value) : creditsFormat.format(value);
+  return unit === "usd" ? usdFormat(value).format(value) : compact(value);
 }
 
 function decimalValue(value: string | null) {
@@ -579,27 +574,14 @@ export function aggregateReport(
     const summary = tokenFieldSummary(rows, field);
     return summary.hasKnown ? summary.value : null;
   };
-  const sumAmount = (rows: LedgerRecord[], unit: "usd" | "credits") => {
-    const summary = summarize(rows, unit);
+  const sumUsd = (rows: LedgerRecord[]) => {
+    const summary = summarize(rows, "usd");
     if (!summary.hasKnown) return null;
     return rows
       .reduce(
-        (total, row) => total.add(decimalValue(row[unit]) ?? 0),
+        (total, row) => total.add(decimalValue(row.usd) ?? 0),
         new Decimal(0),
       )
-      .toString();
-  };
-  const sumUsdBasis = (rows: LedgerRecord[], basis: UsdBasis) => {
-    const values = rows.flatMap((row) => {
-      const charge =
-        basis === "api"
-          ? row.valuation?.apiUsd
-          : row.valuation?.subscriptionUsd;
-      return charge?.amount ? [charge.amount] : [];
-    });
-    if (!values.length) return null;
-    return values
-      .reduce((total, value) => total.add(new Decimal(value)), new Decimal(0))
       .toString();
   };
   const sumPerformance = (rows: LedgerRecord[]): ReportPerformance => {
@@ -651,25 +633,16 @@ export function aggregateReport(
         : null,
       incompleteTokens: summarize(rows, "tokens").incompleteRows,
       unpricedUsd: summarize(rows, "usd").incompleteRows,
-      unpricedCredits: summarize(rows, "credits").incompleteRows,
       unknownTier: rows.filter((row) => row.tier === "unknown").length,
       // 十进制金额保留为字符串，CSV 不经过展示层的四舍五入。
-      usd: sumAmount(rows, "usd"),
-      apiUsd: sumUsdBasis(rows, "api"),
-      subscriptionUsd: sumUsdBasis(rows, "subscription"),
-      credits: sumAmount(rows, "credits"),
+      usd: sumUsd(rows),
       performance: sumPerformance(rows),
     }));
 }
 
-export function reportCsv(
-  records: LedgerRecord[],
-  dimension: ReportDimension,
-  usdBasis: UsdBasis = "subscription",
-) {
+export function reportCsv(records: LedgerRecord[], dimension: ReportDimension) {
   return encodeCsv([
     [
-      "usd_basis",
       dimension,
       "requests",
       "input",
@@ -678,16 +651,11 @@ export function reportCsv(
       "output",
       "tokens",
       "usd_estimate",
-      "api_usd_estimate",
-      "subscription_usd_estimate",
-      "credits_estimate",
       "unpriced_usd",
-      "unpriced_credits",
       "incomplete_tokens",
     ],
     ...aggregateReport(records, dimension).map((row) => {
       return [
-        usdBasis,
         row.key,
         row.requests,
         row.input,
@@ -696,11 +664,7 @@ export function reportCsv(
         row.output,
         row.tokens,
         row.usd,
-        row.apiUsd,
-        row.subscriptionUsd,
-        row.credits,
         row.unpricedUsd,
-        row.unpricedCredits,
         row.incompleteTokens,
       ];
     }),
@@ -719,12 +683,8 @@ function encodeCsv(rows: (string | number | null)[][]) {
   return "\uFEFF" + rows.map((row) => row.map(escape).join(",")).join("\r\n");
 }
 
-export function csv(
-  records: LedgerRecord[],
-  usdBasis: UsdBasis = "subscription",
-) {
+export function csv(records: LedgerRecord[]) {
   const header = [
-    "usd_basis",
     "id",
     "occurred_at",
     "account",
@@ -734,9 +694,6 @@ export function csv(
     "cache_write",
     "output",
     "usd_estimate",
-    "api_usd_estimate",
-    "subscription_usd_estimate",
-    "credits_estimate",
     "tier",
     "quality",
     "price_version",
@@ -748,7 +705,6 @@ export function csv(
   return encodeCsv([
     header,
     ...records.map((r) => [
-      usdBasis,
       r.id,
       r.occurredAt,
       r.accountId,
@@ -758,10 +714,6 @@ export function csv(
       r.cacheWrite,
       r.output,
       r.usd,
-      r.valuation?.apiUsd.amount ?? (usdBasis === "api" ? r.usd : null),
-      r.valuation?.subscriptionUsd.amount ??
-        (usdBasis === "subscription" ? r.usd : null),
-      r.credits,
       r.tier,
       r.quality,
       r.priceVersion,

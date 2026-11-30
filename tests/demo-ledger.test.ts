@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createDemoLedger, demoLifetimeTotals } from "../src/web/demo/ledger";
 
 describe("演示账本", () => {
-  const snapshot = createDemoLedger("subscription");
+  const snapshot = createDemoLedger();
 
   test("订阅账户的额度窗口带周期用量，只有 7d 带预估", () => {
     const personal = snapshot.accounts.find(({ id }) => id === "personal")!;

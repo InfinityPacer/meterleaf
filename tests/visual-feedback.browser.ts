@@ -7,11 +7,7 @@ import {
 } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createDemoLedger } from "../src/web/demo/ledger";
-import {
-  createLedgerView,
-  withUsdVariants,
-  type ViewQuery,
-} from "../src/shared/ledger-view";
+import { createLedgerView, type ViewQuery } from "../src/shared/ledger-view";
 import { aggregateReport } from "../src/web/lib/report";
 import { estimateAmount } from "../src/web/lib/quota-display";
 import type { SyncStatus } from "../src/server/sync";
@@ -102,8 +98,8 @@ const restoreLocalStorage = () =>
 
 await mkdir("test-results/visual-feedback", { recursive: true });
 
-// 演示账本给出 7d 整周预估；Web 账户行按来源顺序为每个有额度窗口的账户显示订阅等价 USD 预估。
-const demoLedger = createDemoLedger("subscription");
+// 演示账本给出 7d 整周预估；Web 账户行按来源顺序为每个有额度窗口的账户显示标准 API USD 预估。
+const demoLedger = createDemoLedger();
 const expectedWeeklyEstimates = demoLedger.accounts
   .filter(
     (account) => account.fiveHour || account.sevenDay || account.sevenDayFable,
@@ -173,60 +169,48 @@ const viewRouteHandler = async (route: Route) => {
     sort: q.get("sort") ?? "occurredAt",
     desc: q.get("desc") !== "false",
   };
-  const variant = (basis: "subscription" | "api") => {
-    const snapshot = createDemoLedger(basis);
-    for (const account of snapshot.accounts) {
-      for (const [hours, window] of [
-        [5, account.fiveHour],
-        [168, account.sevenDay],
-      ] as const) {
-        if (!window) continue;
-        const records = snapshot.records.filter(
-          (row) =>
-            row.accountId === account.id &&
-            Date.parse(row.occurredAt) >=
-              Date.parse(snapshot.asOf) - hours * 3600000,
-        );
-        const total = aggregateReport(records, "account")[0];
-        window.periodUsd = total?.usd ?? null;
-        window.periodTokens = total?.tokens ?? null;
-        window.periodRequests = records.length;
-      }
+  const snapshot = createDemoLedger();
+  for (const account of snapshot.accounts) {
+    for (const [hours, window] of [
+      [5, account.fiveHour],
+      [168, account.sevenDay],
+    ] as const) {
+      if (!window) continue;
+      const records = snapshot.records.filter(
+        (row) =>
+          row.accountId === account.id &&
+          Date.parse(row.occurredAt) >=
+            Date.parse(snapshot.asOf) - hours * 3600000,
+      );
+      const total = aggregateReport(records, "account")[0];
+      window.periodUsd = total?.usd ?? null;
+      window.periodTokens = total?.tokens ?? null;
+      window.periodRequests = records.length;
     }
-    const view = createLedgerView(snapshot, query);
-    const total = aggregateReport(
-      snapshot.records.map((row) => ({ ...row, accountId: "total" })),
-      "account",
-    )[0]!;
-    view.lifetimeTotals = {
-      asOf: snapshot.asOf,
-      // 与服务端一致，累计范围从账本最早的一条记录开始。
-      from: snapshot.records.map((row) => row.occurredAt).sort()[0]!,
-      to: snapshot.asOf,
-      count: snapshot.records.length,
-      tokens: {
-        input: total.input,
-        cacheRead: total.cacheRead,
-        cacheWrite: total.cacheWrite,
-        output: total.output,
-        total: total.tokens,
-        incomplete: total.incompleteTokens,
-      },
-      usd: total.usd,
-      apiUsd: total.apiUsd,
-      subscriptionUsd: total.subscriptionUsd,
-      credits: total.credits,
-      incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
-      usdBasis: basis,
-      priceVersion: "visual-feedback-fixture",
-    };
-    return view;
+  }
+  const result = createLedgerView(snapshot, query);
+  const total = aggregateReport(
+    snapshot.records.map((row) => ({ ...row, accountId: "total" })),
+    "account",
+  )[0]!;
+  result.lifetimeTotals = {
+    asOf: snapshot.asOf,
+    // 与服务端一致，累计范围从账本最早的一条记录开始。
+    from: snapshot.records.map((row) => row.occurredAt).sort()[0]!,
+    to: snapshot.asOf,
+    count: snapshot.records.length,
+    tokens: {
+      input: total.input,
+      cacheRead: total.cacheRead,
+      cacheWrite: total.cacheWrite,
+      output: total.output,
+      total: total.tokens,
+      incomplete: total.incompleteTokens,
+    },
+    usd: total.usd,
+    incomplete: { usd: 0 },
+    priceVersion: "visual-feedback-fixture",
   };
-  const result = withUsdVariants(
-    variant("subscription"),
-    variant("api"),
-    "subscription",
-  );
   if (query.pageSize === 1) {
     result.reportStatus = {
       refreshing: q.get("refresh") !== "false",
@@ -459,7 +443,7 @@ async function assertOverviewChartControl(mobileApp: boolean) {
     await expect(button).toHaveAttribute("aria-pressed", "true");
     await expect.poll(readStoredChart).toBe(value);
     await expect(chart).toHaveAttribute("data-chart-style", value);
-    // 饼图按模型汇总，不再提供时间粒度；App 布局的时间粒度在「筛选与计价」面板里。
+    // 饼图按模型汇总，不再提供时间粒度；App 布局的时间粒度在「筛选」面板里。
     await expect(
       scope.getByRole("heading", {
         name: value === "pie" ? "消耗占比" : "消耗趋势",
@@ -584,14 +568,11 @@ async function assertOverview(width: number, theme: "light" | "dark") {
   await expect(page.locator("main .metrics")).toHaveCount(0);
   if (!mobileApp) {
     await expect(page.locator("section.usage-summary")).toBeVisible();
-    // 总览筛选栏只有日期范围和计价口径，模型与账户筛选留给统计报表和请求明细。
+    // 总览筛选栏只有日期范围，模型与账户筛选留给统计报表和请求明细。
     const filterbar = page.locator("main > .filterbar");
     await expect(filterbar).toBeVisible();
     await expect(
       filterbar.getByRole("button", { name: "日期范围", exact: true }),
-    ).toBeVisible();
-    await expect(
-      filterbar.getByRole("group", { name: "计价口径", exact: true }),
     ).toBeVisible();
     await expect(filterbar.getByRole("combobox")).toHaveCount(0);
     if (width > 900) {
@@ -792,7 +773,7 @@ async function assertSortingAndArchiveBehavior(width: number) {
   await ready();
   const rows = page.locator("[data-manageable]");
   await expect(rows).toHaveCount(4);
-  const filter = page.getByRole("button", { name: "筛选与计价", exact: true });
+  const filter = page.getByRole("button", { name: "筛选", exact: true });
   if (await filter.isVisible()) {
     await filter.click();
     const dialog = page.getByRole("dialog");

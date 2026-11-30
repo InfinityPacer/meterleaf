@@ -5,7 +5,6 @@ type PriceRule = PriceBook["rules"][number];
 type RateSet = PriceRule["rates"];
 
 const EPOCH = "1970-01-01T00:00:00Z";
-const USD_BASES = ["subscription", "api"] as const;
 
 function mul(value: string | null | undefined, factor: string) {
   if (value === null || value === undefined) return value;
@@ -57,16 +56,15 @@ function openaiTiered(
           ["priority", "2"],
           ["flex", "0.5"],
         ];
-  return tiers.flatMap(([tier, factor]) => {
+  return tiers.map(([tier, factor]): PriceRule => {
     const rates = scaleRates(fullBase, factor);
-    return USD_BASES.map((usdBasis): PriceRule => ({
+    return {
       model,
       effectiveFrom: EPOCH,
       currency: "usd",
-      usdBasis,
       tier,
       rates,
-      ...(usdBasis === "api" && options.apiLongContext
+      ...(options.apiLongContext
         ? {
             longContext: {
               threshold: options.apiLongContext,
@@ -75,7 +73,7 @@ function openaiTiered(
           }
         : {}),
       ...(options.promotion ? { promotion: options.promotion } : {}),
-    }));
+    };
   });
 }
 
@@ -88,25 +86,22 @@ function openaiStandard(
     imageRates?: PriceRule["imageRates"];
   } = {},
 ): PriceRule[] {
-  return models.flatMap((model) =>
-    USD_BASES.map((usdBasis): PriceRule => ({
-      model,
-      effectiveFrom: EPOCH,
-      currency: "usd",
-      usdBasis,
-      tier: "standard",
-      rates,
-      ...(options.imageRates ? { imageRates: options.imageRates } : {}),
-      ...(usdBasis === "api" && options.apiLongContext
-        ? {
-            longContext: {
-              threshold: options.apiLongContext,
-              rates: scaleRates(rates, "2", "1.5"),
-            },
-          }
-        : {}),
-    })),
-  );
+  return models.map((model): PriceRule => ({
+    model,
+    effectiveFrom: EPOCH,
+    currency: "usd",
+    tier: "standard",
+    rates,
+    ...(options.imageRates ? { imageRates: options.imageRates } : {}),
+    ...(options.apiLongContext
+      ? {
+          longContext: {
+            threshold: options.apiLongContext,
+            rates: scaleRates(rates, "2", "1.5"),
+          },
+        }
+      : {}),
+  }));
 }
 
 /**
@@ -137,16 +132,15 @@ function claude(
       ]
     : [["standard", "1"]];
   return list.flatMap((model) =>
-    tiers.flatMap(([tier, factor]) => {
+    tiers.map(([tier, factor]): PriceRule => {
       const rates = scaleRates(base, factor);
-      return USD_BASES.map((usdBasis): PriceRule => ({
+      return {
         model,
         effectiveFrom: EPOCH,
         currency: "usd",
-        usdBasis,
         tier,
         rates,
-        ...(usdBasis === "api" && options.apiLongContext
+        ...(options.apiLongContext
           ? {
               longContext: {
                 threshold: options.apiLongContext.threshold,
@@ -154,7 +148,7 @@ function claude(
               },
             }
           : {}),
-      }));
+      };
     }),
   );
 }
@@ -225,18 +219,17 @@ function gemini(
       ]
     : [["standard", "1"]];
   return windows.flatMap((win) =>
-    tiers.flatMap(([tier, factor]) => {
+    tiers.map(([tier, factor]): PriceRule => {
       const rates = scaleRates({ ...win.rates, cacheWrite: null }, factor);
-      return USD_BASES.map((usdBasis): PriceRule => ({
+      return {
         model,
         effectiveFrom: win.from,
         ...(win.until ? { effectiveUntil: win.until } : {}),
         currency: "usd",
-        usdBasis,
         tier,
         rates,
         ...(win.promotion ? { promotion: win.promotion } : {}),
-      }));
+      };
     }),
   );
 }
@@ -247,15 +240,16 @@ function flatUsd(
   rates: RateSet,
   peak?: PriceRule["peak"],
 ): PriceRule[] {
-  return USD_BASES.map((usdBasis): PriceRule => ({
-    model,
-    effectiveFrom: EPOCH,
-    currency: "usd",
-    usdBasis,
-    tier: "standard",
-    rates,
-    ...(peak ? { peak } : {}),
-  }));
+  return [
+    {
+      model,
+      effectiveFrom: EPOCH,
+      currency: "usd",
+      tier: "standard",
+      rates,
+      ...(peak ? { peak } : {}),
+    },
+  ];
 }
 
 const IMAGE_RATES = { input: "8", cacheRead: "2", output: "30" } as const;
@@ -265,8 +259,8 @@ export function buildPriceBook(): PriceBook {
     schemaVersion: 1,
     id: "meterleaf",
     supersedes: ["meterleaf-openai"],
-    version: "2026-11-23.2",
-    publishedAt: "2026-11-23T00:00:00Z",
+    version: "2026-11-30.1",
+    publishedAt: "2026-11-30T00:00:00Z",
     unit: "per_million_tokens",
     sources: [
       "https://developers.openai.com/api/docs/pricing",
@@ -287,8 +281,8 @@ export function buildPriceBook(): PriceBook {
     ],
     notes: [
       "Generated from prices/catalog.ts via bun run prices:build. Rates are USD per 1M tokens.",
-      "Two USD bases are stored per model: subscription-equivalent USD omits API long-context uplifts (>272K on OpenAI models and >100K on Claude Haiku 5.5), while standard API USD applies them.",
-      "Codex subscription Credits have been retired from the built-in price book; historical databases retaining stored credits rules remain schema-compatible.",
+      "Valuations use published standard API USD rates, including long-context uplifts (>272K on OpenAI models and >100K on Claude Haiku 5.5).",
+      "Historical Credits pricing rules have been retired; upstream extra Credits balances (such as Codex balance snapshots) remain independent of the price book.",
       "GPT-5.6-Sol promotion is confirmed through 2026-11-30 on the OpenAI API. No unannounced post-promotion price is assumed.",
       "Codex auto-review has no separate row on the OpenAI API pricing table; its official model page documents it as fine-tuned from gpt-6-luna, so codex-auto-review uses gpt-6-luna USD rates.",
       "Only documented image model IDs and snapshots are included; generic gpt-image-2.5 and gpt-image-2.6 are not inferred as variant aliases.",

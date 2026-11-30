@@ -53,10 +53,10 @@ async function waitForCount(
   timeoutMs = 2_000,
 ) {
   const deadline = Date.now() + timeoutMs;
-  let result = await reports.read(query, "subscription", sync, false);
+  let result = await reports.read(query, sync, false);
   while (result.view.count !== expected && Date.now() < deadline) {
     await Bun.sleep(10);
-    result = await reports.read(query, "subscription", sync, false);
+    result = await reports.read(query, sync, false);
   }
   expect(result.view.count).toBe(expected);
   return result;
@@ -88,7 +88,6 @@ function viewUsage(
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -107,7 +106,7 @@ test("worker stage timings are logged without entering report data", async () =>
     }),
   });
   try {
-    const result = await reports.read(query, "subscription", sync);
+    const result = await reports.read(query, sync);
     const timing = events.find(
       (event) => event.event === "report.query_timing",
     );
@@ -131,7 +130,7 @@ test("worker stage timings are logged without entering report data", async () =>
       hasModel: false,
     });
     expect(timing!.queryId).toMatch(/^[a-f0-9]+$/);
-    const cached = await reports.read(query, "subscription", sync, false);
+    const cached = await reports.read(query, sync, false);
     expect(cached).not.toHaveProperty("timings");
     expect(
       events.filter((event) => event.event === "report.query_timing"),
@@ -145,7 +144,6 @@ test("worker stage timings are logged without entering report data", async () =>
           account: "private-account-id",
         },
       },
-      "subscription",
       sync,
     );
     const filtered = events
@@ -177,7 +175,7 @@ test("restart serves the previous successful price version immediately while reb
       now,
     );
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    const before = await reports.read(query, "subscription", sync);
+    const before = await reports.read(query, sync);
     await reports.close();
     const nextBook = {
       ...book,
@@ -195,7 +193,7 @@ test("restart serves the previous successful price version immediately while reb
     };
     reports = new ViewService(path, nextBook, { refreshIntervalMs: 0 });
     let immediately = false;
-    const pending = reports.read(query, "subscription", sync).then((value) => {
+    const pending = reports.read(query, sync).then((value) => {
       immediately = true;
       return value;
     });
@@ -213,7 +211,7 @@ test("restart serves the previous successful price version immediately while reb
       Date.now() < deadline
     ) {
       await Bun.sleep(10);
-      fresh = await reports.read(query, "subscription", sync, false);
+      fresh = await reports.read(query, sync, false);
     }
     expect(fresh.pricing!.version).toBe(priceBookKey(nextBook));
     expect(fresh.view.usdSummary.value).toBeGreaterThan(
@@ -222,7 +220,7 @@ test("restart serves the previous successful price version immediately while reb
     expect(fresh.reportStatus?.refreshing).toBe(false);
     await reports.close();
     reports = new ViewService(path, nextBook, { refreshIntervalMs: 0 });
-    const persisted = await reports.read(query, "subscription", sync, false);
+    const persisted = await reports.read(query, sync, false);
     expect(persisted.pricing!.version).toBe(priceBookKey(nextBook));
     expect(persisted.view.usdSummary).toEqual(fresh.view.usdSummary);
     expect(persisted.reportStatus?.refreshing).toBe(false);
@@ -248,7 +246,7 @@ test("a price change rebuilds in the background and answers uncached queries fro
       now,
     );
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await reports.close();
     const nextBook = {
       ...book,
@@ -270,7 +268,7 @@ test("a price change rebuilds in the background and answers uncached queries fro
     });
     // 缓存里没有的查询不再等待全量重建，先由旧索引回答并标记为刷新中。
     const uncached = { ...query, pageSize: 5 };
-    const transitional = await reports.read(uncached, "subscription", sync);
+    const transitional = await reports.read(uncached, sync);
     expect(transitional.reportStatus?.refreshing).toBe(true);
     expect(transitional.pricing!.version).toBe(priceBookKey(book));
     let fresh = transitional;
@@ -281,7 +279,7 @@ test("a price change rebuilds in the background and answers uncached queries fro
       Date.now() < deadline
     ) {
       await Bun.sleep(20);
-      fresh = await reports.read(uncached, "subscription", sync, false);
+      fresh = await reports.read(uncached, sync, false);
     }
     expect(fresh.pricing!.version).toBe(priceBookKey(nextBook));
     expect(fresh.reportStatus?.refreshing).toBe(false);
@@ -294,7 +292,7 @@ test("a price change rebuilds in the background and answers uncached queries fro
 
     // 重建完成后缓存里的各个查询依次刷新，上面只等到了最近使用的分页查询。
     // 默认查询仍在刷新时写入增量，进行中的刷新可能已读过数据库，之后的观察读取又不会再触发刷新。
-    let settled = await reports.read(query, "subscription", sync, false);
+    let settled = await reports.read(query, sync, false);
     const settleDeadline = Date.now() + 5000;
     while (
       (settled.reportStatus?.refreshing ||
@@ -302,7 +300,7 @@ test("a price change rebuilds in the background and answers uncached queries fro
       Date.now() < settleDeadline
     ) {
       await Bun.sleep(20);
-      settled = await reports.read(query, "subscription", sync, false);
+      settled = await reports.read(query, sync, false);
     }
     expect(settled.pricing!.version).toBe(priceBookKey(nextBook));
     expect(settled.reportStatus?.refreshing).toBe(false);
@@ -315,7 +313,7 @@ test("a price change rebuilds in the background and answers uncached queries fro
       { records: [viewUsage("2", later)], nextCursor: "2", hasMore: false },
       later,
     );
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await waitForCount(reports, 2);
   } finally {
     await reports?.close();
@@ -332,7 +330,7 @@ async function readWhenBuilt(
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
-      const result = await reports.read(selected, "subscription", sync, false);
+      const result = await reports.read(selected, sync, false);
       if (!result.reportStatus?.refreshing || Date.now() > deadline)
         return result;
     } catch (error) {
@@ -365,8 +363,7 @@ test("a first build without any index answers building instead of blocking", asy
     const service = reports;
     app = createApp({
       snapshot: () => createDemoLedger(),
-      view: (selected, basis, refresh) =>
-        service.read(selected, basis ?? "subscription", sync, refresh),
+      view: (selected, refresh) => service.read(selected, sync, refresh),
     });
     const first = await app.inject({ method: "GET", url: "/api/view?days=7" });
     expect(first.statusCode).toBe(202);
@@ -399,7 +396,7 @@ test("switching to an unrelated price book keeps showing the previous results un
       now,
     );
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await reports.close();
     const otherBook = {
       ...book,
@@ -411,7 +408,7 @@ test("switching to an unrelated price book keeps showing the previous results un
       refreshIntervalMs: 0,
       inlineRebuildLimit: 0,
     });
-    const transitional = await reports.read(query, "subscription", sync);
+    const transitional = await reports.read(query, sync);
     expect(transitional.reportStatus?.refreshing).toBe(true);
     expect(transitional.pricing!.version).toBe(priceBookKey(book));
     expect(transitional.view.count).toBe(1);
@@ -442,7 +439,7 @@ test("a replaced ledger never shows the previous ledger's index while rebuilding
       refreshIntervalMs: 0,
       cachePath: null,
     });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await reports.close();
     store.close();
     // 用另一份账本替换同名文件：旧索引属于旧账本，不能作为过渡结果。
@@ -467,9 +464,9 @@ test("a replaced ledger never shows the previous ledger's index while rebuilding
       cachePath: null,
       inlineRebuildLimit: 0,
     });
-    await expect(
-      reports.read(query, "subscription", sync),
-    ).rejects.toBeInstanceOf(ReportBuildingError);
+    await expect(reports.read(query, sync)).rejects.toBeInstanceOf(
+      ReportBuildingError,
+    );
     const built = await readWhenBuilt(reports, query);
     expect(built.view.count).toBe(2);
   } finally {
@@ -509,7 +506,7 @@ test("cache writes blocked by SQLite do not delay cached reads or control APIs",
       refreshIntervalMs: 0,
       diagnostics: reportsLogger,
     });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await reports.close();
 
     reports = new ViewService(path, book, {
@@ -552,7 +549,7 @@ test("cache writes blocked by SQLite do not delay cached reads or control APIs",
     });
 
     const started = performance.now();
-    const cached = await reports.read(query, "subscription", currentSync);
+    const cached = await reports.read(query, currentSync);
     expect(performance.now() - started).toBeLessThan(500);
     expect(cached.view.count).toBe(1);
     expect(cached.sync).toEqual(currentSync);
@@ -572,16 +569,11 @@ test("cache writes blocked by SQLite do not delay cached reads or control APIs",
       events.filter((event) => event.event === "report.cache_write_timing"),
     ).toHaveLength(cacheWritesBefore);
 
-    let refreshed = await reports.read(
-      query,
-      "subscription",
-      currentSync,
-      false,
-    );
+    let refreshed = await reports.read(query, currentSync, false);
     const refreshDeadline = Date.now() + 2_000;
     while (refreshed.view.count !== 2 && Date.now() < refreshDeadline) {
       await Bun.sleep(10);
-      refreshed = await reports.read(query, "subscription", currentSync, false);
+      refreshed = await reports.read(query, currentSync, false);
     }
     expect(refreshed.view.count).toBe(2);
 
@@ -617,12 +609,7 @@ test("cache writes blocked by SQLite do not delay cached reads or control APIs",
       refreshIntervalMs: 0,
       diagnostics: reportsLogger,
     });
-    const restored = await reports.read(
-      query,
-      "subscription",
-      currentSync,
-      false,
-    );
+    const restored = await reports.read(query, currentSync, false);
     expect(restored.view.count).toBe(2);
   } finally {
     try {
@@ -652,7 +639,7 @@ test("an unusable persisted cache logs a diagnostic without failing a report", a
     }),
   });
   try {
-    const result = await reports.read(query, "subscription", sync);
+    const result = await reports.read(query, sync);
     expect(result.view.count).toBe(0);
     expect(events.some((event) => event.event === "report.cache_failed")).toBe(
       true,
@@ -680,7 +667,7 @@ test("restored views never cross a replaced source database or a different price
         now,
       );
       reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-      const old = await reports.read(query, "subscription", sync);
+      const old = await reports.read(query, sync);
       expect(old.view.count).toBe(1);
       await reports.close();
       store.close();
@@ -690,7 +677,7 @@ test("restored views never cross a replaced source database or a different price
         await rename(path, join(dir, "prior.sqlite"));
       store = new LedgerStore(path, nextBook);
       reports = new ViewService(path, nextBook, { refreshIntervalMs: 0 });
-      const next = await reports.read(query, "subscription", sync, false);
+      const next = await reports.read(query, sync, false);
       expect(next.pricing!.version).toBe(priceBookKey(nextBook));
       expect(next.view.count).toBe(replacement === "source" ? 0 : 1);
       expect(next.reportStatus?.refreshing).toBe(false);
@@ -728,7 +715,7 @@ test("view API forwards observation mode without forcing another refresh", async
   const refreshes: (boolean | undefined)[] = [];
   const app = createApp({
     snapshot: () => createDemoLedger(),
-    view: async (query, _basis, refresh) => {
+    view: async (query, refresh) => {
       refreshes.push(refresh);
       return createLedgerView(createDemoLedger(), query);
     },
@@ -807,7 +794,6 @@ test("read-only report worker pages independently and invalidates changed facts,
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     }));
     const page = { records, nextCursor: "40", hasMore: false };
@@ -816,8 +802,8 @@ test("read-only report worker pages independently and invalidates changed facts,
     store.savePage("test", "sweep", page, new Date().toISOString());
     expect(store.revision()).toBe(revision);
     reports = new ViewService(join(dir, "test.sqlite"), book);
-    const firstRead = reports.read(query, "subscription", sync);
-    const secondRead = reports.read(query, "subscription", sync);
+    const firstRead = reports.read(query, sync);
+    const secondRead = reports.read(query, sync);
     expect(
       (reports as unknown as { active: Map<string, unknown> }).active.size,
     ).toBe(1);
@@ -825,11 +811,7 @@ test("read-only report worker pages independently and invalidates changed facts,
     expect(first.records).toHaveLength(12);
     expect(first.view.count).toBe(40);
     expect(secondCold.view.count).toBe(40);
-    const second = await reports.read(
-      { ...query, page: 1 },
-      "subscription",
-      sync,
-    );
+    const second = await reports.read({ ...query, page: 1 }, sync);
     expect(second.records).toHaveLength(12);
     expect(
       second.records.some((r) => first.records.some((f) => f.id === r.id)),
@@ -841,12 +823,12 @@ test("read-only report worker pages independently and invalidates changed facts,
       new Date().toISOString(),
     );
     expect(store.revision()).toBe(revision + 1);
-    const stale = await reports.read(query, "subscription", sync);
+    const stale = await reports.read(query, sync);
     expect(stale.view.count).toBe(40);
     expect(stale.reportStatus).toMatchObject({ refreshing: true });
     const completed = await waitForCount(reports, 41);
     expect(completed.reportStatus?.refreshing).toBe(false);
-    const peek = await reports.read(query, "subscription", sync, false);
+    const peek = await reports.read(query, sync, false);
     expect(peek.reportStatus?.refreshing).toBe(false);
     expect(
       (reports as unknown as { active: Map<string, unknown> }).active.size,
@@ -889,7 +871,6 @@ test("failed refresh keeps the last successful view and records a safe diagnosti
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     };
     store.savePage(
@@ -901,10 +882,10 @@ test("failed refresh keeps the last successful view and records a safe diagnosti
     reports = new ViewService(join(dir, "test.sqlite"), book, {
       diagnostics: logger,
     });
-    const successful = await reports.read(query, "subscription", sync);
+    const successful = await reports.read(query, sync);
     store.db.query("UPDATE usage_facts SET payload=?").run("{");
 
-    const stale = await reports.read(query, "subscription", sync);
+    const stale = await reports.read(query, sync);
     expect(stale.view.count).toBe(successful.view.count);
     expect(stale.reportStatus?.refreshing).toBe(true);
 
@@ -912,7 +893,7 @@ test("failed refresh keeps the last successful view and records a safe diagnosti
     const deadline = Date.now() + 2_000;
     while (!failed.reportStatus?.lastError && Date.now() < deadline) {
       await Bun.sleep(10);
-      failed = await reports.read(query, "subscription", sync, false);
+      failed = await reports.read(query, sync, false);
     }
     expect(failed.view.count).toBe(successful.view.count);
     expect(failed.reportStatus?.refreshing).toBe(false);
@@ -957,7 +938,6 @@ test("timer refreshes cached queries sequentially", async () => {
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     }));
     store.savePage(
@@ -970,7 +950,7 @@ test("timer refreshes cached queries sequentially", async () => {
       refreshIntervalMs: 30,
       getSyncStatus: () => sync,
     });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     store.savePage(
       "test",
       "incremental",
@@ -1020,7 +1000,7 @@ test("close cancels the refresh timer and rejects later reads", async () => {
       refreshIntervalMs: 30,
       getSyncStatus: () => sync,
     });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await reports.close();
     expect(
       (
@@ -1029,7 +1009,7 @@ test("close cancels the refresh timer and rejects later reads", async () => {
         }
       ).refreshTimer,
     ).toBeNull();
-    await expect(reports.read(query, "subscription", sync)).rejects.toThrow(
+    await expect(reports.read(query, sync)).rejects.toThrow(
       "report-worker-unavailable",
     );
   } finally {
@@ -1067,7 +1047,6 @@ test("cached quota windows expire without changing the report asOf", async () =>
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     };
     const quota: QuotaFact = {
@@ -1092,7 +1071,7 @@ test("cached quota windows expire without changing the report asOf", async () =>
       now: () => clock,
       refreshIntervalMs: 86_400_000,
     });
-    const fresh = await reports.read(query, "subscription", sync);
+    const fresh = await reports.read(query, sync);
     expect(fresh.accounts[0]!.sevenDay!.periodUsd).not.toBeNull();
     clock = Date.parse(resetAt) + 1;
     await reports.close();
@@ -1100,22 +1079,14 @@ test("cached quota windows expire without changing the report asOf", async () =>
       now: () => clock,
       refreshIntervalMs: 86_400_000,
     });
-    const expired = await reports.read(query, "subscription", sync);
+    const expired = await reports.read(query, sync);
     const window = expired.accounts[0]!.sevenDay!;
     expect(expired.asOf).toBe(fresh.asOf);
     expect(window.state).toBe("expired");
     expect(window.percent).toBe(0);
     expect(window.periodUsd).toBeNull();
-    expect(window.periodCredits).toBeNull();
     expect(window.estimate?.usd).toBeNull();
-    expect(window.estimate?.credits).toBeNull();
     expect(window.estimate?.reason).toBe("expired");
-    for (const basis of ["subscription", "api"] as const) {
-      const variantWindow = expired.usdVariants?.[basis].accounts[0]?.sevenDay;
-      expect(variantWindow?.state).toBe("expired");
-      expect(variantWindow?.periodUsd).toBeNull();
-      expect(variantWindow?.estimate?.usd).toBeNull();
-    }
   } finally {
     await reports?.close();
     store.close();
@@ -1123,7 +1094,7 @@ test("cached quota windows expire without changing the report asOf", async () =>
   }
 }, 20_000);
 
-test("lifetime totals stay global across range filters and USD basis changes", async () => {
+test("lifetime totals stay global across range filters and unit switches", async () => {
   const dir = await mkdtemp(join(tmpdir(), "meterleaf-view-lifetime-"));
   const book = await loadPriceBook();
   const store = new LedgerStore(join(dir, "test.sqlite"), book);
@@ -1152,14 +1123,13 @@ test("lifetime totals stay global across range filters and USD basis changes", a
       refreshIntervalMs: 86_400_000,
     });
 
-    const current = await reports.read(query, "subscription", sync);
+    const current = await reports.read(query, sync);
     expect(current.view.count).toBe(1);
     expect(current.lifetimeTotals).toMatchObject({
       count: 2,
       from: old.occurredAt,
       to: recent.occurredAt,
       tokens: { total: 330, incomplete: 0 },
-      usdBasis: "subscription",
     });
     expect(current.lifetimeTotals?.usd).not.toBeNull();
     expect(current.lifetimeTotals?.incomplete.usd).toBe(0);
@@ -1179,14 +1149,11 @@ test("lifetime totals stay global across range filters and USD basis changes", a
           search: "not-present",
         },
       },
-      "api",
       sync,
     );
     expect(filtered.view.count).toBe(0);
     expect(filtered.lifetimeTotals?.count).toBe(2);
     expect(filtered.lifetimeTotals?.tokens.total).toBe(330);
-    expect(filtered.lifetimeTotals?.usdBasis).toBe("api");
-    expect(filtered.lifetimeTotals?.apiUsd).toBe(filtered.lifetimeTotals?.usd);
     expect(filtered.accounts[0]?.lifetime).toMatchObject({
       count: 2,
       tokens: 330,
@@ -1195,18 +1162,12 @@ test("lifetime totals stay global across range filters and USD basis changes", a
       filtered.lifetimeTotals?.usd,
     );
 
-    const tokens = await reports.read(
-      { ...query, unit: "tokens" },
-      "api",
-      sync,
-    );
+    const tokens = await reports.read({ ...query, unit: "tokens" }, sync);
     expect(tokens.view.count).toBe(1);
     expect(tokens.lifetimeTotals?.count).toBe(2);
     expect(tokens.lifetimeTotals?.tokens.total).toBe(330);
-    const apiRecord = tokens.records[0]!;
-    expect(apiRecord.valuation?.usdBasis).toBe("api");
-    expect(apiRecord.valuation?.usd).toEqual(apiRecord.valuation?.apiUsd);
-    expect(apiRecord.usd).toBe(apiRecord.valuation?.apiUsd.amount ?? null);
+    const record = tokens.records[0]!;
+    expect(record.usd).toBe(record.valuation?.usd.amount ?? null);
   } finally {
     await reports?.close();
     store.close();
@@ -1214,7 +1175,7 @@ test("lifetime totals stay global across range filters and USD basis changes", a
   }
 }, 20_000);
 
-test("worker keeps quota period and estimate amounts aligned with USD basis", async () => {
+test("worker computes quota period and estimate amounts using standard API USD including long context", async () => {
   const dir = await mkdtemp(join(tmpdir(), "meterleaf-view-quota-basis-"));
   const book = await loadPriceBook();
   const store = new LedgerStore(join(dir, "test.sqlite"), book);
@@ -1271,38 +1232,18 @@ test("worker keeps quota period and estimate amounts aligned with USD basis", as
       refreshIntervalMs: 86_400_000,
     });
 
-    const subscription = await reports.read(query, "subscription", sync);
-    const api = await reports.read(query, "api", sync);
+    const result = await reports.read(query, sync);
     const valuation = valueUsage(record, book);
-    const subscriptionQuota = subscription.accounts[0]!.sevenDay!;
-    const apiQuota = api.accounts[0]!.sevenDay!;
-    expect(subscriptionQuota.periodUsd).toBe(
-      new Decimal(valuation.subscriptionUsd.amount!).mul(3).toString(),
+    const quota = result.accounts[0]!.sevenDay!;
+    expect(valuation.usd.amount).toBe("6.075");
+    expect(quota.periodUsd).toBe(
+      new Decimal(valuation.usd.amount!).mul(3).toString(),
     );
-    expect(apiQuota.periodUsd).toBe(
-      new Decimal(valuation.apiUsd.amount!).mul(3).toString(),
+    expect(fullWeekEstimate(quota)).toBe(
+      new Decimal(valuation.usd.amount!).mul(100).div(10).toString(),
     );
-    expect(apiQuota.periodUsd).not.toBe(subscriptionQuota.periodUsd);
-    expect(apiQuota.periodCredits).toBe(subscriptionQuota.periodCredits);
-    expect(fullWeekEstimate(subscriptionQuota)).toBe(
-      new Decimal(valuation.subscriptionUsd.amount!)
-        .mul(100)
-        .div(10)
-        .toString(),
-    );
-    expect(fullWeekEstimate(apiQuota)).toBe(
-      new Decimal(valuation.apiUsd.amount!).mul(100).div(10).toString(),
-    );
-    expect(subscriptionQuota.estimate?.reason).toBe("eligible");
-    expect(apiQuota.estimate?.reason).toBe("eligible");
-    expect(apiQuota.estimate?.usd).not.toBe(subscriptionQuota.estimate?.usd);
-    expect(apiQuota.estimate?.credits).toBe(
-      subscriptionQuota.estimate?.credits,
-    );
-    expect(api.records[0]!.valuation?.usdBasis).toBe("api");
-    expect(api.records[0]!.valuation?.usd).toEqual(
-      api.records[0]!.valuation?.apiUsd,
-    );
+    expect(quota.estimate?.reason).toBe("eligible");
+    expect(result.records[0]!.valuation?.usd).toEqual(valuation.usd);
   } finally {
     await reports?.close();
     store.close();
@@ -1350,7 +1291,7 @@ test("lifetime token totals include known buckets from partial rows", async () =
       refreshIntervalMs: 86_400_000,
     });
 
-    const result = await reports.read(query, "subscription", sync);
+    const result = await reports.read(query, sync);
     expect(result.view.tokenSummary.value).toBe(310);
     expect(result.view.tokenSummary.incompleteRows).toBe(1);
     expect(result.lifetimeTotals?.tokens.total).toBe(
@@ -1384,7 +1325,7 @@ test("lifetime totals apply corrected facts incrementally and idempotently", asy
     reports = new ViewService(join(dir, "test.sqlite"), book, {
       refreshIntervalMs: 86_400_000,
     });
-    const first = await reports.read(query, "subscription", sync);
+    const first = await reports.read(query, sync);
     expect(first.lifetimeTotals?.tokens.total).toBe(110);
     const firstChangeSequence = store.reportUsageChanges(0).lastSequence;
 
@@ -1395,7 +1336,7 @@ test("lifetime totals apply corrected facts incrementally and idempotently", asy
       { records: [corrected], nextCursor: "1", hasMore: false },
       new Date().toISOString(),
     );
-    const stale = await reports.read(query, "subscription", sync);
+    const stale = await reports.read(query, sync);
     expect(stale.lifetimeTotals?.tokens.total).toBe(110);
     expect(stale.reportStatus?.refreshing).toBe(true);
 
@@ -1406,7 +1347,7 @@ test("lifetime totals apply corrected facts incrementally and idempotently", asy
       Date.now() < deadline
     ) {
       await Bun.sleep(10);
-      updated = await reports.read(query, "subscription", sync, false);
+      updated = await reports.read(query, sync, false);
     }
     expect(updated.lifetimeTotals?.tokens.total).toBe(330);
     expect(updated.lifetimeTotals?.count).toBe(1);
@@ -1447,12 +1388,11 @@ test("lifetime totals refresh after a valuation-only update", async () => {
     reports = new ViewService(join(dir, "test.sqlite"), book, {
       refreshIntervalMs: 86_400_000,
     });
-    const first = await reports.read(query, "subscription", sync);
+    const first = await reports.read(query, sync);
     const original = valueUsage(record, book);
     const revised = {
       ...original,
       usd: { ...original.usd, amount: "1e-7" },
-      subscriptionUsd: { ...original.subscriptionUsd, amount: "1e-7" },
     };
     store.db
       .query(
@@ -1465,7 +1405,7 @@ test("lifetime totals refresh after a valuation-only update", async () => {
         original.version,
       );
 
-    const stale = await reports.read(query, "subscription", sync);
+    const stale = await reports.read(query, sync);
     expect(stale.lifetimeTotals?.usd).toBe(first.lifetimeTotals?.usd);
     expect(stale.reportStatus?.refreshing).toBe(true);
 
@@ -1473,7 +1413,7 @@ test("lifetime totals refresh after a valuation-only update", async () => {
     const deadline = Date.now() + 2_000;
     while (updated.lifetimeTotals?.usd !== "1e-7" && Date.now() < deadline) {
       await Bun.sleep(10);
-      updated = await reports.read(query, "subscription", sync, false);
+      updated = await reports.read(query, sync, false);
     }
     expect(updated.lifetimeTotals?.usd).toBe("1e-7");
     expect(updated.records[0]?.usd).toBe("1e-7");
@@ -1510,9 +1450,7 @@ test("lifetime totals rebuild against a new price version", async () => {
       ...book,
       version: `${book.version}-reprice`,
       rules: book.rules.map((rule) =>
-        rule.model === "gpt-6-astra" &&
-        rule.currency === "usd" &&
-        rule.usdBasis === "subscription"
+        rule.model === "gpt-6-astra" && rule.currency === "usd"
           ? { ...rule, rates: { ...rule.rates, input: "999" } }
           : rule,
       ),
@@ -1521,8 +1459,8 @@ test("lifetime totals rebuild against a new price version", async () => {
     reports = new ViewService(path, revisedBook, {
       refreshIntervalMs: 86_400_000,
     });
-    const result = await reports.read(query, "subscription", sync);
-    const expected = valueUsage(record, revisedBook).subscriptionUsd.amount;
+    const result = await reports.read(query, sync);
+    const expected = valueUsage(record, revisedBook).usd.amount;
     expect(result.lifetimeTotals?.priceVersion).toBe(
       `${revisedBook.id}@${revisedBook.version}`,
     );
@@ -1550,7 +1488,7 @@ test("push-only ledgers read and refresh reports without a pull sync status", as
       { records: [viewUsage("1", now)], nextCursor: "1", hasMore: false },
       now,
     );
-    const first = await reports.read(query, "subscription");
+    const first = await reports.read(query);
     expect(first.view.count).toBe(1);
     expect(first.sync).toBeUndefined();
 
@@ -1560,12 +1498,12 @@ test("push-only ledgers read and refresh reports without a pull sync status", as
       { records: [viewUsage("2", now)], nextCursor: "2", hasMore: false },
       now,
     );
-    await reports.read(query, "subscription");
+    await reports.read(query);
     const deadline = Date.now() + 2_000;
-    let result = await reports.read(query, "subscription", undefined, false);
+    let result = await reports.read(query, undefined, false);
     while (result.view.count !== 2 && Date.now() < deadline) {
       await Bun.sleep(10);
-      result = await reports.read(query, "subscription", undefined, false);
+      result = await reports.read(query, undefined, false);
     }
     expect(result.view.count).toBe(2);
   } finally {
@@ -1587,7 +1525,7 @@ test("a configured pull source still rejects cold reports when its status is unr
     },
   });
   try {
-    await expect(reports.read(query, "subscription")).rejects.toMatchObject({
+    await expect(reports.read(query)).rejects.toMatchObject({
       code: "ERR_REPORT_SYNC_UNAVAILABLE",
     });
   } finally {
@@ -1625,10 +1563,10 @@ test("refreshes persist a report view only when its content changes", async () =
   };
   const settle = async (reports: ViewService) => {
     const deadline = Date.now() + 3_000;
-    let result = await reports.read(query, "subscription", sync, false);
+    let result = await reports.read(query, sync, false);
     while (result.reportStatus?.refreshing && Date.now() < deadline) {
       await Bun.sleep(10);
-      result = await reports.read(query, "subscription", sync, false);
+      result = await reports.read(query, sync, false);
     }
     expect(result.reportStatus?.refreshing).toBe(false);
     return result;
@@ -1652,10 +1590,10 @@ test("refreshes persist a report view only when its content changes", async () =
       diagnostics,
       now: () => clock,
     });
-    const first = await reports.read(query, "subscription", sync);
+    const first = await reports.read(query, sync);
     clock = 1_500;
     await Bun.sleep(5);
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await settle(reports);
     await reports.close();
     expect(cacheWrites()).toBe(1);
@@ -1670,7 +1608,7 @@ test("refreshes persist a report view only when its content changes", async () =
     });
     clock = 2_000;
     await Bun.sleep(5);
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     const unchanged = await settle(reports);
     expect(unchanged.asOf).not.toBe(first.asOf);
     expect(unchanged.view.count).toBe(1);
@@ -1696,7 +1634,7 @@ test("refreshes persist a report view only when its content changes", async () =
       nextObservedAt,
     );
     clock = 3_000;
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     const changed = await settle(reports);
     expect(changed.view.count).toBe(2);
     await reports.close();
@@ -1708,7 +1646,7 @@ test("refreshes persist a report view only when its content changes", async () =
       diagnostics,
       now: () => clock,
     });
-    const restored = await reports.read(query, "subscription", sync, false);
+    const restored = await reports.read(query, sync, false);
     expect(restored.view.count).toBe(2);
     expect(restored.asOf).toBe(changed.asOf);
   } finally {
@@ -1737,9 +1675,7 @@ test("a prior quota algorithm cache is discarded without changing ledger facts",
       now,
     );
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    expect((await reports.read(query, "subscription", sync)).view.count).toBe(
-      1,
-    );
+    expect((await reports.read(query, sync)).view.count).toBe(1);
     await reports.close();
     const db = new Database(`${path}.reports.sqlite.views`);
     try {
@@ -1769,7 +1705,7 @@ test("a prior quota algorithm cache is discarded without changing ledger facts",
       db.close();
     }
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    const result = await reports.read(query, "subscription", sync, false);
+    const result = await reports.read(query, sync, false);
     expect(result.view.count).toBe(1);
     expect(result.reportStatus?.refreshing).toBe(false);
     expect(store.countUsage("test")).toBe(1);
@@ -1780,8 +1716,8 @@ test("a prior quota algorithm cache is discarded without changing ledger facts",
   }
 });
 
-test("a cache saved by 0.9.8 with reset history is kept after upgrading", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "meterleaf-view-format-3-"));
+test("a format-4 multi-basis cache is cleared and upgraded to format 5 without changing ledger facts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "meterleaf-view-format-5-"));
   const path = join(dir, "ledger.sqlite");
   const book = await loadPriceBook();
   const store = new LedgerStore(path, book);
@@ -1795,7 +1731,7 @@ test("a cache saved by 0.9.8 with reset history is kept after upgrading", async 
       now,
     );
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    await reports.read(query, "subscription", sync);
+    await reports.read(query, sync);
     await reports.close();
     const db = new Database(`${path}.reports.sqlite.views`);
     try {
@@ -1805,9 +1741,8 @@ test("a cache saved by 0.9.8 with reset history is kept after upgrading", async 
         )
         .get()!;
       db.query("UPDATE view_cache_namespace SET namespace=? WHERE id=1").run(
-        JSON.stringify({ ...JSON.parse(row.namespace), format: 3 }),
+        JSON.stringify({ ...JSON.parse(row.namespace), format: 4 }),
       );
-      // 0.9.8 的结果带有额度重置记录；改动计数以确认读到的是恢复的缓存。
       for (const entry of db
         .query<{ key: string; payload: string }, []>(
           "SELECT key, payload FROM view_cache",
@@ -1815,11 +1750,6 @@ test("a cache saved by 0.9.8 with reset history is kept after upgrading", async 
         .all()) {
         const payload = JSON.parse(entry.payload);
         payload.value.view.count = 999;
-        for (const variant of [
-          payload.value,
-          ...Object.values(payload.value.usdVariants ?? {}),
-        ])
-          (variant as { resets?: unknown[] }).resets = [];
         db.query("UPDATE view_cache SET payload=? WHERE key=?").run(
           JSON.stringify(payload),
           entry.key,
@@ -1829,8 +1759,9 @@ test("a cache saved by 0.9.8 with reset history is kept after upgrading", async 
       db.close();
     }
     reports = new ViewService(path, book, { refreshIntervalMs: 0 });
-    const result = await reports.read(query, "subscription", sync, false);
-    expect(result.view.count).toBe(999);
+    const result = await reports.read(query, sync, false);
+    expect(result.view.count).toBe(1);
+    expect(result.reportStatus?.refreshing).toBe(false);
     await reports.close();
     reports = undefined;
     const reopened = new Database(`${path}.reports.sqlite.views`);
@@ -1840,7 +1771,7 @@ test("a cache saved by 0.9.8 with reset history is kept after upgrading", async 
           "SELECT namespace FROM view_cache_namespace WHERE id=1",
         )
         .get()!;
-      expect(JSON.parse(row.namespace).format).toBe(4);
+      expect(JSON.parse(row.namespace).format).toBe(5);
     } finally {
       reopened.close();
     }
@@ -1881,9 +1812,7 @@ test("background catch-up applies pushed usage to the index without a read and s
     expect(condition()).toBe(true);
   };
   try {
-    expect((await reports.read(query, "subscription", sync)).view.count).toBe(
-      1,
-    );
+    expect((await reports.read(query, sync)).view.count).toBe(1);
     // 没有新推送时补齐是空操作，不能产生索引写入。
     const idleFrom = catchUps().length;
     await waitFor(() => catchUps().length >= idleFrom + 3);
@@ -1899,11 +1828,7 @@ test("background catch-up applies pushed usage to the index without a read and s
     const timing = events.filter(
       (event) => event.event === "report.query_timing",
     ).length;
-    const fresh = await reports.read(
-      { ...query, pageSize: 6 },
-      "subscription",
-      sync,
-    );
+    const fresh = await reports.read({ ...query, pageSize: 6 }, sync);
     expect(fresh.view.count).toBe(2);
     expect(updates()).toBe(1);
     expect(
@@ -1965,11 +1890,7 @@ test("reads include freshly pushed usage without committing it to the index file
     }
   };
   const read = async (pageSize: number) => {
-    const view = await reports.read(
-      { ...query, pageSize },
-      "subscription",
-      sync,
-    );
+    const view = await reports.read({ ...query, pageSize }, sync);
     return { count: view.view.count, lifetime: view.lifetimeTotals?.count };
   };
   try {
@@ -2039,21 +1960,13 @@ test("reads commit pending usage once it exceeds the read limit", async () => {
     }
   };
   try {
-    await reports.read({ ...query, pageSize: 1 }, "subscription", sync);
+    await reports.read({ ...query, pageSize: 1 }, sync);
     push(["2", "3"]);
-    const within = await reports.read(
-      { ...query, pageSize: 2 },
-      "subscription",
-      sync,
-    );
+    const within = await reports.read({ ...query, pageSize: 2 }, sync);
     expect(within.view.count).toBe(3);
     expect(committed()).toBe(1);
     push(["4"]);
-    const beyond = await reports.read(
-      { ...query, pageSize: 3 },
-      "subscription",
-      sync,
-    );
+    const beyond = await reports.read({ ...query, pageSize: 3 }, sync);
     expect(beyond.view.count).toBe(4);
     expect(committed()).toBe(4);
   } finally {

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import {
   LifetimeIndex,
   type LifetimeIndexSource,
 } from "../src/storage/lifetime-index";
+import { DATABASE_BASELINE_REVISION } from "../src/storage/schema";
 
 const book: PriceBook = {
   schemaVersion: 1,
@@ -17,16 +19,15 @@ const book: PriceBook = {
   unit: "per_million_tokens",
   publishedAt: "2026-01-01T00:00:00Z",
   sources: ["test fixture, not real prices"],
-  rules: ["api", "subscription", "credits"].map((basis) => ({
-    model: "test-model",
-    tier: "standard" as const,
-    currency: basis === "credits" ? ("credits" as const) : ("usd" as const),
-    ...(basis !== "credits"
-      ? { usdBasis: basis as "api" | "subscription" }
-      : {}),
-    effectiveFrom: "2000-01-01T00:00:00Z",
-    rates: { input: "10", cacheRead: "1", cacheWrite: "12.5", output: "50" },
-  })),
+  rules: [
+    {
+      model: "test-model",
+      tier: "standard",
+      currency: "usd",
+      effectiveFrom: "2000-01-01T00:00:00Z",
+      rates: { input: "10", cacheRead: "1", cacheWrite: "12.5", output: "50" },
+    },
+  ],
 };
 
 function fact(
@@ -55,7 +56,6 @@ function fact(
     gatewayCost: "999",
     gatewayBilled: "500",
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -129,7 +129,7 @@ test("time bounds expand without reads and seek only after boundary corrections 
       queries.mock.calls.filter(([sql]) => sql.includes("AS from_at")).length;
     save(store, [fact("middle", middle), fact("later", later)]);
     refresh();
-    expect(index.value("subscription", later)).toMatchObject({
+    expect(index.value(later)).toMatchObject({
       from: first,
       to: later,
       count: 4,
@@ -140,7 +140,7 @@ test("time bounds expand without reads and seek only after boundary corrections 
     save(store, [fact("first", "2026-09-02T12:00:00Z")]);
     refresh();
     expect(lookups()).toBe(1);
-    expect(index.value("subscription", later)).toMatchObject({
+    expect(index.value(later)).toMatchObject({
       from: middle,
       to: later,
       count: 4,
@@ -149,7 +149,7 @@ test("time bounds expand without reads and seek only after boundary corrections 
     store.setState("ledger:dataRevision", store.revision() + 1);
     refresh();
     expect(lookups()).toBe(2);
-    expect(index.value("subscription", later)).toMatchObject({
+    expect(index.value(later)).toMatchObject({
       from: null,
       to: null,
       count: 0,
@@ -176,7 +176,7 @@ test("streamed cumulative metrics retain the source transaction and roll back in
   try {
     save(store, [fact("one", now)]);
     index.ensure(sourceState("db", "1", "1"));
-    const before = index.value("subscription", now);
+    const before = index.value(now);
     save(store, [fact("one", now, 300), fact("two", now)]);
     const stream = store.reportUsageChangeStream.bind(store);
     const failed = spyOn(store, "reportUsageChangeStream").mockImplementation(
@@ -197,10 +197,10 @@ test("streamed cumulative metrics retain the source transaction and roll back in
     expect(() => index.ensure(sourceState("db", "2", "2"))).toThrow(
       "interrupted stream",
     );
-    expect(index.value("subscription", now)).toEqual(before);
+    expect(index.value(now)).toEqual(before);
     failed.mockRestore();
     expect(index.ensure(sourceState("db", "2", "2"))).toBe(true);
-    expect(index.value("subscription", now)).toMatchObject({
+    expect(index.value(now)).toMatchObject({
       count: 2,
       tokens: { input: 400 },
     });
@@ -228,17 +228,17 @@ test("evidence-only corrections advance the checkpoint without rewriting cumulat
   try {
     save(store, [original]);
     index.ensure(sourceState("db-a", "stat-1", "1"));
-    const totals = index.value("subscription", now);
+    const totals = index.value(now);
     const before = writes();
     save(store, [{ ...original, metadata: { duration_ms: 123 } }]);
     expect(index.ensure(sourceState("db-a", "stat-2", "2"))).toBe(true);
     expect(writes() - before).toBe(1);
-    expect(index.value("subscription", now)).toEqual(totals);
+    expect(index.value(now)).toEqual(totals);
     expect(index.ensure(sourceState("db-a", "stat-2", "2"))).toBe(false);
     expect(writes() - before).toBe(1);
     save(store, [fact("evidence", original.occurredAt, 300, 30)]);
     expect(index.ensure(sourceState("db-a", "stat-3", "3"))).toBe(true);
-    expect(index.value("subscription", now).tokens.total).toBe(380);
+    expect(index.value(now).tokens.total).toBe(380);
     expect(source.scans()).toBe(1);
   } finally {
     index.close();
@@ -262,7 +262,7 @@ test("persists totals and materialized rows across a restart without rescanning"
     });
     expect(index.ensure(sourceState("db-a", "stat-a", "1"))).toBe(true);
     expect(first.scans()).toBe(1);
-    expect(index.value("subscription", "2026-09-09T00:00:00Z")).toMatchObject({
+    expect(index.value("2026-09-09T00:00:00Z")).toMatchObject({
       count: 1,
       from: occurredAt,
       to: occurredAt,
@@ -279,9 +279,7 @@ test("persists totals and materialized rows across a restart without rescanning"
     // A new source connection may report data_version=1; it is not persisted as identity.
     expect(reopened.ensure(sourceState("db-a", "stat-a", "1"))).toBe(false);
     expect(second.scans()).toBe(0);
-    expect(reopened.value("subscription", "2026-09-09T00:00:00Z").count).toBe(
-      1,
-    );
+    expect(reopened.value("2026-09-09T00:00:00Z").count).toBe(1);
   } finally {
     reopened?.close();
     index?.close();
@@ -304,18 +302,18 @@ test("applies corrections and deletions from the change log without double count
     const original = fact("corrected", occurredAt, 100, 10);
     save(store, [original]);
     expect(index.ensure(sourceState("db-a", "stat-1", "1"))).toBe(true);
-    expect(index.value("subscription", occurredAt).tokens.total).toBe(160);
+    expect(index.value(occurredAt).tokens.total).toBe(160);
 
     save(store, [fact("corrected", occurredAt, 300, 30)]);
     expect(index.ensure(sourceState("db-a", "stat-2", "2"))).toBe(true);
-    expect(index.value("subscription", occurredAt)).toMatchObject({
+    expect(index.value(occurredAt)).toMatchObject({
       count: 1,
       tokens: { input: 300, output: 30, total: 380 },
     });
 
     save(store, [fact("corrected", occurredAt, 300, 30)]);
     expect(index.ensure(sourceState("db-a", "stat-3", "3"))).toBe(false);
-    expect(index.value("subscription", occurredAt).tokens.total).toBe(380);
+    expect(index.value(occurredAt).tokens.total).toBe(380);
 
     store.db
       .query("DELETE FROM valuations WHERE source_id=? AND external_id=?")
@@ -324,13 +322,13 @@ test("applies corrections and deletions from the change log without double count
       .query("DELETE FROM usage_facts WHERE source_id=? AND external_id=?")
       .run("test", "corrected");
     expect(index.ensure(sourceState("db-a", "stat-4", "4"))).toBe(true);
-    expect(index.value("subscription", occurredAt)).toMatchObject({
+    expect(index.value(occurredAt)).toMatchObject({
       count: 0,
       from: null,
       to: null,
       tokens: { total: null, incomplete: 0 },
       usd: null,
-      incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
+      incomplete: { usd: 0 },
     });
   } finally {
     index.close();
@@ -351,8 +349,6 @@ test("keeps null metrics incomplete and sums decimal amounts exactly", async () 
     const known = {
       ...fact("known", "2026-09-08T01:00:00.000Z"),
       upstreamUsd: "0.1",
-      upstreamUsdBasis: "subscription" as const,
-      upstreamCredits: "0.2",
     };
     const unknown = {
       ...fact("unknown", "2026-09-08T02:00:00.000Z"),
@@ -369,7 +365,7 @@ test("keeps null metrics incomplete and sums decimal amounts exactly", async () 
     };
     save(store, [known, unknown]);
     expect(index.ensure(sourceState("db-a", "stat-1"))).toBe(true);
-    expect(index.value("subscription", "2026-09-09T00:00:00Z")).toMatchObject({
+    expect(index.value("2026-09-09T00:00:00Z")).toMatchObject({
       count: 2,
       tokens: {
         input: 100,
@@ -380,9 +376,7 @@ test("keeps null metrics incomplete and sums decimal amounts exactly", async () 
         incomplete: 1,
       },
       usd: "0.1",
-      apiUsd: expect.any(String),
-      credits: "0.2",
-      incomplete: { usd: 1, apiUsd: 1, subscriptionUsd: 1, credits: 1 },
+      incomplete: { usd: 1 },
     });
 
     const valuation = store.db
@@ -395,19 +389,13 @@ test("keeps null metrics incomplete and sums decimal amounts exactly", async () 
       ...(revised.usd as Record<string, unknown>),
       amount: "1e-7",
     };
-    revised.subscriptionUsd = {
-      ...(revised.subscriptionUsd as Record<string, unknown>),
-      amount: "1e-7",
-    };
     store.db
       .query(
         "UPDATE valuations SET payload=? WHERE source_id=? AND external_id=? AND version=?",
       )
       .run(JSON.stringify(revised), "test", "known", "test@test-v1");
     expect(index.ensure(sourceState("db-a", "stat-2", "2"))).toBe(true);
-    expect(index.value("subscription", "2026-09-09T00:00:00Z").usd).toBe(
-      "1e-7",
-    );
+    expect(index.value("2026-09-09T00:00:00Z").usd).toBe("1e-7");
   } finally {
     index.close();
     store.close();
@@ -441,12 +429,8 @@ test("isolates price book keys and rejects a different source identity even with
     expect(secondIndex.ensure(sourceState("db-first", "stat-first", "1"))).toBe(
       true,
     );
-    expect(firstIndex.value("subscription", "now").priceVersion).toBe(
-      "test@test-v1",
-    );
-    expect(secondIndex.value("subscription", "now").priceVersion).toBe(
-      "test@test-v2",
-    );
+    expect(firstIndex.value("now").priceVersion).toBe("test@test-v1");
+    expect(secondIndex.value("now").priceVersion).toBe("test@test-v2");
 
     firstIndex.close();
     firstIndex = undefined;
@@ -459,7 +443,7 @@ test("isolates price book keys and rejects a different source identity even with
         replacement.ensure(sourceState("db-second", "stat-second", "1")),
       ).toBe(true);
       expect(secondSource.scans()).toBe(1);
-      expect(replacement.value("subscription", "now").count).toBe(1);
+      expect(replacement.value("now").count).toBe(1);
     } finally {
       replacement.close();
     }
@@ -498,7 +482,7 @@ test("reuses an unchanged legacy no-change-log snapshot and rebuilds after its s
 
     save(store, [fact("legacy", "2026-09-08T01:00:00.000Z", 300, 30)]);
     expect(index.ensure(sourceState("legacy-db", "size-2"))).toBe(true);
-    expect(index.value("subscription", "now").tokens.total).toBe(380);
+    expect(index.value("now").tokens.total).toBe(380);
     expect(second.scans()).toBe(1);
   } finally {
     index.close();
@@ -538,7 +522,7 @@ test("retries the same data version after an atomic index write failure", async 
     index.db.exec("DROP TRIGGER lifetime_index_injected_failure");
 
     // The failed transaction leaves both the old row and the old checkpoint intact.
-    expect(index.value("subscription", occurredAt).tokens.total).toBe(160);
+    expect(index.value(occurredAt).tokens.total).toBe(160);
     expect(
       index.db
         .query<{ checkpoint: number }, [string]>(
@@ -547,7 +531,7 @@ test("retries the same data version after an atomic index write failure", async 
         .get("test@test-v1")?.checkpoint,
     ).toBe(checkpointBefore);
     expect(index.ensure(sourceState("db-a", "stat-2", "2"))).toBe(true);
-    expect(index.value("subscription", occurredAt).tokens.total).toBe(380);
+    expect(index.value(occurredAt).tokens.total).toBe(380);
   } finally {
     try {
       index.db.exec("DROP TRIGGER IF EXISTS lifetime_index_injected_failure");
@@ -613,7 +597,7 @@ test("quota refreshes and unchanged restarts do not write cumulative index state
     const occurredAt = "2026-09-08T01:00:00.000Z";
     save(store, [fact("one", occurredAt)]);
     expect(index.ensure(sourceState("db-a", "stat-0", "0"))).toBe(true);
-    const totals = index.value("subscription", occurredAt);
+    const totals = index.value(occurredAt);
     const before = writes();
     const persisted = checkpoint();
     const sequence = store.reportUsageChangeState().lastSequence;
@@ -644,7 +628,7 @@ test("quota refreshes and unchanged restarts do not write cumulative index state
       expect(source.changeStateReads()).toBe(reads);
       expect(writes()).toBe(before);
       expect(checkpoint()).toEqual(persisted);
-      expect(index.value("subscription", occurredAt)).toEqual(totals);
+      expect(index.value(occurredAt)).toEqual(totals);
     }
     index.close();
     index = new LifetimeIndex(indexPath, source.source, {
@@ -657,13 +641,139 @@ test("quota refreshes and unchanged restarts do not write cumulative index state
     save(store, [fact("one", occurredAt, 300, 30)]);
     expect(index.ensure(sourceState("db-a", "stat-4", "2"))).toBe(true);
     expect(writes()).toBeGreaterThan(reopenedWrites);
-    expect(index.value("subscription", occurredAt)).toMatchObject({
+    expect(index.value(occurredAt)).toMatchObject({
       count: 1,
       tokens: { input: 300, output: 30, total: 380 },
     });
     expect(source.scans()).toBe(1);
   } finally {
     index.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rebuilds legacy multi-basis lifetime index tables in place with accurate totals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "meterleaf-lifetime-upgrade-"));
+  const ledgerPath = join(dir, "ledger.sqlite");
+  const indexPath = join(dir, "lifetime.sqlite");
+  const store = new LedgerStore(ledgerPath, book);
+  const source = instrument(store);
+  let index: LifetimeIndex | undefined;
+  try {
+    const known = fact("known", "2026-09-08T01:00:00.000Z", 100, 10);
+    const second = fact("second", "2026-09-08T02:00:00.000Z", 200, 20);
+    const unpriced: UsageFact = {
+      ...fact("unpriced", "2026-09-08T03:00:00.000Z"),
+      model: "not-priced",
+      tokens: {
+        input: null,
+        cacheRead: null,
+        cacheWrite: null,
+        cacheWrite5m: null,
+        cacheWrite1h: null,
+        output: null,
+        reasoning: null,
+      },
+    };
+    save(store, [known, second, unpriced]);
+
+    // 预置旧版多口径/Credits 缓存表结构与陈旧汇总行。
+    const legacy = new Database(indexPath, { create: true, strict: true });
+    legacy.exec(`
+      CREATE TABLE schema_revisions (
+        revision TEXT PRIMARY KEY,
+        down_revision TEXT
+      );
+      INSERT INTO schema_revisions (revision, down_revision)
+      VALUES ('${DATABASE_BASELINE_REVISION}', NULL);
+      CREATE TABLE lifetime_index_state (
+        price_book_key TEXT PRIMARY KEY,
+        source_identity TEXT NOT NULL,
+        source_stamp TEXT NOT NULL,
+        source_revision INTEGER NOT NULL,
+        checkpoint INTEGER NOT NULL,
+        tracked INTEGER NOT NULL CHECK (tracked IN (0, 1)),
+        count INTEGER NOT NULL,
+        from_at TEXT,
+        to_at TEXT,
+        input_total REAL NOT NULL,
+        input_known INTEGER NOT NULL,
+        cache_read_total REAL NOT NULL,
+        cache_read_known INTEGER NOT NULL,
+        cache_write_total REAL NOT NULL,
+        cache_write_known INTEGER NOT NULL,
+        output_total REAL NOT NULL,
+        output_known INTEGER NOT NULL,
+        token_total REAL NOT NULL,
+        token_total_known INTEGER NOT NULL,
+        incomplete_token_rows INTEGER NOT NULL,
+        api_usd_total TEXT NOT NULL,
+        api_usd_known INTEGER NOT NULL,
+        subscription_usd_total TEXT NOT NULL,
+        subscription_usd_known INTEGER NOT NULL,
+        credits_total TEXT NOT NULL,
+        credits_known INTEGER NOT NULL
+      );
+      CREATE TABLE lifetime_index_rows (
+        price_book_key TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        input REAL,
+        cache_read REAL,
+        cache_write REAL,
+        output REAL,
+        api_usd TEXT,
+        subscription_usd TEXT,
+        credits TEXT,
+        PRIMARY KEY (price_book_key, source_id, external_id)
+      );
+      INSERT INTO lifetime_index_state VALUES (
+        'test@test-v1', 'db-a', 'stat-1', 999, 999, 1,
+        99, '2020-01-01T00:00:00.000Z', '2020-01-02T00:00:00.000Z',
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        '999', 99, '888', 99, '777', 99
+      );
+    `);
+    legacy.close();
+
+    index = new LifetimeIndex(indexPath, source.source, {
+      priceBookKey: "test@test-v1",
+    });
+    const columns = index.db
+      .query<{ name: string }, []>("PRAGMA table_info(lifetime_index_state)")
+      .all()
+      .map((row) => row.name);
+    expect(columns).toContain("usd_total");
+    expect(columns).toContain("usd_known");
+    expect(columns).not.toContain("api_usd_total");
+    expect(columns).not.toContain("subscription_usd_total");
+    expect(columns).not.toContain("credits_total");
+
+    expect(index.ensure(sourceState("db-a", "stat-1", "1"))).toBe(true);
+    expect(source.scans()).toBe(1);
+    expect(index.value("2026-09-09T00:00:00Z")).toEqual({
+      asOf: "2026-09-09T00:00:00Z",
+      from: "2026-09-08T01:00:00.000Z",
+      to: "2026-09-08T03:00:00.000Z",
+      count: 3,
+      tokens: {
+        input: 300,
+        cacheRead: 40,
+        cacheWrite: 60,
+        output: 30,
+        total: 430,
+        incomplete: 1,
+      },
+      // known: (100*10 + 20*1 + 30*12.5 + 10*50)/1e6 = 0.001895
+      // second: (200*10 + 20*1 + 30*12.5 + 20*50)/1e6 = 0.003395
+      usd: "0.00529",
+      incomplete: { usd: 1 },
+      priceVersion: "test@test-v1",
+    });
+  } finally {
+    index?.close();
     store.close();
     await rm(dir, { recursive: true, force: true });
   }

@@ -38,7 +38,6 @@ function legacyFact(
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata,
   };
 }
@@ -175,13 +174,9 @@ test("values aggregate Sub2API image cache without fabricating an image cache sp
     )!;
 
     expect(priced.valuation.usd.amount).toBe("0.01095");
-    expect(priced.valuation.credits.amount).toBeNull();
     expect(oversized.valuation.usd.amount).toBe("0.01275");
-    expect(oversized.valuation.credits.amount).toBeNull();
     expect(missing.valuation.usd.amount).toBeNull();
-    expect(missing.valuation.credits.amount).toBeNull();
     expect(invalid.valuation.usd.amount).toBeNull();
-    expect(invalid.valuation.credits.amount).toBeNull();
     expect(withSub2ApiImageUsage(priced.fact).tokens.image).toEqual({
       input: 400,
       output: 150,

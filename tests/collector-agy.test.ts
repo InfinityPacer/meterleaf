@@ -311,7 +311,7 @@ test("readAgyQuotaFile parses Gemini and Claude/GPT pools, expired windows, unkn
           collectedAt: "2026-10-30T14:05:00.000Z",
         },
       ],
-      () => ({ usd: null, credits: null }),
+      () => ({ usd: null }),
       "2026-10-30T14:05:00.000Z",
     )!;
     expect(expiredView.state).toBe("expired");
@@ -333,7 +333,7 @@ test("readAgyQuotaFile parses Gemini and Claude/GPT pools, expired windows, unkn
           collectedAt: "2026-10-30T14:05:00.000Z",
         },
       ],
-      () => ({ usd: null, credits: null }),
+      () => ({ usd: null }),
       "2026-10-30T14:05:00.000Z",
     )!;
     expect(unknownPercentView.percent).toBeNull();
@@ -671,14 +671,11 @@ test("normalizeAgyModel maps all Antigravity models and prices them through defa
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: { origin: "agy_local" },
     };
     const valuation = valueUsage(fact, defaultPriceBook);
-    expect(valuation.subscriptionUsd.basis).toBe("estimated");
-    expect(valuation.subscriptionUsd.amount).not.toBeNull();
-    expect(valuation.apiUsd.basis).toBe("estimated");
-    expect(valuation.apiUsd.amount).not.toBeNull();
+    expect(valuation.usd.basis).toBe("estimated");
+    expect(valuation.usd.amount).not.toBeNull();
   }
 });
 
@@ -898,11 +895,7 @@ test("readAgy ingests quota and SQLite conversations idempotently and attributes
         );
         const metricsAfterFirst = store.reportUsageMetrics();
         expect(metricsAfterFirst).toHaveLength(2);
-        expect(
-          metricsAfterFirst.every(
-            (m) => m.subscriptionUsd !== null && m.apiUsd !== null,
-          ),
-        ).toBe(true);
+        expect(metricsAfterFirst.every((m) => m.usd !== null)).toBe(true);
 
         // Re-ingesting the same batch into LedgerStore is idempotent
         store.saveIngestBatch(

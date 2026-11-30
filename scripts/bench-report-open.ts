@@ -88,7 +88,6 @@ function usage(index: number, at: number, next: () => number): UsageFact {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: { duration_ms: Math.floor(next() * 30000) },
   };
 }
@@ -242,11 +241,8 @@ async function phases(path: string, runs: number, cached: boolean) {
         accountMerges: () => merges,
       };
       const ids = time("accountIds", () => projection.accountIds());
-      time("snapshotSubscription", () =>
-        indexedSnapshot(ledger, null, now, "subscription", sumWindow, ids),
-      );
-      time("snapshotApi", () =>
-        indexedSnapshot(ledger, null, now, "api", sumWindow, ids),
+      time("snapshot", () =>
+        indexedSnapshot(ledger, null, now, sumWindow, ids),
       );
       (samples.snapshotTotal ??= []).push(performance.now() - total);
       (samples.quotaRows ??= []).push(quotas.length);
@@ -312,7 +308,7 @@ async function open(path: string, runs: number, push: boolean) {
   });
   try {
     // 第一次查询建立索引，不计入结果。
-    await reports.read(overview, "subscription");
+    await reports.read(overview);
     events.length = 0;
     for (let run = 0; run < runs; run++) {
       // 冷读取会等待报表线程，等价于每次打开时的后台刷新。
@@ -327,9 +323,7 @@ async function open(path: string, runs: number, push: boolean) {
         );
         writer.close();
       }
-      await Promise.all(
-        openQueries().map((query) => reports.read(query, "subscription")),
-      );
+      await Promise.all(openQueries().map((query) => reports.read(query)));
     }
     const samples: Record<string, number[]> = {};
     for (const event of events.filter(

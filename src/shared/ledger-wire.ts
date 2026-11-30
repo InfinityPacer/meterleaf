@@ -7,14 +7,7 @@ type ChargeTuple = [
   Charge["reason"],
   boolean,
 ];
-type ValuationTuple = [
-  string,
-  Valuation["usdBasis"],
-  ChargeTuple,
-  ChargeTuple,
-  ChargeTuple,
-  ChargeTuple,
-];
+type ValuationTuple = [string, ChargeTuple];
 const encodeCharge = (value: Charge): ChargeTuple => [
   value.amount,
   value.basis,
@@ -28,23 +21,12 @@ const decodeCharge = (value: ChargeTuple): Charge => ({
   assumedStandard: value[3],
 });
 function encodeValuation(value: Valuation): ValuationTuple {
-  return [
-    value.version,
-    value.usdBasis,
-    encodeCharge(value.usd),
-    encodeCharge(value.apiUsd),
-    encodeCharge(value.subscriptionUsd),
-    encodeCharge(value.credits),
-  ];
+  return [value.version, encodeCharge(value.usd)];
 }
 function decodeValuation(value: ValuationTuple): Valuation {
   return {
     version: value[0],
-    usdBasis: value[1],
-    usd: decodeCharge(value[2]),
-    apiUsd: decodeCharge(value[3]),
-    subscriptionUsd: decodeCharge(value[4]),
-    credits: decodeCharge(value[5]),
+    usd: decodeCharge(value[1]),
   };
 }
 
@@ -58,7 +40,6 @@ const fields = [
   "cacheWrite",
   "output",
   "usd",
-  "credits",
   "tier",
   "quality",
   "priceVersion",

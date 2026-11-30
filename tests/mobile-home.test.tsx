@@ -15,7 +15,6 @@ import type { UsageSummaryData } from "../src/web/components/UsageSummary";
 const lifetimeSummary: UsageSummaryData = {
   tokens: 41_760_000_000,
   usd: 20_149.03,
-  credits: null,
   requests: 288_729,
   cacheRate: 98.9,
   composition: {
@@ -28,7 +27,7 @@ const lifetimeSummary: UsageSummaryData = {
   since: "2026-08-15T02:00:00.000Z",
   dailyUsd: 480,
   dailyTokens: 994_000_000,
-  usdNote: "订阅等价",
+  usdNote: "标准 API",
 };
 
 const asOf = "2026-09-08T16:00:00+08:00";
@@ -38,7 +37,6 @@ type QuotaEstimate = NonNullable<AccountWindow["estimate"]>;
 function quotaEstimate(overrides: Partial<QuotaEstimate> = {}): QuotaEstimate {
   return {
     usd: "1481.58",
-    credits: "37039.57",
     deltaPercent: null,
     reason: "eligible",
     ...overrides,
@@ -148,7 +146,7 @@ function estimateMarkup(html: string) {
 
 test("home summary shows the selected range with its start and cache rate", () => {
   const html = renderHome(lifetimeSummary);
-  expect(html).toContain("历史至今费用 · 订阅等价");
+  expect(html).toContain("历史至今费用 · 标准 API");
   expect(html).toContain("$20,149.03");
   expect(html).toContain("8/15 起 · 日均 $480.00");
   expect(html).toContain("98.9%");

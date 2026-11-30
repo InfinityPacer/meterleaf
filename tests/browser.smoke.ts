@@ -10,48 +10,9 @@ import { version } from "../package.json";
 import type { LedgerSnapshot } from "../src/shared/report";
 import { createDemoLedger } from "../src/web/demo/ledger";
 import { aggregateReport, filterRecords } from "../src/web/lib/report";
-import {
-  createLedgerView,
-  withUsdVariants,
-  type ViewQuery,
-} from "../src/shared/ledger-view";
+import { createLedgerView, type ViewQuery } from "../src/shared/ledger-view";
 
 function fixtureView(snapshot: LedgerSnapshot, url: URL) {
-  const variant = (basis: "subscription" | "api") =>
-    fixtureViewForBasis(
-      {
-        ...snapshot,
-        usdBasis: basis,
-        records: snapshot.records.map((record) => {
-          const charge =
-            basis === "api"
-              ? record.valuation?.apiUsd
-              : record.valuation?.subscriptionUsd;
-          return {
-            ...record,
-            usd: charge ? charge.amount : record.usd,
-            ...(record.valuation
-              ? {
-                  valuation: {
-                    ...record.valuation,
-                    usdBasis: basis,
-                    usd: charge!,
-                  },
-                }
-              : {}),
-          };
-        }),
-      },
-      url,
-    );
-  return withUsdVariants(
-    variant("subscription"),
-    variant("api"),
-    snapshot.usdBasis ?? "subscription",
-  );
-}
-
-function fixtureViewForBasis(snapshot: LedgerSnapshot, url: URL) {
   const q = url.searchParams;
   const result = createLedgerView(snapshot, {
     filter: {
@@ -73,8 +34,6 @@ function fixtureViewForBasis(snapshot: LedgerSnapshot, url: URL) {
   });
   // 全历史夹具不使用请求中的筛选条件，验证首页三层数据的边界。
   const total = aggregateReport(snapshot.records, "model");
-  const sum = (field: "usd" | "apiUsd" | "subscriptionUsd" | "credits") =>
-    String(total.reduce((value, row) => value + Number(row[field] ?? 0), 0));
   result.lifetimeTotals = {
     asOf: snapshot.asOf,
     from: snapshot.records.map((row) => row.occurredAt).sort()[0] ?? null,
@@ -91,12 +50,8 @@ function fixtureViewForBasis(snapshot: LedgerSnapshot, url: URL) {
       total: total.reduce((value, row) => value + (row.tokens ?? 0), 0),
       incomplete: total.reduce((value, row) => value + row.incompleteTokens, 0),
     },
-    usd: sum("usd"),
-    apiUsd: sum("apiUsd"),
-    subscriptionUsd: sum("subscriptionUsd"),
-    credits: sum("credits"),
-    incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
-    usdBasis: snapshot.usdBasis ?? "subscription",
+    usd: String(total.reduce((value, row) => value + Number(row.usd ?? 0), 0)),
+    incomplete: { usd: 0 },
     priceVersion: "browser-fixture",
   };
   if (snapshot.mode === "demo") {
@@ -208,10 +163,8 @@ async function openAboutPage(currentPage: Page) {
 
 await mkdir("test-results", { recursive: true });
 
-function createLiveUnknownSnapshot(
-  usdBasis: "subscription" | "api",
-): LedgerSnapshot {
-  const demo = createDemoLedger(usdBasis);
+function createLiveUnknownSnapshot(): LedgerSnapshot {
+  const demo = createDemoLedger();
   const unpricedCharge = {
     amount: null,
     basis: "unpriced" as const,
@@ -225,10 +178,8 @@ function createLiveUnknownSnapshot(
     state: "unknown" as const,
     stale: true,
     periodUsd: null,
-    periodCredits: null,
     estimate: {
       usd: null,
-      credits: null,
       deltaPercent: null,
       reason: "percent-unavailable" as const,
     },
@@ -236,7 +187,6 @@ function createLiveUnknownSnapshot(
   return {
     ...demo,
     mode: "live",
-    usdBasis,
     accounts: [
       {
         id: "unknown",
@@ -260,7 +210,6 @@ function createLiveUnknownSnapshot(
         cacheWrite: null,
         output: null,
         usd: null,
-        credits: null,
         tier: "unknown",
         quality: "unpriced",
         priceVersion: "live-v1",
@@ -268,11 +217,7 @@ function createLiveUnknownSnapshot(
         gatewayBilled: "0.2",
         valuation: {
           version: "live-v1",
-          usdBasis,
           usd: unpricedCharge,
-          apiUsd: unpricedCharge,
-          subscriptionUsd: unpricedCharge,
-          credits: unpricedCharge,
         },
       },
     ],
@@ -334,15 +279,10 @@ try {
         releaseDateResponse = resolve;
       });
     }
-    const requestedBasis = url.searchParams.get("usdBasis");
-    const usdBasis =
-      requestedBasis === "api" || requestedBasis === "subscription"
-        ? requestedBasis
-        : "api";
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify(fixtureView(createDemoLedger(usdBasis), url)),
+      body: JSON.stringify(fixtureView(createDemoLedger(), url)),
     });
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -509,9 +449,6 @@ try {
       .locator(".sidebar")
       .getByRole("button", { name: "用量总览", exact: true }),
   ).toHaveAttribute("aria-current", "page");
-  await expect(
-    page.getByRole("button", { name: "标准 API", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
   // 模型筛选只留在统计报表；下拉的键盘行为在那里检查。
   await page.getByRole("button", { name: "统计报表", exact: true }).click();
   await expect(page).toHaveURL(`${baseUrl}#reports`);
@@ -590,25 +527,13 @@ try {
   await compactTheme.click();
   await page.goto(`${baseUrl}#overview`);
   await page.setViewportSize({ width: 1440, height: 1000 });
-  const apiTokens = await summaryCell(page, 0).innerText();
-  const apiUsd = await summaryCell(page, 1).innerText();
   const apiRequests = await summaryCell(page, 2).innerText();
   await expect(
     page.locator("section.usage-summary .summary-credits"),
   ).toHaveCount(0);
-  const beforeBasisSwitch = mainLedgerRequests.length;
-  await page.getByRole("button", { name: "订阅等价", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "订阅等价", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
-  await expect.poll(() => summaryCell(page, 1).innerText()).not.toBe(apiUsd);
-  await expect(page.locator("section.usage-summary")).toContainText("订阅等价");
-  expect(await summaryCell(page, 0).innerText()).toBe(apiTokens);
-  expect(await summaryCell(page, 2).innerText()).toBe(apiRequests);
   expect(
     mainLedgerRequests.some((request) => request.includes("usdBasis=")),
   ).toBe(false);
-  expect(mainLedgerRequests.length).toBe(beforeBasisSwitch);
   await expect(page.locator(".trend-panel canvas")).toBeVisible();
   await expect(page.locator(".overview-donut canvas")).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
@@ -1121,10 +1046,7 @@ try {
   await page.unroute("**/api/view**");
   let removeUnknownRecord = false;
   await page.route("**/api/view**", async (route) => {
-    const url = new URL(route.request().url());
-    const usdBasis =
-      url.searchParams.get("usdBasis") === "api" ? "api" : "subscription";
-    const snapshot = createLiveUnknownSnapshot(usdBasis);
+    const snapshot = createLiveUnknownSnapshot();
     if (removeUnknownRecord) snapshot.records = [];
     await route.fulfill({
       status: 200,
@@ -1147,10 +1069,6 @@ try {
   await expect(page.getByText("已计价费用", { exact: true })).toHaveCount(0);
   await expect(page.getByText("1 条未计价", { exact: true })).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("NaN");
-  await page.getByRole("button", { name: "标准 API", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "标准 API", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "请求明细", exact: true }).click();
   await page
     .getByRole("button", { name: /查看 live-source:unknown-1/ })
@@ -1296,9 +1214,6 @@ try {
     const refresh = url.searchParams.get("refresh") !== "false";
     const value = fixtureView(createDemoLedger(), url);
     value.view.count = refresh ? 900 : 901;
-    for (const variant of Object.values(value.usdVariants!)) {
-      variant.view.count = value.view.count;
-    }
     if (armTransportFailureDuringRefresh && refresh) {
       armTransportFailureDuringRefresh = false;
       transportFailure = true;
@@ -1398,7 +1313,6 @@ try {
           periodUsd: "12.34",
           estimate: {
             usd: "16.45",
-            credits: "411.33",
             deltaPercent: null,
             reason: "eligible",
           },

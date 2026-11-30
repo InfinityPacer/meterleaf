@@ -42,7 +42,6 @@ function makeWindow(overrides: Partial<AccountWindow> = {}): AccountWindow {
     state: "active",
     stale: false,
     periodUsd: "45",
-    periodCredits: null,
     periodRequests: 10,
     periodTokens: 1000,
     periodCacheRate: null,
@@ -50,9 +49,8 @@ function makeWindow(overrides: Partial<AccountWindow> = {}): AccountWindow {
     // Q = 50, p0 = 50%, S0 = 25, deltaUsd = 20 => periodUsd = 45, estimate.usd = 45 + 25 = 70
     estimate: {
       usd: "70",
-      credits: null,
       deltaPercent: 40,
-      methods: { usd: "segments", credits: null },
+      methods: { usd: "segments" },
       reason: "eligible",
     },
     forecast: {
@@ -106,9 +104,8 @@ test("extractUnitQuotaUsd recovers uninflated capacity and rejects <5% rough est
         periodUsd: "1.5",
         estimate: {
           usd: "50",
-          credits: null,
           deltaPercent: null,
-          methods: { usd: "rough", credits: null },
+          methods: { usd: "rough" },
           reason: "eligible",
         },
       }),
@@ -121,9 +118,8 @@ test("extractUnitQuotaUsd recovers uninflated capacity and rejects <5% rough est
         periodUsd: "2.5",
         estimate: {
           usd: "50",
-          credits: null,
           deltaPercent: null,
-          methods: { usd: "rough", credits: null },
+          methods: { usd: "rough" },
           reason: "eligible",
         },
       }),
@@ -136,7 +132,7 @@ test("dedicated Google window drifts percent, pulls back estimate.usd, clears fo
   const account = makeAccount();
   const [drifted] = applyQuotaDrift(
     [account],
-    () => ({ usd: "20", credits: null, count: 4 }),
+    () => ({ usd: "20", count: 4 }),
     now,
   );
   const win = drifted!.sevenDayThirdParty!;
@@ -162,16 +158,15 @@ test("dedicated Google window drifts percent, pulls back estimate.usd, clears fo
       periodUsd: "55",
       estimate: {
         usd: "80",
-        credits: null,
         deltaPercent: 40,
-        methods: { usd: "segments", credits: null },
+        methods: { usd: "segments" },
         reason: "eligible",
       },
     }),
   });
   const [capped] = applyQuotaDrift(
     [overspent],
-    () => ({ usd: "30", credits: null, count: 6 }),
+    () => ({ usd: "30", count: 6 }),
     now,
   );
   expect(capped!.sevenDayThirdParty!.percent).toBe(99);
@@ -197,9 +192,8 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
       periodUsd: "100",
       estimate: {
         usd: "200",
-        credits: null,
         deltaPercent: 40,
-        methods: { usd: "segments", credits: null },
+        methods: { usd: "segments" },
         reason: "eligible",
       },
     }),
@@ -208,9 +202,8 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
       periodUsd: "20",
       estimate: {
         usd: "40",
-        credits: null,
         deltaPercent: 40,
-        methods: { usd: "segments", credits: null },
+        methods: { usd: "segments" },
         reason: "eligible",
       },
     }),
@@ -223,9 +216,8 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
       periodUsd: "400",
       estimate: {
         usd: "800",
-        credits: null,
         deltaPercent: 40,
-        methods: { usd: "segments", credits: null },
+        methods: { usd: "segments" },
         reason: "eligible",
       },
     }),
@@ -234,9 +226,8 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
       periodUsd: "30",
       estimate: {
         usd: "60",
-        credits: null,
         deltaPercent: 40,
-        methods: { usd: "segments", credits: null },
+        methods: { usd: "segments" },
         reason: "eligible",
       },
     }),
@@ -250,7 +241,6 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
       periodUsd: "10",
       estimate: {
         usd: null,
-        credits: null,
         deltaPercent: null,
         reason: "disabled",
       },
@@ -260,7 +250,6 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
       periodUsd: "10",
       estimate: {
         usd: null,
-        credits: null,
         deltaPercent: null,
         reason: "disabled",
       },
@@ -271,8 +260,8 @@ test("shared Google account borrows peer median on 3p Ultra pool but never acros
     [peerA, peerB, shared],
     (accountId) =>
       accountId === "mac:shared-ultra"
-        ? { usd: "15", credits: null, count: 3 }
-        : { usd: "0", credits: null, count: 0 },
+        ? { usd: "15", count: 3 }
+        : { usd: "0", count: 0 },
     now,
   );
   const sharedResult = result.find((a) => a.id === "mac:shared-ultra")!;
@@ -311,9 +300,9 @@ test("non-Google accounts, idle windows, and sampledAt === now are safely skippe
         throw new RangeError("start must not exceed end");
       }
       if (accountId === "mac:claude") {
-        return { usd: "100", credits: null, count: 5 };
+        return { usd: "100", count: 5 };
       }
-      return { usd: "0", credits: null, count: 0 };
+      return { usd: "0", count: 0 };
     },
     now,
   );
@@ -366,7 +355,6 @@ test("liveSnapshot and indexedSnapshot drift post-sample spend and clear estimat
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     });
     const makeQuota = (
@@ -421,22 +409,20 @@ test("liveSnapshot and indexedSnapshot drift post-sample spend and clear estimat
       store,
       null,
       t3,
-      "subscription",
-      (accountId, start, end, basis, scope) =>
-        index.sumWindow(accountId, start, end, basis, scope),
+      (accountId, start, end, scope) =>
+        index.sumWindow(accountId, start, end, scope),
     );
     expect(atSample.accounts[0]!.sevenDayThirdParty!.percent).toBe(40);
     expect(atSample.accounts[0]!.sevenDayThirdParty!.estimated).toBeUndefined();
 
     // 2. 采样后发生新消费，liveSnapshot 与 indexedSnapshot 均推算到 ~60%
-    const live = liveSnapshot(store, null, 7, t4, "subscription");
+    const live = liveSnapshot(store, null, 7, t4);
     const indexed = indexedSnapshot(
       store,
       null,
       t4,
-      "subscription",
-      (accountId, start, end, basis, scope) =>
-        index.sumWindow(accountId, start, end, basis, scope),
+      (accountId, start, end, scope) =>
+        index.sumWindow(accountId, start, end, scope),
     );
     const liveWin = live.accounts[0]!.sevenDayThirdParty!;
     const idxWin = indexed.accounts[0]!.sevenDayThirdParty!;
@@ -453,13 +439,7 @@ test("liveSnapshot and indexedSnapshot drift post-sample spend and clear estimat
     // 3. quota_snapshots 原表从未被改写，新真实采样到达后立刻回到权威读数
     expect(store.quotas().map((q) => q.fact.percent)).toEqual([0, 20, 40]);
     store.saveQuotas([makeQuota("q4", 62, t4)], t4);
-    const refreshed = liveSnapshot(
-      store,
-      null,
-      7,
-      "2026-11-24T04:01:00.000Z",
-      "subscription",
-    );
+    const refreshed = liveSnapshot(store, null, 7, "2026-11-24T04:01:00.000Z");
     expect(refreshed.accounts[0]!.sevenDayThirdParty!.percent).toBe(62);
     expect(
       refreshed.accounts[0]!.sevenDayThirdParty!.estimated,
@@ -514,7 +494,6 @@ test("ViewService awaitRefresh returns fresh drift immediately and expiry clears
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     });
     store.savePage(
@@ -584,7 +563,7 @@ test("ViewService awaitRefresh returns fresh drift immediately and expiry clears
       now: () => clock,
     });
 
-    const initial = await reports.read(query, "subscription");
+    const initial = await reports.read(query);
     expect(initial.accounts[0]!.sevenDayThirdParty!.percent).toBe(40);
     expect(initial.accounts[0]!.sevenDayThirdParty!.estimated).toBeUndefined();
 
@@ -600,19 +579,13 @@ test("ViewService awaitRefresh returns fresh drift immediately and expiry clears
       },
       tPost,
     );
-    const updated = await reports.read(
-      query,
-      "subscription",
-      undefined,
-      true,
-      true,
-    );
+    const updated = await reports.read(query, undefined, true, true);
     expect(updated.accounts[0]!.sevenDayThirdParty!.percent).toBe(60);
     expect(updated.accounts[0]!.sevenDayThirdParty!.estimated).toBe(true);
 
     // 跨过重置点后 expireWindow 剥离 estimated，摘要不带 estimated
     clock = Date.parse(resetsAt) + 1;
-    const expired = await reports.read(query, "subscription", undefined, false);
+    const expired = await reports.read(query, undefined, false);
     const expiredWin = expired.accounts[0]!.sevenDayThirdParty!;
     expect(expiredWin.state).toBe("expired");
     expect(expiredWin.percent).toBe(0);

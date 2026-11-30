@@ -47,7 +47,6 @@ export type QuotaChargeReader = (
   modelScope: ((model: string) => boolean) | null,
 ) => {
   usd: string | null;
-  credits: string | null;
   count?: number;
   tokens?: number | null;
   /** 缓存读取占输入侧三个桶的百分比，只统计三个桶都已知的请求；没有这类请求时为 null。 */
@@ -96,19 +95,16 @@ export interface QuotaView {
   state: "active" | "expired" | "unknown";
   stale: boolean;
   periodUsd: string | null;
-  periodCredits: string | null;
   /** 当前窗口起点至查询时刻的请求数与不重复 token 桶；到期后清空。 */
   periodRequests: number | null;
   periodTokens: number | null;
   periodCacheRate: number | null;
   estimate: {
     usd: string | null;
-    credits: string | null;
     deltaPercent: number | null;
-    /** 每个计价单位独立选择依据；旧报表可能没有该字段。 */
+    /** 估值依据；旧报表可能没有该字段。 */
     methods?: {
       usd: QuotaEstimateMethod | null;
-      credits: QuotaEstimateMethod | null;
     };
     reason:
       | "eligible"
@@ -375,13 +371,13 @@ function estimationReadings<T extends { percent: number }>(
   return { readings: kept, rebased };
 }
 
-function sumCharges(rows: readonly PricedUsage[], unit: "usd" | "credits") {
+function sumUsd(rows: readonly PricedUsage[]) {
   // 周期费用累计可计价部分；只有有请求且全部缺价时金额才未知。
-  const priced = rows.filter((row) => row.valuation[unit].amount !== null);
+  const priced = rows.filter((row) => row.valuation.usd.amount !== null);
   if (rows.length > 0 && priced.length === 0) return null;
   return priced
     .reduce(
-      (total, row) => total.add(row.valuation[unit].amount!),
+      (total, row) => total.add(row.valuation.usd.amount!),
       new Decimal(0),
     )
     .toString();
@@ -417,8 +413,7 @@ export function rowsChargeReader(
       cacheRead += read;
     }
     return {
-      usd: sumCharges(selected, "usd"),
-      credits: sumCharges(selected, "credits"),
+      usd: sumUsd(selected),
       count: selected.length,
       // 与报表汇总一致：单条缺失个别桶不抹除同周期已统计的 token，全未知时仍保留 null。
       tokens: selected.length === 0 ? 0 : hasKnownTokens ? tokenTotal : null,
@@ -487,7 +482,7 @@ export function quotaView(
     known && !expired
       ? start <= time
         ? readCharges(startsAt!, now)
-        : { usd: "0", credits: "0", count: 0, tokens: 0, cacheRate: null }
+        : { usd: "0", count: 0, tokens: 0, cacheRate: null }
       : null;
   // 合并账户可能同时持有多个采样来源，只用最新来源比较百分比。
   const sameSource = ordered
@@ -596,13 +591,11 @@ export function quotaView(
       time - sampled > 5 * 60_000 ||
       sampled > time,
     periodUsd: periodCharges?.usd ?? null,
-    periodCredits: periodCharges?.credits ?? null,
     periodRequests: periodCharges?.count ?? null,
     periodTokens: periodCharges?.tokens ?? null,
     periodCacheRate: periodCharges?.cacheRate ?? null,
     estimate: {
       usd: null,
-      credits: null,
       deltaPercent: null,
       // 停用估值的窗口（如共享账户、Command Code 账单周期）显式标为 disabled，已过期仍报 expired。
       reason: expired
@@ -649,11 +642,12 @@ export function quotaView(
     const estimateRead = (at: string): QuotaEstimateAmounts => {
       const amount = read(at);
       if (!baselineCharges) return amount;
-      const difference = (unit: "usd" | "credits") =>
-        amount[unit] === null || baselineCharges[unit] === null
-          ? null
-          : new Decimal(amount[unit]!).sub(baselineCharges[unit]!).toString();
-      return { usd: difference("usd"), credits: difference("credits") };
+      return {
+        usd:
+          amount.usd === null || baselineCharges.usd === null
+            ? null
+            : new Decimal(amount.usd).sub(baselineCharges.usd).toString(),
+      };
     };
     const estimateObservations = baseline
       ? observations.map((entry) => ({
@@ -709,62 +703,53 @@ export function quotaView(
       : null;
   const methods: NonNullable<QuotaView["estimate"]["methods"]> = {
     usd: null,
-    credits: null,
   };
-  for (const unit of ["usd", "credits"] as const) {
-    const segments = current.segments[unit];
-    const rough = current.rough[unit];
-    const currentAmount = segments ?? rough;
-    // 历史单点也可能很粗糙，至少已有 5% 的有效观测才用于下一周期。
-    const prior = previous?.segments[unit] ?? previous?.rough[unit];
-    if (prior !== null && prior !== undefined) {
-      // 本周期每 1% 花费在个位数百分比时噪声很大，2% 以内完全沿用上一周期；
-      // 之后每用 1 个百分点本周期权重增加 10%，用到 12% 起完全按本周期，粗估同样参与混合。
-      // 进度取最新读数而不是首尾跨度，Google 在 0% 时不留读数，首条读数可能已是数个百分点。
-      const weight = Math.min(1, Math.max(0, ((result.percent ?? 0) - 2) / 10));
-      result.estimate[unit] =
-        currentAmount !== null
-          ? new Decimal(prior)
-              .mul(1 - weight)
-              .add(new Decimal(currentAmount).mul(weight))
-              .toString()
-          : prior;
-      methods[unit] =
-        currentAmount === null || weight === 0
-          ? "previous-period"
-          : weight === 1
-            ? segments !== null
-              ? "segments"
-              : "rough"
-            : "blended";
-    } else {
-      result.estimate[unit] = currentAmount;
-      methods[unit] =
-        currentAmount === null
-          ? null
-          : segments !== null
+  const segments = current.segments.usd;
+  const rough = current.rough.usd;
+  const currentAmount = segments ?? rough;
+  // 历史单点也可能很粗糙，至少已有 5% 的有效观测才用于下一周期。
+  const prior = previous?.segments.usd ?? previous?.rough.usd;
+  if (prior !== null && prior !== undefined) {
+    // 本周期每 1% 花费在个位数百分比时噪声很大，2% 以内完全沿用上一周期；
+    // 之后每用 1 个百分点本周期权重增加 10%，用到 12% 起完全按本周期，粗估同样参与混合。
+    // 进度取最新读数而不是首尾跨度，Google 在 0% 时不留读数，首条读数可能已是数个百分点。
+    const weight = Math.min(1, Math.max(0, ((result.percent ?? 0) - 2) / 10));
+    result.estimate.usd =
+      currentAmount !== null
+        ? new Decimal(prior)
+            .mul(1 - weight)
+            .add(new Decimal(currentAmount).mul(weight))
+            .toString()
+        : prior;
+    methods.usd =
+      currentAmount === null || weight === 0
+        ? "previous-period"
+        : weight === 1
+          ? segments !== null
             ? "segments"
-            : "rough";
-    }
+            : "rough"
+          : "blended";
+  } else {
+    result.estimate.usd = currentAmount;
+    methods.usd =
+      currentAmount === null ? null : segments !== null ? "segments" : "rough";
   }
   // 上面得到的是按每 1% 花费外推的整周价值，只用来估计剩余部分。已花金额确定，
   // 剩余比例越小估值越接近已花，用满时正好相等。套餐中途变化时已花包含变化前消费，该周期估值偏高。
   const remaining = new Decimal(100)
     .sub(Math.min(Math.max(result.percent ?? 0, 0), 100))
     .div(100);
-  for (const unit of ["usd", "credits"] as const) {
-    const quota = result.estimate[unit];
-    const spent = unit === "usd" ? result.periodUsd : result.periodCredits;
-    result.estimate[unit] =
-      quota === null || spent === null
-        ? null
-        : new Decimal(spent).add(new Decimal(quota).mul(remaining)).toString();
-    if (result.estimate[unit] === null) methods[unit] = null;
-  }
+  const quota = result.estimate.usd;
+  const spent = result.periodUsd;
+  result.estimate.usd =
+    quota === null || spent === null
+      ? null
+      : new Decimal(spent).add(new Decimal(quota).mul(remaining)).toString();
+  if (result.estimate.usd === null) methods.usd = null;
   result.estimate.deltaPercent = current.segments.deltaPercent;
   result.estimate.methods = methods;
   result.estimate.reason =
-    result.estimate.usd !== null || result.estimate.credits !== null
+    result.estimate.usd !== null
       ? "eligible"
       : fact.percent === 0
         ? "percent-unavailable"

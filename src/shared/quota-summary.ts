@@ -25,7 +25,7 @@ export interface QuotaSummaryWindow {
   sampledAt: string | null;
   state: "active" | "expired" | "unknown";
   /** 本周期剩余部分按当前花费速度折算的金额；没有金额推算的 5 小时窗口（第三方池除外）、已到期或未计价的窗口为 null。 */
-  remaining: { usd: string | null; credits: string | null };
+  remaining: { usd: string | null };
   // TEMP(quota-drift): 百分比由采样后新增消费推算时透传 true，前端仅显示 `~` 标记。
   estimated?: boolean;
 }
@@ -54,9 +54,9 @@ export interface AccountDisplayState {
   aliases: Readonly<Record<string, string>>;
 }
 
-function remaining(window: AccountWindow, unit: "usd" | "credits") {
-  const estimate = window.estimate?.[unit] ?? null;
-  const spent = unit === "usd" ? window.periodUsd : window.periodCredits;
+function remainingUsd(window: AccountWindow) {
+  const estimate = window.estimate?.usd ?? null;
+  const spent = window.periodUsd;
   if (estimate === null || spent === null || spent === undefined) return null;
   return Decimal.max(new Decimal(estimate).sub(spent), 0).toString();
 }
@@ -87,8 +87,7 @@ export function buildQuotaSummary(
             sampledAt: window.sampledAt ?? null,
             state: window.state ?? "unknown",
             remaining: {
-              usd: remaining(window, "usd"),
-              credits: remaining(window, "credits"),
+              usd: remainingUsd(window),
             },
             // TEMP(quota-drift): 仅活跃窗口透传漂移估算标记，过期或未知窗口不带标记。
             ...(window.state === "active" && window.estimated

@@ -20,21 +20,20 @@ function book(version: string, inputRate = "10"): PriceBook {
     version,
     publishedAt: "2026-01-01T00:00:00Z",
     sources: ["test fixture, not real prices"],
-    rules: ["api", "subscription", "credits"].map((basis) => ({
-      model: "test-model",
-      tier: "standard",
-      currency: basis === "credits" ? "credits" : "usd",
-      ...(basis !== "credits"
-        ? { usdBasis: basis as "api" | "subscription" }
-        : {}),
-      effectiveFrom: "2000-01-01T00:00:00Z",
-      rates: {
-        input: inputRate,
-        cacheRead: "1",
-        cacheWrite: "12.5",
-        output: "50",
+    rules: [
+      {
+        model: "test-model",
+        tier: "standard",
+        currency: "usd",
+        effectiveFrom: "2000-01-01T00:00:00Z",
+        rates: {
+          input: inputRate,
+          cacheRead: "1",
+          cacheWrite: "12.5",
+          output: "50",
+        },
       },
-    })),
+    ],
   };
 }
 
@@ -63,7 +62,6 @@ function fact(
     gatewayCost: "999",
     gatewayBilled: "500",
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -307,12 +305,8 @@ test("both indexes catch up incrementally after consumed changes are pruned", as
     // 两个索引都从自己的游标继续追赶，没有触发全量重建。
     expect(replace).not.toHaveBeenCalled();
     expect(metricScan).not.toHaveBeenCalled();
-    expect(
-      projection.index.accountLifetime("test:a", "subscription").count,
-    ).toBe(2);
-    expect(
-      lifetime.value("subscription", "2026-09-09T00:00:00Z"),
-    ).toMatchObject({ count: 2 });
+    expect(projection.index.accountLifetime("test:a").count).toBe(2);
+    expect(lifetime.value("2026-09-09T00:00:00Z")).toMatchObject({ count: 2 });
     expect(projection.committedSequence()).toBe(
       store.reportUsageChangeState().lastSequence,
     );
@@ -357,12 +351,8 @@ test("a cursor behind the surviving change log floor forces a full rebuild", asy
 
     expect(replace).toHaveBeenCalled();
     expect(metricScan).toHaveBeenCalled();
-    expect(
-      projection.index.accountLifetime("test:a", "subscription").count,
-    ).toBe(2);
-    expect(
-      lifetime.value("subscription", "2026-09-09T00:00:00Z"),
-    ).toMatchObject({ count: 2 });
+    expect(projection.index.accountLifetime("test:a").count).toBe(2);
+    expect(lifetime.value("2026-09-09T00:00:00Z")).toMatchObject({ count: 2 });
   } finally {
     lifetime.close();
     projection.close();

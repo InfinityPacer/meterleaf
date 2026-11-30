@@ -22,6 +22,7 @@ test("entrypoint serves explicit demo and shuts down on SIGTERM", async () => {
       METERLEAF_LOG_LEVEL: "info",
       METERLEAF_PRICE_BOOK: "",
       METERLEAF_MODEL_ALIASES: "",
+      METERLEAF_USD_BASIS: "subscription",
       SUB2API_DATABASE_URL: undefined,
     },
     stdout: "pipe",
@@ -40,19 +41,20 @@ test("entrypoint serves explicit demo and shuts down on SIGTERM", async () => {
       await Bun.sleep(25);
     }
     expect(ready).toBe(true);
-    const subscription = await fetch(`${url}/api/ledger?days=7`).then((r) =>
+    const ledger = await fetch(`${url}/api/ledger?days=7`).then((r) =>
       r.json(),
     );
-    const api = await fetch(`${url}/api/ledger?days=7&usdBasis=api`).then((r) =>
-      r.json(),
-    );
-    expect(subscription.mode).toBe("demo");
-    expect(subscription.usdBasis).toBe("subscription");
-    expect(api.usdBasis).toBe("api");
-    expect(api.records.length).toBe(subscription.records.length);
-    expect(api.records.map((r: { credits: string }) => r.credits)).toEqual(
-      subscription.records.map((r: { credits: string }) => r.credits),
-    );
+    const legacyLedger = await fetch(
+      `${url}/api/ledger?days=7&usdBasis=api`,
+    ).then((r) => r.json());
+    const legacyView = await fetch(`${url}/api/view?days=7&usdBasis=api`);
+    expect(ledger.mode).toBe("demo");
+    expect(legacyLedger.records.length).toBe(ledger.records.length);
+    expect(
+      legacyLedger.records.map((r: { usd: string | null }) => r.usd),
+    ).toEqual(ledger.records.map((r: { usd: string | null }) => r.usd));
+    expect(legacyView.status).toBe(200);
+    expect((await legacyView.json()).mode).toBe("demo");
     child.kill("SIGTERM");
     expect(await child.exited).toBe(0);
     const events = (await new Response(child.stdout).text())
@@ -60,11 +62,12 @@ test("entrypoint serves explicit demo and shuts down on SIGTERM", async () => {
       .split("\n")
       .map((line) => JSON.parse(line));
     expect(events.map((event) => event.event)).toEqual([
+      "config.deprecated_env",
       "server.started",
       "server.stopping",
       "server.stopped",
     ]);
-    expect(events[0].mode).toBe("demo");
+    expect(events[1].mode).toBe("demo");
   } finally {
     if (child.exitCode === null) child.kill("SIGKILL");
     await child.exited;

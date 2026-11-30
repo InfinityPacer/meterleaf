@@ -189,7 +189,6 @@ describe("prototype report contract", () => {
       cacheWrite: null,
       output: 10,
       usd: null,
-      credits: null,
       tier: "unknown",
       quality: "unpriced",
       priceVersion: "live-v1",
@@ -197,26 +196,7 @@ describe("prototype report contract", () => {
       gatewayBilled: "0.2",
       valuation: {
         version: "live-v1",
-        usdBasis: "subscription",
         usd: {
-          amount: null,
-          basis: "unpriced",
-          reason: "missing-or-invalid-token-bucket",
-          assumedStandard: true,
-        },
-        apiUsd: {
-          amount: null,
-          basis: "unpriced",
-          reason: "missing-or-invalid-token-bucket",
-          assumedStandard: true,
-        },
-        subscriptionUsd: {
-          amount: null,
-          basis: "unpriced",
-          reason: "missing-or-invalid-token-bucket",
-          assumedStandard: true,
-        },
-        credits: {
           amount: null,
           basis: "unpriced",
           reason: "missing-or-invalid-token-bucket",
@@ -229,45 +209,14 @@ describe("prototype report contract", () => {
     expect(grouped.tokens).toBe(110);
     expect(grouped.incompleteTokens).toBe(1);
     expect(grouped.usd).toBeNull();
-    expect(grouped.credits).toBeNull();
     expect(series([row], "day", "usd")[0]!.value).toBeNull();
-    const exported = csv([row], "api");
-    expect(exported).toContain("usd_basis");
+    const exported = csv([row]);
+    expect(exported).toContain("usd_estimate");
     expect(exported).toContain("quality");
     expect(exported).toContain("live-v1");
     expect(exported).toContain('""');
-  });
-  test("USD basis changes only the selected USD estimate, not records or periods", () => {
-    const subscription = createDemoLedger("subscription");
-    const api = createDemoLedger("api");
-    expect(subscription.usdBasis).toBe("subscription");
-    expect(api.usdBasis).toBe("api");
-    expect(api.records.map((row) => row.id)).toEqual(
-      subscription.records.map((row) => row.id),
-    );
-    expect(api.records.map((row) => row.occurredAt)).toEqual(
-      subscription.records.map((row) => row.occurredAt),
-    );
-    const longSubscription = subscription.records.find(
-      (row) => (row.input ?? 0) + (row.cacheRead ?? 0) > 272_000,
-    )!;
-    const longApi = api.records.find((row) => row.id === longSubscription.id)!;
-    expect(longApi.usd).not.toBe(longSubscription.usd);
-    expect(longApi.credits).toBe(longSubscription.credits);
-    expect(longApi.valuation?.apiUsd.amount).not.toBe(
-      longApi.valuation?.subscriptionUsd.amount,
-    );
-    expect(
-      filterRecords(api.records, filter, api.asOf).map((row) => row.id),
-    ).toEqual(
-      filterRecords(subscription.records, filter, subscription.asOf).map(
-        (row) => row.id,
-      ),
-    );
-    expect(reportCsv(api.records, "model", "api")).toContain('"api"');
-    expect(reportCsv(api.records, "model", "api")).toContain(
-      "credits_estimate",
-    );
+    expect(reportCsv([row], "model")).toContain("usd_estimate");
+    expect(reportCsv([row], "model")).not.toContain("credits_estimate");
   });
   test("modelLabel formats known provider families and preserves unknown model IDs", () => {
     expect(modelLabel("gpt-6-astra")).toBe("GPT 6 Astra");

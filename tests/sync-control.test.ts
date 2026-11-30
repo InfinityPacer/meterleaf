@@ -96,7 +96,6 @@ function fact(id: string, sourceId = "control"): UsageFact {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }

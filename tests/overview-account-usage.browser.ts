@@ -24,50 +24,45 @@ if (!apiAccount || !subscriptionAccount)
 let withLifetime = false;
 await page.route("**/api/view?**", async (route) => {
   const result = structuredClone(template);
-  for (const variant of [
-    result,
-    ...Object.values(result.usdVariants ?? {}),
-  ] as any[]) {
-    variant.view.accountUsage = {
-      [apiAccount.id]: {
-        count: 84,
-        tokens: 8400,
-        usd: "8.4",
+  result.view.accountUsage = {
+    [apiAccount.id]: {
+      count: 84,
+      tokens: 8400,
+      usd: "8.4",
+      incompleteTokens: 0,
+      incompleteUsd: 0,
+    },
+  };
+  const api = result.accounts.find(
+    (account: any) => account.id === apiAccount.id,
+  );
+  if (api) {
+    if (withLifetime)
+      api.lifetime = {
+        count: 5000,
+        tokens: 50_000_000,
+        usd: "500",
         incompleteTokens: 0,
         incompleteUsd: 0,
-      },
-    };
-    const api = variant.accounts.find(
-      (account: any) => account.id === apiAccount.id,
-    );
-    if (api) {
-      if (withLifetime)
-        api.lifetime = {
-          count: 5000,
-          tokens: 50_000_000,
-          usd: "500",
-          incompleteTokens: 0,
-          incompleteUsd: 0,
-        };
-      else delete api.lifetime;
-    }
-    const subscription = variant.accounts.find(
-      (account: any) => account.id === subscriptionAccount.id,
-    );
-    for (const [key, hours] of [
-      ["fiveHour", 2],
-      ["sevenDay", 144],
-    ] as const) {
-      subscription[key] = {
-        ...subscription[key],
-        percent: 7,
-        state: "active",
-        resetsAt: new Date(Date.now() + hours * 3600000).toISOString(),
-        periodRequests: 12,
-        periodTokens: 129600,
-        periodUsd: "1.05",
       };
-    }
+    else delete api.lifetime;
+  }
+  const subscription = result.accounts.find(
+    (account: any) => account.id === subscriptionAccount.id,
+  );
+  for (const [key, hours] of [
+    ["fiveHour", 2],
+    ["sevenDay", 144],
+  ] as const) {
+    subscription[key] = {
+      ...subscription[key],
+      percent: 7,
+      state: "active",
+      resetsAt: new Date(Date.now() + hours * 3600000).toISOString(),
+      periodRequests: 12,
+      periodTokens: 129600,
+      periodUsd: "1.05",
+    };
   }
   await route.fulfill({ json: result });
 });

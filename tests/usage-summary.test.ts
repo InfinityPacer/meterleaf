@@ -25,19 +25,14 @@ const lifetime: LifetimeTotals = {
     incomplete: 0,
   },
   usd: "430.5",
-  apiUsd: "500",
-  subscriptionUsd: "430.5",
-  credits: null,
-  incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
-  usdBasis: "subscription",
+  incomplete: { usd: 0 },
   priceVersion: "test",
 };
 
 test("lifetime summary uses the input side for the cache hit rate", () => {
-  const summary = summaryFromLifetime(lifetime, "订阅等价");
+  const summary = summaryFromLifetime(lifetime, "标准 API");
   expect(summary.cacheRate).toBeCloseTo(88);
   expect(summary.change).toBeNull();
-  expect(summary.credits).toBeNull();
   // 08/15 至 09/26 共 43 个上海自然日。
   expect(spanDays(lifetime.from!, lifetime.asOf)).toBe(43);
   expect(summary.dailyUsd).toBeCloseTo(430.5 / 43);
@@ -51,7 +46,7 @@ test("unknown lifetime buckets stay unknown instead of becoming zero", () => {
       usd: null,
       tokens: { ...lifetime.tokens, cacheWrite: null, total: null },
     },
-    "订阅等价",
+    "标准 API",
   );
   expect(summary.cacheRate).toBeNull();
   expect(summary.usd).toBeNull();
@@ -71,7 +66,7 @@ test("range summary compares with the previous period and sums composition", () 
     sort: "occurredAt",
     desc: true,
   }).view;
-  const summary = summaryFromView(view, "订阅等价", null);
+  const summary = summaryFromView(view, "标准 API", null);
   expect(summary.requests).toBe(view.count);
   expect(summary.change?.requests).toBeCloseTo(
     (view.count / view.previousCount! - 1) * 100,

@@ -33,7 +33,6 @@ echarts.use([
 const chartUnitLabels: Record<ReportUnit, string> = {
   usd: "USD（美元）",
   tokens: "Tokens",
-  credits: "Credits",
 };
 const chartDateTimeOptions: Intl.DateTimeFormatOptions = {
   year: "numeric",
@@ -50,7 +49,7 @@ function chartMetric(value: number | null, unit: ReportUnit) {
 
 function chartValue(value: number | null, unit: ReportUnit) {
   if (value === null || !Number.isFinite(value)) return "N/A";
-  return `${amount(value, unit)}${unit === "credits" ? " credits" : unit === "tokens" ? " tokens" : ""}`;
+  return `${amount(value, unit)}${unit === "tokens" ? " tokens" : ""}`;
 }
 
 function pieRows(breakdown: LedgerView["view"]["breakdown"]) {
@@ -218,7 +217,7 @@ export function UsageChart({
               const percent = Number.isFinite(point.percent)
                 ? `${point.percent}%`
                 : "N/A";
-              return `${point.name}\n${amount(point.value, unit)}${unit === "credits" ? " credits" : unit === "tokens" ? " tokens" : ""}\n${percent}`;
+              return `${point.name}\n${amount(point.value, unit)}${unit === "tokens" ? " tokens" : ""}\n${percent}`;
             },
           },
           legend: {

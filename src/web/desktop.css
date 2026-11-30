@@ -220,33 +220,6 @@
     background: var(--desktop-panel);
   }
 
-  .app-shell .filterbar .segmented {
-    min-height: var(--control-height);
-    height: var(--control-height);
-    padding: 3px;
-    border: 1px solid var(--desktop-line);
-    border-radius: var(--radius-sm);
-    background: var(--soft);
-  }
-
-  .app-shell .filterbar .segmented button {
-    min-height: 30px;
-    height: 30px;
-    border-radius: var(--radius-xs);
-    color: var(--desktop-muted);
-  }
-
-  .app-shell .filterbar .segmented button[aria-pressed="true"] {
-    color: var(--desktop-ink);
-  }
-
-  .app-shell .filterbar .segmented .segment-active {
-    border: 0;
-    border-radius: var(--radius-xs);
-    background: var(--elevated);
-    box-shadow: var(--shadow-control);
-  }
-
   .app-shell .section-heading {
     min-height: 32px;
   }

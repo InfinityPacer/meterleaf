@@ -174,8 +174,7 @@ async function main() {
         }
       : undefined,
     view: reports
-      ? (query, basis = config.METERLEAF_USD_BASIS, refresh = true) =>
-          reports.read(query, basis, undefined, refresh)
+      ? (query, refresh = true) => reports.read(query, undefined, refresh)
       : undefined,
     sync: sync ?? undefined,
     providerQuotas: providerQuotaRefreshers.length
@@ -215,7 +214,6 @@ async function main() {
             Date.now() - quotaSummaryRefreshedAt >= QUOTA_SUMMARY_REFRESH_MS;
           const view = await reports.read(
             QUOTA_SUMMARY_QUERY,
-            config.METERLEAF_USD_BASIS,
             undefined,
             refresh,
             revisionChanged,
@@ -242,21 +240,10 @@ async function main() {
       : undefined,
     diagnostics: logger,
     webRoot: resolve("dist/web"),
-    snapshot: (
-      days,
-      basis = config.METERLEAF_USD_BASIS,
-      dateRange?: DateRange,
-    ) =>
+    snapshot: (days, dateRange?: DateRange) =>
       demo
-        ? createDemoLedger(basis)
-        : liveSnapshot(
-            store!,
-            sync,
-            days,
-            new Date().toISOString(),
-            basis,
-            dateRange,
-          ),
+        ? createDemoLedger()
+        : liveSnapshot(store!, sync, days, new Date().toISOString(), dateRange),
   });
   app.addHook("onClose", async () => {
     await reports?.close();
@@ -269,11 +256,16 @@ async function main() {
       host: config.METERLEAF_HOST,
       port: config.METERLEAF_PORT,
     });
+    if (config.METERLEAF_USD_BASIS) {
+      logger.warn("config.deprecated_env", {
+        key: "METERLEAF_USD_BASIS",
+        message: "Valuations now use a single standard API USD basis",
+      });
+    }
     logger.info("server.started", {
       mode: demo ? "demo" : "live",
       port: config.METERLEAF_PORT,
       priceVersion: `${book.id}@${book.version}`,
-      usdBasis: config.METERLEAF_USD_BASIS,
     });
     sync?.start();
     // 价格表切换后旧版本估值不再被读取，启动后空闲时清理一次；每批让出事件循环，

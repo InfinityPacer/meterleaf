@@ -4,7 +4,6 @@ import type {
   AccountWindow,
   LedgerRecord,
   LedgerSnapshot,
-  UsdBasis,
 } from "../../shared/report";
 import type { LifetimeTotals } from "../../shared/ledger-view";
 import type { Charge, Valuation } from "../../domain/pricing";
@@ -17,9 +16,7 @@ export const modelNames = [
 ];
 
 /** 可复现的虚构数据，仅用于交互原型；不得用作实时数据回退或计费费率源。 */
-export function createDemoLedger(
-  usdBasis: UsdBasis = "subscription",
-): LedgerSnapshot {
+export function createDemoLedger(): LedgerSnapshot {
   const asOf = "2026-09-08T16:00:00+08:00";
   const end = new Date(asOf).getTime();
   const records: LedgerRecord[] = [];
@@ -42,8 +39,7 @@ export function createDemoLedger(
       const weighted = new Decimal(input)
         .add(new Decimal(cacheRead).mul(0.1))
         .add(new Decimal(output).mul(5));
-      const subscriptionUsd = weighted.mul(rate).div(1e6).toFixed(6);
-      const apiUsd = weighted
+      const usd = weighted
         .mul(longContext ? 2 : 1)
         .mul(rate)
         .div(1e6)
@@ -56,17 +52,7 @@ export function createDemoLedger(
       });
       const valuation: Valuation = {
         version: "demo-2026-09",
-        usdBasis,
-        usd: charge(
-          usdBasis === "api" ? apiUsd : subscriptionUsd,
-          longContext ? "demo-long-context-rule" : "demo-rate",
-        ),
-        apiUsd: charge(
-          apiUsd,
-          longContext ? "demo-long-context-rule" : "demo-rate",
-        ),
-        subscriptionUsd: charge(subscriptionUsd, "demo-rate"),
-        credits: charge(null, "demo-no-credits"),
+        usd: charge(usd, longContext ? "demo-long-context-rule" : "demo-rate"),
       };
       records.push({
         id: `demo-${String(h * 20 + j + 1).padStart(6, "0")}`,
@@ -83,7 +69,6 @@ export function createDemoLedger(
         cacheWrite,
         output,
         usd: valuation.usd.amount,
-        credits: null,
         tier: "unknown",
         quality: "estimated",
         priceVersion: "demo-2026-09",
@@ -121,16 +106,12 @@ export function createDemoLedger(
       const charge = (value: string | null): Charge => ({
         amount: value,
         basis: value === null ? "unpriced" : "estimated",
-        reason: value === null ? "demo-no-credits" : "demo-rate",
+        reason: value === null ? "unpriced" : "demo-rate",
         assumedStandard: true,
       });
       const valuation: Valuation = {
         version: "demo-2026-09",
-        usdBasis,
         usd: charge(usd),
-        apiUsd: charge(usd),
-        subscriptionUsd: charge(usd),
-        credits: charge(null),
       };
       records.push({
         id: `demo-claude-${String(h * 3 + j + 1).padStart(5, "0")}`,
@@ -142,7 +123,6 @@ export function createDemoLedger(
         cacheWrite,
         output,
         usd,
-        credits: null,
         tier: "standard",
         quality: "estimated",
         priceVersion: "demo-2026-09",
@@ -181,7 +161,7 @@ export function createDemoLedger(
       const charge = (value: string | null): Charge => ({
         amount: value,
         basis: value === null ? "unpriced" : "estimated",
-        reason: value === null ? "demo-no-credits" : "demo-rate",
+        reason: value === null ? "unpriced" : "demo-rate",
         assumedStandard: true,
       });
       records.push({
@@ -194,17 +174,12 @@ export function createDemoLedger(
         cacheWrite: 0,
         output,
         usd,
-        credits: null,
         tier: "standard",
         quality: "estimated",
         priceVersion: "demo-2026-09",
         valuation: {
           version: "demo-2026-09",
-          usdBasis,
           usd: charge(usd),
-          apiUsd: charge(usd),
-          subscriptionUsd: charge(usd),
-          credits: charge(null),
         },
         details: {
           requestedModel: model,
@@ -238,11 +213,6 @@ export function createDemoLedger(
         (!modelScope || modelScope(row.model)),
     );
     const period = usage(rows);
-    const hasCredits = rows.some((row) => row.credits !== null);
-    const credits = rows.reduce(
-      (sum, row) => sum.add(row.credits ?? 0),
-      new Decimal(0),
-    );
     const cacheInput = rows.reduce(
       (sum, row) =>
         sum + (row.input ?? 0) + (row.cacheRead ?? 0) + (row.cacheWrite ?? 0),
@@ -257,7 +227,6 @@ export function createDemoLedger(
       sampledAt: asOf,
       state: "active",
       periodUsd: period.usd,
-      periodCredits: hasCredits ? credits.toFixed(6) : null,
       periodRequests: period.count,
       periodTokens: period.tokens,
       periodCacheRate: cacheInput ? (cacheRead / cacheInput) * 100 : null,
@@ -265,7 +234,6 @@ export function createDemoLedger(
         ? {
             estimate: {
               usd: project(period.usd ?? 0),
-              credits: hasCredits ? project(credits) : null,
               deltaPercent: null,
               reason: "eligible" as const,
             },
@@ -275,7 +243,6 @@ export function createDemoLedger(
   };
   return {
     mode: "demo",
-    usdBasis,
     asOf,
     records,
     accounts: [
@@ -419,11 +386,7 @@ export function demoLifetimeTotals(snapshot: LedgerSnapshot): LifetimeTotals {
       incomplete: 0,
     },
     usd: sum((row) => row.usd),
-    apiUsd: sum((row) => row.valuation?.apiUsd.amount),
-    subscriptionUsd: sum((row) => row.valuation?.subscriptionUsd.amount),
-    credits: sum((row) => row.credits),
-    incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
-    usdBasis: snapshot.usdBasis ?? "subscription",
+    incomplete: { usd: 0 },
     priceVersion: "demo-2026-09",
   };
 }

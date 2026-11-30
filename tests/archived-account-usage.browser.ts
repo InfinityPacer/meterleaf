@@ -40,29 +40,22 @@ try {
   );
   await page.route("**/api/view?**", (route) => {
     const result = structuredClone(template);
-    for (const variant of [
-      result,
-      ...Object.values(result.usdVariants ?? {}),
-    ] as any[]) {
-      const target = variant.accounts.find(
-        (item: any) => item.id === account.id,
-      );
-      if (usage === "lifetime") target.lifetime = total;
-      else delete target.lifetime;
-      variant.view.accountUsage =
-        usage === "period"
-          ? { [account.id]: { ...total, tokens: 8400, count: 84, usd: "8.4" } }
-          : {};
-      for (const key of ["fiveHour", "sevenDay"]) {
-        target[key] = {
-          ...target[key],
-          state: expired ? "stale" : "active",
-          percent: 7,
-          resetsAt: new Date(
-            Date.now() + (expired ? -1 : 2) * 3600000,
-          ).toISOString(),
-        };
-      }
+    const target = result.accounts.find((item: any) => item.id === account.id);
+    if (usage === "lifetime") target.lifetime = total;
+    else delete target.lifetime;
+    result.view.accountUsage =
+      usage === "period"
+        ? { [account.id]: { ...total, tokens: 8400, count: 84, usd: "8.4" } }
+        : {};
+    for (const key of ["fiveHour", "sevenDay"]) {
+      target[key] = {
+        ...target[key],
+        state: expired ? "stale" : "active",
+        percent: 7,
+        resetsAt: new Date(
+          Date.now() + (expired ? -1 : 2) * 3600000,
+        ).toISOString(),
+      };
     }
     return route.fulfill({ json: result });
   });

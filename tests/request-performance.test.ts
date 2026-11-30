@@ -400,7 +400,6 @@ test("ReportIndex and createLedgerView aggregate weighted TPS and latency identi
             gatewayCost: null,
             gatewayBilled: null,
             upstreamUsd: null,
-            upstreamCredits: null,
             metadata: { duration_ms: 10_000, first_token_ms: 2_000 },
           },
           {
@@ -423,7 +422,6 @@ test("ReportIndex and createLedgerView aggregate weighted TPS and latency identi
             gatewayCost: null,
             gatewayBilled: null,
             upstreamUsd: null,
-            upstreamCredits: null,
             metadata: { duration_ms: 2_000 },
           },
           {
@@ -446,7 +444,6 @@ test("ReportIndex and createLedgerView aggregate weighted TPS and latency identi
             gatewayCost: null,
             gatewayBilled: null,
             upstreamUsd: null,
-            upstreamCredits: null,
             metadata: {},
           },
         ],
@@ -456,7 +453,7 @@ test("ReportIndex and createLedgerView aggregate weighted TPS and latency identi
       now,
     );
 
-    const snapshot = liveSnapshot(store, null, 7, now, "subscription");
+    const snapshot = liveSnapshot(store, null, 7, now);
     const query = {
       filter: { days: 7, model: "all", account: "all", search: "" },
       unit: "usd" as const,

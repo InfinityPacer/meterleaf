@@ -22,20 +22,19 @@ const book: PriceBook = {
   version: "test-v1",
   publishedAt: "2026-01-01T00:00:00Z",
   sources: ["test fixture, not real prices"],
-  rules: ["api", "subscription", "credits"].map((basis) => ({
-    model: "test-model",
-    tier: "standard",
-    currency: basis === "credits" ? "credits" : "usd",
-    ...(basis !== "credits"
-      ? { usdBasis: basis as "api" | "subscription" }
-      : {}),
-    effectiveFrom: "2000-01-01T00:00:00Z",
-    rates: { input: "10", cacheRead: "1", cacheWrite: "12.5", output: "50" },
-    longContext: {
-      threshold: 272000,
-      rates: { input: "20", cacheRead: "2", cacheWrite: "25", output: "75" },
+  rules: [
+    {
+      model: "test-model",
+      tier: "standard",
+      currency: "usd",
+      effectiveFrom: "2000-01-01T00:00:00Z",
+      rates: { input: "10", cacheRead: "1", cacheWrite: "12.5", output: "50" },
+      longContext: {
+        threshold: 272000,
+        rates: { input: "20", cacheRead: "2", cacheWrite: "25", output: "75" },
+      },
     },
-  })),
+  ],
 };
 test("account archive and hide persist independently of source snapshots and usage", () => {
   const store = new LedgerStore(":memory:", book);
@@ -82,7 +81,6 @@ function fact(id = "1"): UsageFact {
     gatewayCost: "999",
     gatewayBilled: "500",
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -120,9 +118,12 @@ test("pricing sums exclusive buckets, never gateway cost or reasoning twice", ()
     valueUsage({ ...fact(), tokens: { ...fact().tokens, input: null } }, book)
       .usd.amount,
   ).toBeNull();
-  expect(
-    valueUsage({ ...fact(), upstreamCredits: "0.125" }, book).credits.basis,
-  ).toBe("upstream");
+  expect(valueUsage({ ...fact(), upstreamUsd: "0.125" }, book).usd).toEqual({
+    amount: "0.125",
+    basis: "upstream",
+    reason: null,
+    assumedStandard: false,
+  });
 });
 test("long context applies strictly above total input threshold including cache", () => {
   const row = fact();
@@ -398,7 +399,6 @@ test("report change log tracks valuation-only mutations and decimal exponents", 
     const scientific = {
       ...original,
       usd: { ...original.usd, amount: "1e-7" },
-      subscriptionUsd: { ...original.subscriptionUsd, amount: "1e-7" },
     };
     store.db
       .query("INSERT INTO valuations VALUES (?, ?, ?, ?)")
@@ -410,13 +410,12 @@ test("report change log tracks valuation-only mutations and decimal exponents", 
       );
     const inserted = store.reportUsageChanges(sequence);
     expect(inserted.changes).toHaveLength(1);
-    expect(inserted.changes[0]?.metric?.subscriptionUsd).toBe("1e-7");
+    expect(inserted.changes[0]?.metric?.usd).toBe("1e-7");
     sequence = inserted.lastSequence;
 
     const updated = {
       ...scientific,
       usd: { ...scientific.usd, amount: "2.5E-8" },
-      subscriptionUsd: { ...scientific.subscriptionUsd, amount: "2.5E-8" },
     };
     store.db
       .query(
@@ -425,7 +424,7 @@ test("report change log tracks valuation-only mutations and decimal exponents", 
       .run(JSON.stringify(updated), "test", row.externalId, original.version);
     const changed = store.reportUsageChanges(sequence);
     expect(changed.changes).toHaveLength(1);
-    expect(changed.changes[0]?.metric?.subscriptionUsd).toBe("2.5e-8");
+    expect(changed.changes[0]?.metric?.usd).toBe("2.5e-8");
   } finally {
     store.close();
   }
@@ -557,9 +556,6 @@ test("estimate excludes post-sample spend and does not divide by zero", () => {
   expect(view.estimate.usd).toBe(
     new Decimal(usage[0]!.valuation.usd.amount!).mul(10).toString(),
   );
-  expect(view.estimate.credits).toBe(
-    new Decimal(usage[0]!.valuation.credits.amount!).mul(10).toString(),
-  );
   expect(view.estimate.reason).toBe("eligible");
   expect(
     quotaView(
@@ -607,10 +603,7 @@ test("quota amounts and estimates keep priced spend when another request is unpr
   const unknown = quotaView(history, unpriced, "2026-09-08T04:01:00Z")!;
   expect(unknown.periodUsd).toBeNull();
   expect(unknown.estimate.usd).toBeNull();
-  expect(unknown.periodCredits).not.toBeNull();
-  expect(fullWeekEstimate(unknown, "credits")).toBe(
-    new Decimal(valued.credits.amount!).mul(10).toString(),
-  );
+  expect(unknown.estimate.reason).toBe("unpriced");
 });
 
 test("re-saving identical accounts, quotas and state leaves the ledger untouched; real changes still propagate", async () => {

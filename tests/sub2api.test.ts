@@ -591,7 +591,6 @@ describe("Sub2API read-only connector", () => {
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     }));
     const calls: Array<{ cursor: string | null; ids: string[] }> = [];

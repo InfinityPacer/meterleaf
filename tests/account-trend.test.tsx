@@ -8,12 +8,7 @@ import {
   accountTrendCaption,
   selectAccountTrendPoints,
 } from "../src/web/components/AccountTrend";
-import {
-  createLedgerView,
-  selectUsdView,
-  withUsdVariants,
-  type LedgerView,
-} from "../src/shared/ledger-view";
+import { createLedgerView, type LedgerView } from "../src/shared/ledger-view";
 import { createDemoLedger } from "../src/web/demo/ledger";
 
 const viewQuery = {
@@ -27,8 +22,8 @@ const viewQuery = {
   desc: true,
 };
 
-function trendView(usdBasis: "api" | "subscription" = "subscription") {
-  const view = createLedgerView(createDemoLedger(usdBasis), viewQuery);
+function trendView() {
+  const view = createLedgerView(createDemoLedger(), viewQuery);
   const points: LedgerView["view"]["points"] = [
     {
       at: Date.parse("2026-09-08T00:00:00Z"),
@@ -45,7 +40,7 @@ function trendView(usdBasis: "api" | "subscription" = "subscription") {
   ];
   const usdPoints = points.map((point) => ({
     ...point,
-    value: point.value === null ? null : usdBasis === "api" ? 9 : 3,
+    value: point.value === null ? null : 9,
   }));
   return {
     ...view,
@@ -85,25 +80,16 @@ test("MiniTrend is a display-only component with an optional hidden caption", ()
   expect(html).not.toContain('class="mini-trend-caption"');
 });
 
-test("AccountTrend reuses the account key while selecting the requested USD variant", () => {
-  const subscription = trendView("subscription");
-  const api = trendView("api");
-  const raw = withUsdVariants(subscription, api, "subscription");
-  expect(
-    selectAccountTrendPoints(selectUsdView(raw, "api"), "usd")[0]?.value,
-  ).toBe(9);
+test("AccountTrend reuses the account key while selecting the requested metric", () => {
+  const raw = trendView();
+  expect(selectAccountTrendPoints(raw, "usd")[0]?.value).toBe(9);
   const client = new QueryClient();
   const key = ["ledger", "account-trend", "account-a"] as const;
   client.setQueryData<LedgerView>(key, raw);
 
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <AccountTrend
-        accountId="account-a"
-        load={async () => raw}
-        metric="usd"
-        usdBasis="api"
-      />
+      <AccountTrend accountId="account-a" load={async () => raw} metric="usd" />
     </QueryClientProvider>,
   );
 

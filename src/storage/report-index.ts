@@ -18,7 +18,6 @@ import {
   type MetricSummary,
   type ReportDimension,
 } from "../web/lib/report";
-import type { UsdBasis } from "../domain/pricing";
 
 const HOUR_MS = 3_600_000;
 const TOKEN_FIELDS = ["input", "cacheRead", "cacheWrite", "output"] as const;
@@ -60,11 +59,8 @@ interface StoredRecord {
   output: number | null;
   inputTotal: number | null;
   cacheRate: number | null;
-  apiUsd: string | null;
-  subscriptionUsd: string | null;
-  credits: string | null;
-  apiSort: string | null;
-  subscriptionSort: string | null;
+  usd: string | null;
+  usdSort: string | null;
   tier: LedgerRecord["tier"];
   durationMs: number | null;
   firstTokenMs: number | null;
@@ -82,9 +78,7 @@ interface MetricSqlRow {
   cache_write: number | null;
   output: number | null;
   input_total: number | null;
-  api_usd: string | null;
-  subscription_usd: string | null;
-  credits: string | null;
+  usd: string | null;
   tier: string;
   duration_ms: number | null;
   first_token_ms: number | null;
@@ -112,12 +106,8 @@ interface HourSqlRow {
   complete_cache_input_sum: number;
   complete_cache_read_sum: number;
   unknown_tier: number;
-  api_usd_sum: string;
-  api_usd_known: number;
-  subscription_usd_sum: string;
-  subscription_usd_known: number;
-  credits_sum: string;
-  credits_known: number;
+  usd_sum: string;
+  usd_known: number;
   duration_sum: number;
   duration_known: number;
   first_token_sum: number;
@@ -154,9 +144,7 @@ interface Aggregate {
   completeCacheInput: number;
   completeCacheRead: number;
   unknownTier: number;
-  apiUsd: MutableAmountSummary;
-  subscriptionUsd: MutableAmountSummary;
-  credits: MutableAmountSummary;
+  usd: MutableAmountSummary;
   duration: MutableNumberSummary;
   firstToken: MutableNumberSummary;
   tpsOutputSum: number;
@@ -213,9 +201,7 @@ function emptyAggregate(): Aggregate {
     completeCacheInput: 0,
     completeCacheRead: 0,
     unknownTier: 0,
-    apiUsd: emptyAmountSummary(),
-    subscriptionUsd: emptyAmountSummary(),
-    credits: emptyAmountSummary(),
+    usd: emptyAmountSummary(),
     duration: emptyNumberSummary(),
     firstToken: emptyNumberSummary(),
     tpsOutputSum: 0,
@@ -260,16 +246,8 @@ function amountSortKey(value: string | null): string | null {
   return `${exponent < 0n ? "0" : "1"}${encodedExponent}:${digits}`;
 }
 
-function valueForUsd(record: LedgerRecord, basis: UsdBasis): string | null {
-  return amountText(
-    basis === "api"
-      ? record.valuation?.apiUsd.amount
-      : (record.valuation?.subscriptionUsd.amount ?? record.usd),
-  );
-}
-
-function valueForCredits(record: LedgerRecord): string | null {
-  return amountText(record.valuation?.credits.amount ?? record.credits);
+function valueForUsd(record: LedgerRecord): string | null {
+  return amountText(record.valuation?.usd.amount ?? record.usd);
 }
 
 function storedRecord(record: LedgerRecord): StoredRecord {
@@ -288,9 +266,7 @@ function storedRecord(record: LedgerRecord): StoredRecord {
     inputTotal !== null && inputTotal > 0
       ? (cacheRead! / inputTotal) * 100
       : null;
-  const subscriptionUsd = valueForUsd(record, "subscription");
-  const apiUsd = valueForUsd(record, "api");
-  const credits = valueForCredits(record);
+  const usd = valueForUsd(record);
   const rawDuration = finiteNumber(record.details?.durationMs ?? null);
   const durationMs =
     rawDuration !== null && rawDuration > 0 ? rawDuration : null;
@@ -312,11 +288,8 @@ function storedRecord(record: LedgerRecord): StoredRecord {
     output,
     inputTotal,
     cacheRate,
-    apiUsd,
-    subscriptionUsd,
-    credits,
-    apiSort: amountSortKey(apiUsd),
-    subscriptionSort: amountSortKey(subscriptionUsd),
+    usd,
+    usdSort: amountSortKey(usd),
     tier: record.tier,
     durationMs,
     firstTokenMs,
@@ -336,9 +309,7 @@ function recordMetric(value: StoredRecord): MetricSqlRow {
     cache_write: value.cacheWrite,
     output: value.output,
     input_total: value.inputTotal,
-    api_usd: value.apiUsd,
-    subscription_usd: value.subscriptionUsd,
-    credits: value.credits,
+    usd: value.usd,
     tier: value.tier,
     duration_ms: value.durationMs,
     first_token_ms: value.firstTokenMs,
@@ -368,10 +339,9 @@ function addAmount(
   target.knownRows += knownRows;
 }
 
-function windowSum(aggregate: Aggregate, usdBasis: UsdBasis) {
+function windowSum(aggregate: Aggregate) {
   if (!aggregate.count)
-    return { count: 0, tokens: 0, usd: "0", credits: "0", cacheRate: null };
-  const usd = summaryAmount(aggregate, usdBasis);
+    return { count: 0, tokens: 0, usd: "0", cacheRate: null };
   return {
     count: aggregate.count,
     // 与总览和明细汇总一致：单条缺失个别桶不抹除同周期已统计的 token。
@@ -380,11 +350,7 @@ function windowSum(aggregate: Aggregate, usdBasis: UsdBasis) {
       ? (aggregate.completeCacheRead / aggregate.completeCacheInput) * 100
       : null,
     // 与明细路径一致：缺价记录不抹除同一周期内已经计价的金额。
-    usd: usd.knownRows > 0 ? usd.value.toString() : null,
-    credits:
-      aggregate.credits.knownRows > 0
-        ? aggregate.credits.value.toString()
-        : null,
+    usd: aggregate.usd.knownRows > 0 ? aggregate.usd.value.toString() : null,
   };
 }
 
@@ -409,21 +375,7 @@ function addAggregate(target: Aggregate, source: Aggregate) {
   target.completeCacheInput += source.completeCacheInput;
   target.completeCacheRead += source.completeCacheRead;
   target.unknownTier += source.unknownTier;
-  addAmount(
-    target.apiUsd,
-    source.apiUsd.value.toString(),
-    source.apiUsd.knownRows,
-  );
-  addAmount(
-    target.subscriptionUsd,
-    source.subscriptionUsd.value.toString(),
-    source.subscriptionUsd.knownRows,
-  );
-  addAmount(
-    target.credits,
-    source.credits.value.toString(),
-    source.credits.knownRows,
-  );
+  addAmount(target.usd, source.usd.value.toString(), source.usd.knownRows);
   addNumber(target.duration, source.duration.value, source.duration.knownRows);
   addNumber(
     target.firstToken,
@@ -464,13 +416,7 @@ function detailAggregate(row: MetricSqlRow): Aggregate {
     result.completeCacheRead = row.cache_read!;
   }
   result.unknownTier = row.tier === "unknown" ? 1 : 0;
-  addAmount(result.apiUsd, row.api_usd ?? "0", row.api_usd === null ? 0 : 1);
-  addAmount(
-    result.subscriptionUsd,
-    row.subscription_usd ?? "0",
-    row.subscription_usd === null ? 0 : 1,
-  );
-  addAmount(result.credits, row.credits ?? "0", row.credits === null ? 0 : 1);
+  addAmount(result.usd, row.usd ?? "0", row.usd === null ? 0 : 1);
   if (row.duration_ms !== null && row.duration_ms > 0) {
     addNumber(result.duration, row.duration_ms, 1);
     if (row.output !== null && row.output > 0) {
@@ -511,17 +457,9 @@ function hourAggregate(row: HourSqlRow): Aggregate {
   result.completeCacheInput = Number(row.complete_cache_input_sum);
   result.completeCacheRead = Number(row.complete_cache_read_sum);
   result.unknownTier = Number(row.unknown_tier);
-  result.apiUsd = {
-    value: new Decimal(row.api_usd_sum),
-    knownRows: Number(row.api_usd_known),
-  };
-  result.subscriptionUsd = {
-    value: new Decimal(row.subscription_usd_sum),
-    knownRows: Number(row.subscription_usd_known),
-  };
-  result.credits = {
-    value: new Decimal(row.credits_sum),
-    knownRows: Number(row.credits_known),
+  result.usd = {
+    value: new Decimal(row.usd_sum),
+    knownRows: Number(row.usd_known),
   };
   result.duration = {
     value: Number(row.duration_sum),
@@ -543,8 +481,7 @@ function addDetailToHour(target: Aggregate, row: MetricSqlRow) {
 
 function metricSummary(
   aggregate: Aggregate,
-  unit: "usd" | "credits" | "tokens",
-  basis: UsdBasis,
+  unit: "usd" | "tokens",
 ): MetricSummary {
   if (unit === "tokens") {
     return {
@@ -554,25 +491,13 @@ function metricSummary(
       incompleteRows: aggregate.tokenIncompleteRows,
     };
   }
-  const amount =
-    unit === "credits"
-      ? aggregate.credits
-      : basis === "api"
-        ? aggregate.apiUsd
-        : aggregate.subscriptionUsd;
+  const amount = aggregate.usd;
   return {
     value: amount.value.toNumber(),
     hasKnown: amount.knownRows > 0,
     knownRows: amount.knownRows,
     incompleteRows: aggregate.count - amount.knownRows,
   };
-}
-
-function summaryAmount(
-  aggregate: Aggregate,
-  basis: UsdBasis,
-): MutableAmountSummary {
-  return basis === "api" ? aggregate.apiUsd : aggregate.subscriptionUsd;
 }
 
 function amountString(value: MutableAmountSummary): string | null {
@@ -589,11 +514,8 @@ function emptyAccountLifetime(): AccountLifetime {
   };
 }
 
-function accountLifetimeFromAggregate(
-  aggregate: Aggregate,
-  basis: UsdBasis,
-): AccountLifetime {
-  const amount = summaryAmount(aggregate, basis);
+function accountLifetimeFromAggregate(aggregate: Aggregate): AccountLifetime {
+  const amount = aggregate.usd;
   return {
     count: aggregate.count,
     tokens:
@@ -611,13 +533,12 @@ function accountLifetimeFromAggregate(
 function accountUsage(
   accounts: readonly LedgerSnapshot["accounts"][number][],
   groups: Map<string, Aggregate>,
-  basis: UsdBasis,
 ): Record<string, AccountLifetime> {
   const result = new Map<string, AccountLifetime>(
     accounts.map((account) => [account.id, emptyAccountLifetime()]),
   );
   for (const [accountId, aggregate] of groups)
-    result.set(accountId, accountLifetimeFromAggregate(aggregate, basis));
+    result.set(accountId, accountLifetimeFromAggregate(aggregate));
   return Object.fromEntries(result);
 }
 
@@ -639,15 +560,14 @@ function reportKey(
 function sortedSummaryRows(
   models: string[],
   groups: Map<string, Aggregate>,
-  unit: "usd" | "credits" | "tokens",
-  basis: UsdBasis,
+  unit: "usd" | "tokens",
 ) {
   return models
     .map((model) => {
       const aggregate = groups.get(model) ?? emptyAggregate();
       return {
         model,
-        summary: metricSummary(aggregate, unit, basis),
+        summary: metricSummary(aggregate, unit),
         count: aggregate.count,
       };
     })
@@ -744,9 +664,7 @@ const DETAIL_FIELDS = `
   r.cache_write,
   r.output,
   r.input_total,
-  r.api_usd,
-  r.subscription_usd,
-  r.credits,
+  r.usd,
   r.tier,
   r.duration_ms,
   r.first_token_ms`;
@@ -773,12 +691,8 @@ const HOUR_FIELDS = `
   h.complete_cache_input_sum,
   h.complete_cache_read_sum,
   h.unknown_tier,
-  h.api_usd_sum,
-  h.api_usd_known,
-  h.subscription_usd_sum,
-  h.subscription_usd_known,
-  h.credits_sum,
-  h.credits_known,
+  h.usd_sum,
+  h.usd_known,
   h.duration_sum,
   h.duration_known,
   h.first_token_sum,
@@ -819,15 +733,12 @@ const RECORD_INDEXES = `
     ON report_records (first_token_ms ASC, id ASC, occurred_ms);
   CREATE INDEX IF NOT EXISTS report_records_page_duration
     ON report_records (duration_ms ASC, id ASC, occurred_ms);
-  CREATE INDEX IF NOT EXISTS report_records_page_subscription_usd
-    ON report_records (subscription_sort ASC, id ASC, occurred_ms);
-  CREATE INDEX IF NOT EXISTS report_records_page_api_usd
-    ON report_records (api_sort ASC, id ASC, occurred_ms);
+  CREATE INDEX IF NOT EXISTS report_records_page_usd
+    ON report_records (usd_sort ASC, id ASC, occurred_ms);
 `;
 
 /**
- * SQLite 派生报表索引。账单行以订阅口径作为 canonical 输入，索引同时保存 API
- * 口径；JSON 只在最终明细页读取，聚合和筛选都依赖结构化列。
+ * SQLite 派生报表索引。JSON 只在最终明细页读取，聚合和筛选都依赖结构化列。
  */
 export class ReportIndex {
   readonly db: Database;
@@ -872,11 +783,8 @@ export class ReportIndex {
         output REAL,
         input_total REAL,
         cache_rate REAL,
-        api_usd TEXT,
-        subscription_usd TEXT,
-        credits TEXT,
-        api_sort TEXT,
-        subscription_sort TEXT,
+        usd TEXT,
+        usd_sort TEXT,
         tier TEXT NOT NULL,
         duration_ms REAL,
         first_token_ms REAL,
@@ -905,12 +813,8 @@ export class ReportIndex {
         complete_cache_input_sum REAL NOT NULL,
         complete_cache_read_sum REAL NOT NULL,
         unknown_tier INTEGER NOT NULL,
-        api_usd_sum TEXT NOT NULL,
-        api_usd_known INTEGER NOT NULL,
-        subscription_usd_sum TEXT NOT NULL,
-        subscription_usd_known INTEGER NOT NULL,
-        credits_sum TEXT NOT NULL,
-        credits_known INTEGER NOT NULL,
+        usd_sum TEXT NOT NULL,
+        usd_known INTEGER NOT NULL,
         duration_sum REAL NOT NULL DEFAULT 0,
         duration_known INTEGER NOT NULL DEFAULT 0,
         first_token_sum REAL NOT NULL DEFAULT 0,
@@ -932,11 +836,29 @@ export class ReportIndex {
         apply: initializeSchema,
       },
     ]);
-    this.ensureSchemaColumns();
+    this.ensureSchemaColumns(initializeSchema);
   }
 
-  /** 为早期格式的派生索引库幂等补齐新增列与排序索引；随后由 ReportProjection 全量回填。 */
-  private ensureSchemaColumns(): void {
+  /** 为早期格式的派生索引库幂等对齐列结构；旧版多口径表直接重建表由 ReportProjection 回填。 */
+  private ensureSchemaColumns(initializeSchema: () => void): void {
+    const existingRecordColumns = new Set(
+      this.db
+        .query<{ name: string }, []>("PRAGMA table_info(report_records)")
+        .all()
+        .map((row) => row.name),
+    );
+    if (!existingRecordColumns.has("usd_sort")) {
+      this.db.transaction(() => {
+        this.db.exec(`
+          DROP TABLE IF EXISTS report_records;
+          DROP TABLE IF EXISTS report_hours;
+          DROP TABLE IF EXISTS projection_checkpoint;
+          DELETE FROM report_meta WHERE key LIKE 'account-lifetime:%';
+        `);
+        initializeSchema();
+      })();
+      return;
+    }
     const addMissing = (table: string, columns: [string, string][]) => {
       const existing = new Set(
         this.db
@@ -1062,7 +984,7 @@ export class ReportIndex {
           >(
             `SELECT occurred_at, hour_start, day_start, week_start, account_id, model,
               input, cache_read, cache_write, output, input_total,
-              api_usd, subscription_usd, credits, tier, duration_ms, first_token_ms, payload
+              usd, tier, duration_ms, first_token_ms, payload
              FROM report_records WHERE id=?`,
           )
           .get(value.id);
@@ -1080,9 +1002,7 @@ export class ReportIndex {
           previous.cache_write === value.cacheWrite &&
           previous.output === value.output &&
           previous.input_total === value.inputTotal &&
-          previous.api_usd === value.apiUsd &&
-          previous.subscription_usd === value.subscriptionUsd &&
-          previous.credits === value.credits &&
+          previous.usd === value.usd &&
           previous.tier === value.tier &&
           previous.duration_ms === value.durationMs &&
           previous.first_token_ms === value.firstTokenMs
@@ -1137,10 +1057,10 @@ export class ReportIndex {
   }
 
   /** 累计只读持久化小时汇总；修订仅使受影响账户失效，页面切换和重启复用已存结果。 */
-  accountLifetime(accountId: string, basis: UsdBasis): AccountLifetime {
+  accountLifetime(accountId: string): AccountLifetime {
     const key = `account-lifetime:${accountId}`;
-    let cached = this.getMeta<Record<UsdBasis, AccountLifetime>>(key);
-    if (!cached) {
+    let cached = this.getMeta<AccountLifetime>(key);
+    if (!cached || typeof cached.count !== "number") {
       const total = emptyAggregate();
       for (const row of this.db
         .query<HourSqlRow, [string]>(
@@ -1148,25 +1068,10 @@ export class ReportIndex {
         )
         .iterate(accountId))
         addAggregate(total, hourAggregate(row));
-      const value = (selected: UsdBasis): AccountLifetime => {
-        const amount = summaryAmount(total, selected);
-        return {
-          count: total.count,
-          tokens:
-            total.count === 0
-              ? 0
-              : total.tokenKnownRows
-                ? total.tokenValue
-                : null,
-          usd: total.count === 0 ? "0" : amountString(amount),
-          incompleteTokens: total.tokenIncompleteRows,
-          incompleteUsd: total.count - amount.knownRows,
-        };
-      };
-      cached = { subscription: value("subscription"), api: value("api") };
+      cached = accountLifetimeFromAggregate(total);
       this.setMeta(key, cached);
     }
-    return cached[basis];
+    return cached;
   }
 
   private invalidateAccountLifetime(accountId: string) {
@@ -1179,25 +1084,19 @@ export class ReportIndex {
     accountId: string,
     startInclusive: string,
     endInclusive: string,
-    usdBasis: UsdBasis,
     modelScope: ((model: string) => boolean) | null = null,
   ): {
     count: number;
     tokens: number | null;
     usd: string | null;
-    credits: string | null;
     cacheRate: number | null;
   } {
     return windowSum(
       this.windowAggregate(accountId, startInclusive, endInclusive, modelScope),
-      usdBasis,
     );
   }
 
   /**
-   * 返回按口径换算前的窗口读取器，供同一时刻的多个口径快照共享。额度预估会对每个
-   * 采样点读取一次窗口，两个口径各查一遍会让快照耗时翻倍；汇总本身与口径无关。
-   *
    * 固定起止时间的窗口汇总只取决于索引内容，因此新读取器沿用上一个读取器用过的汇总，
    * 连续查询只需重读截至当前时刻的窗口。索引的任何写入都会清空沿用的汇总；
    * 只沿用上一代，缓存大小不随运行时间增长。
@@ -1206,13 +1105,12 @@ export class ReportIndex {
     accountId: string,
     startInclusive: string,
     endInclusive: string,
-    usdBasis: UsdBasis,
     modelScope: ((model: string) => boolean) | null,
   ) => ReturnType<ReportIndex["sumWindow"]> {
     const previous = this.recentWindows;
     const aggregates = new Map<string, Aggregate>();
     this.recentWindows = aggregates;
-    return (accountId, startInclusive, endInclusive, usdBasis, modelScope) => {
+    return (accountId, startInclusive, endInclusive, modelScope) => {
       let scope = 0;
       if (modelScope) {
         scope = this.scopeIds.get(modelScope) ?? this.nextScopeId++;
@@ -1233,7 +1131,7 @@ export class ReportIndex {
           modelScope,
         );
       aggregates.set(key, aggregate);
-      return windowSum(aggregate, usdBasis);
+      return windowSum(aggregate);
     };
   }
 
@@ -1323,14 +1221,8 @@ export class ReportIndex {
     };
   }
 
-  /**
-   * 物化单一 USD 口径；subscription/api 共用准备结果，但明细页仍按传入
-   * basis 对应的金额排序列独立执行分页查询。可选 snapshot 用于保留该口径
-   * 的账户与额度元数据，省略时沿用准备阶段的快照。
-   */
   materialize(
     prepared: PreparedReport,
-    basis: UsdBasis,
     snapshot: Omit<LedgerSnapshot, "records"> = prepared.snapshot,
   ): LedgerView {
     const {
@@ -1344,24 +1236,23 @@ export class ReportIndex {
       models,
     } = prepared;
     const totals = {
-      usd: metricSummary(currentTotal, "usd", basis),
-      credits: metricSummary(currentTotal, "credits", basis),
-      tokens: metricSummary(currentTotal, "tokens", basis),
+      usd: metricSummary(currentTotal, "usd"),
+      tokens: metricSummary(currentTotal, "tokens"),
     };
     const units = {} as LedgerView["view"]["units"];
-    for (const unit of ["usd", "credits", "tokens"] as const) {
+    for (const unit of ["usd", "tokens"] as const) {
       units[unit] = {
         totalSummary: totals[unit],
-        breakdown: sortedSummaryRows(models, currentByModel, unit, basis),
+        breakdown: sortedSummaryRows(models, currentByModel, unit),
         points: [...currentByPoint]
           .sort(([left], [right]) => Number(left) - Number(right))
           .map(([key, aggregate]) => ({
             at: Number(key),
-            value: metricSummary(aggregate, unit, basis).hasKnown
-              ? metricSummary(aggregate, unit, basis).value
+            value: metricSummary(aggregate, unit).hasKnown
+              ? metricSummary(aggregate, unit).value
               : null,
             count: aggregate.count,
-            incomplete: metricSummary(aggregate, unit, basis).incompleteRows,
+            incomplete: metricSummary(aggregate, unit).incompleteRows,
           })),
       };
     }
@@ -1370,17 +1261,16 @@ export class ReportIndex {
     // 汇总已证明该页为空时不再扫描排序索引，避免无匹配搜索重复读取整段明细。
     const records =
       pageSize && page * pageSize < currentTotal.count
-        ? this.readPage(snapshot.asOf, query, basis, page, pageSize)
+        ? this.readPage(snapshot.asOf, query, page, pageSize)
         : [];
     const reportRows = [...currentByReport]
       .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, aggregate]) => this.reportRow(key, aggregate, basis));
+      .map(([key, aggregate]) => this.reportRow(key, aggregate));
     const selectedTotal = totals[query.unit];
     const breakdown = units[query.unit].breakdown;
     const points = units[query.unit].points;
     return {
       ...snapshot,
-      ...(snapshot.usdBasis === undefined ? {} : { usdBasis: basis }),
       records,
       view: {
         units,
@@ -1388,10 +1278,9 @@ export class ReportIndex {
         count: currentTotal.count,
         totalSummary: selectedTotal,
         usdSummary: totals.usd,
-        creditsSummary: totals.credits,
         tokenSummary: totals.tokens,
-        previousUsdSummary: metricSummary(previousTotal, "usd", basis),
-        previousTokenSummary: metricSummary(previousTotal, "tokens", basis),
+        previousUsdSummary: metricSummary(previousTotal, "usd"),
+        previousTokenSummary: metricSummary(previousTotal, "tokens"),
         previousCount: previousTotal.count,
         cacheSummary: this.cacheSummary(currentTotal),
         cacheRate: currentTotal.completeCacheInput
@@ -1403,20 +1292,18 @@ export class ReportIndex {
         breakdown,
         points,
         reportRows,
-        accountUsage: accountUsage(snapshot.accounts, currentByAccount, basis),
+        accountUsage: accountUsage(snapshot.accounts, currentByAccount),
         page,
         pageSize,
       },
     };
   }
 
-  /** 保持单口径读取契约；需要多个 USD 口径时应复用同一准备结果。 */
   read(
     snapshot: Omit<LedgerSnapshot, "records">,
     query: ViewQuery,
   ): LedgerView {
-    const basis = snapshot.usdBasis ?? "subscription";
-    return this.materialize(this.prepare(snapshot, query), basis);
+    return this.materialize(this.prepare(snapshot, query));
   }
 
   close(): void {
@@ -1457,8 +1344,7 @@ export class ReportIndex {
     return groups;
   }
 
-  private reportRow(key: string, aggregate: Aggregate, basis: UsdBasis) {
-    const selectedUsd = summaryAmount(aggregate, basis);
+  private reportRow(key: string, aggregate: Aggregate) {
     return {
       key,
       requests: aggregate.count,
@@ -1472,13 +1358,9 @@ export class ReportIndex {
       output: aggregate.output.knownRows ? aggregate.output.value : null,
       tokens: aggregate.tokenKnownRows ? aggregate.tokenValue : null,
       incompleteTokens: aggregate.tokenIncompleteRows,
-      unpricedUsd: aggregate.count - selectedUsd.knownRows,
-      unpricedCredits: aggregate.count - aggregate.credits.knownRows,
+      unpricedUsd: aggregate.count - aggregate.usd.knownRows,
       unknownTier: aggregate.unknownTier,
-      usd: amountString(selectedUsd),
-      apiUsd: amountString(aggregate.apiUsd),
-      subscriptionUsd: amountString(aggregate.subscriptionUsd),
-      credits: amountString(aggregate.credits),
+      usd: amountString(aggregate.usd),
       performance: {
         durationKnown: aggregate.duration.knownRows,
         durationSumMs: aggregate.duration.value,
@@ -1498,9 +1380,9 @@ export class ReportIndex {
           id, occurred_at, occurred_ms, hour_start, day_start, week_start,
           account_id, model, id_lc, account_lc, model_lc, search_text,
           input, cache_read, cache_write, output, input_total, cache_rate,
-          api_usd, subscription_usd, credits, api_sort, subscription_sort,
+          usd, usd_sort,
           tier, duration_ms, first_token_ms, payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           occurred_at=excluded.occurred_at,
           occurred_ms=excluded.occurred_ms,
@@ -1519,11 +1401,8 @@ export class ReportIndex {
           output=excluded.output,
           input_total=excluded.input_total,
           cache_rate=excluded.cache_rate,
-          api_usd=excluded.api_usd,
-          subscription_usd=excluded.subscription_usd,
-          credits=excluded.credits,
-          api_sort=excluded.api_sort,
-          subscription_sort=excluded.subscription_sort,
+          usd=excluded.usd,
+          usd_sort=excluded.usd_sort,
           tier=excluded.tier,
           duration_ms=excluded.duration_ms,
           first_token_ms=excluded.first_token_ms,
@@ -1548,11 +1427,8 @@ export class ReportIndex {
         value.output,
         value.inputTotal,
         value.cacheRate,
-        value.apiUsd,
-        value.subscriptionUsd,
-        value.credits,
-        value.apiSort,
-        value.subscriptionSort,
+        value.usd,
+        value.usdSort,
         value.tier,
         value.durationMs,
         value.firstTokenMs,
@@ -1566,7 +1442,7 @@ export class ReportIndex {
       const rows = this.db.query<MetricSqlRow, []>(
         `SELECT hour_start, day_start, week_start, account_id, model,
            input, cache_read, cache_write, output, input_total,
-           api_usd, subscription_usd, credits, tier, duration_ms, first_token_ms
+           usd, tier, duration_ms, first_token_ms
          FROM report_records
          ORDER BY hour_start, account_id, model, id`,
       );
@@ -1578,7 +1454,7 @@ export class ReportIndex {
       const rows = this.db.query<MetricSqlRow, [number]>(
         `SELECT hour_start, day_start, week_start, account_id, model,
            input, cache_read, cache_write, output, input_total,
-           api_usd, subscription_usd, credits, tier, duration_ms, first_token_ms
+           usd, tier, duration_ms, first_token_ms
          FROM report_records
          WHERE hour_start=?
          ORDER BY account_id, model, id`,
@@ -1613,11 +1489,10 @@ export class ReportIndex {
             cache_write_sum, cache_write_known, output_sum, output_known,
             token_sum, token_known, token_incomplete, complete_cache_count,
             complete_cache_input_sum, complete_cache_read_sum, unknown_tier,
-            api_usd_sum, api_usd_known,
-            subscription_usd_sum, subscription_usd_known, credits_sum, credits_known,
+            usd_sum, usd_known,
             duration_sum, duration_known, first_token_sum, first_token_known,
             tps_output_sum, tps_duration_sum, tps_known
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           row.hour_start,
@@ -1641,12 +1516,8 @@ export class ReportIndex {
           aggregate.completeCacheInput,
           aggregate.completeCacheRead,
           aggregate.unknownTier,
-          aggregate.apiUsd.value.toString(),
-          aggregate.apiUsd.knownRows,
-          aggregate.subscriptionUsd.value.toString(),
-          aggregate.subscriptionUsd.knownRows,
-          aggregate.credits.value.toString(),
-          aggregate.credits.knownRows,
+          aggregate.usd.value.toString(),
+          aggregate.usd.knownRows,
           aggregate.duration.value,
           aggregate.duration.knownRows,
           aggregate.firstToken.value,
@@ -1750,7 +1621,6 @@ export class ReportIndex {
   private readPage(
     asOf: string,
     query: ViewQuery,
-    basis: UsdBasis,
     page: number,
     pageSize: number,
   ): LedgerRecord[] {
@@ -1804,15 +1674,10 @@ export class ReportIndex {
                             column: "r.duration_ms",
                             index: "report_records_page_duration",
                           }
-                        : basis === "api"
-                          ? {
-                              column: "r.api_sort",
-                              index: "report_records_page_api_usd",
-                            }
-                          : {
-                              column: "r.subscription_sort",
-                              index: "report_records_page_subscription_usd",
-                            };
+                        : {
+                            column: "r.usd_sort",
+                            index: "report_records_page_usd",
+                          };
     // 同值记录按 id 与排序方向一致排列，降序正好是升序索引的倒序扫描。
     const direction = descending ? "DESC" : "ASC";
     const rows = this.db
@@ -1824,31 +1689,16 @@ export class ReportIndex {
       )
       .all(...params);
     return rows.map((row) =>
-      this.materializeRecord(JSON.parse(row.payload) as LedgerRecord, basis),
+      this.materializeRecord(JSON.parse(row.payload) as LedgerRecord),
     );
   }
 
-  private materializeRecord(
-    record: LedgerRecord,
-    basis: UsdBasis,
-  ): LedgerRecord {
-    const usd = valueForUsd(record, basis);
-    const valuation = record.valuation
-      ? {
-          ...record.valuation,
-          usdBasis: basis,
-          usd:
-            basis === "api"
-              ? record.valuation.apiUsd
-              : record.valuation.subscriptionUsd,
-        }
-      : undefined;
+  private materializeRecord(record: LedgerRecord): LedgerRecord {
+    const usd = valueForUsd(record);
     return {
       ...record,
       usd,
-      ...(valuation ? { valuation } : {}),
-      quality:
-        usd === null || record.credits === null ? "unpriced" : "estimated",
+      quality: usd === null ? "unpriced" : "estimated",
     };
   }
 }

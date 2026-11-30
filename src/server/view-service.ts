@@ -3,7 +3,6 @@ import { Worker } from "node:worker_threads";
 import type { PriceBook } from "../domain/pricing";
 import type { AccountWindow } from "../shared/report";
 import type { LedgerView, ViewQuery } from "../shared/ledger-view";
-import type { UsdBasis } from "../shared/report";
 import { ViewCache, type CachedReport } from "../storage/view-cache";
 import { sourceFileState } from "../storage/source-file-state";
 import {
@@ -114,7 +113,6 @@ interface PendingCacheWrite {
 interface CacheEntry {
   key: string;
   query: ViewQuery;
-  basis: UsdBasis;
   value: LedgerView;
   lastUsed: number;
   refreshing: boolean;
@@ -132,13 +130,12 @@ interface CacheEntry {
  */
 function persistedDigest(entry: {
   query: ViewQuery;
-  basis: UsdBasis;
   value: LedgerView;
 }): string {
   const { sync: _sync, reportStatus: _status, ...value } = entry.value;
   return createHash("sha256")
     .update(
-      JSON.stringify([entry.query, entry.basis, value], (key, item) =>
+      JSON.stringify([entry.query, value], (key, item) =>
         key === "asOf" ? undefined : item,
       ),
     )
@@ -187,7 +184,6 @@ function expireWindow(window: AccountWindow | null, now: number) {
   if (!Number.isFinite(reset) || reset > now) return window;
   const estimate: AccountEstimate = {
     usd: null,
-    credits: null,
     deltaPercent: null,
     reason: "expired",
   };
@@ -199,7 +195,6 @@ function expireWindow(window: AccountWindow | null, now: number) {
     state: "expired" as const,
     stale: true,
     periodUsd: null,
-    periodCredits: null,
     periodRequests: null,
     periodTokens: null,
     periodCacheRate: null,
@@ -237,20 +232,6 @@ function expireCachedQuotas(value: LedgerView, now: number): LedgerView {
   return {
     ...value,
     accounts: accounts(value.accounts),
-    ...(value.usdVariants
-      ? {
-          usdVariants: {
-            subscription: {
-              ...value.usdVariants.subscription,
-              accounts: accounts(value.usdVariants.subscription.accounts),
-            },
-            api: {
-              ...value.usdVariants.api,
-              accounts: accounts(value.usdVariants.api.accounts),
-            },
-          },
-        }
-      : {}),
   };
 }
 
@@ -364,7 +345,6 @@ export class ViewService {
   /** 已有缓存先返回旧结果；refresh=false 只观察任务结果，防止轮询持续重算。 */
   read(
     query: ViewQuery,
-    basis: UsdBasis,
     sync?: SyncStatus,
     refresh = true,
     // TEMP(quota-drift): 允许摘要读取在账本 revision 推进时等待本次增量刷新完成再返回。
@@ -372,7 +352,7 @@ export class ViewService {
   ): Promise<ReportView> {
     if (this.closed)
       return Promise.reject(reportError("ERR_REPORT_WORKER_UNAVAILABLE"));
-    const key = this.cacheKey(query, basis);
+    const key = this.cacheKey(query);
     const currentSync = sync ?? this.readSyncStatus();
     const cached = this.cache.get(key);
     if (cached) {
@@ -413,30 +393,24 @@ export class ViewService {
     const running = this.active.get(key);
     if (running) {
       return running.then((result) => {
-        const entry = this.saveColdResult(
-          key,
-          query,
-          basis,
-          result,
-          currentSync,
-        );
+        const entry = this.saveColdResult(key, query, result, currentSync);
         return this.publicResult(entry, currentSync);
       });
     }
 
     if (!currentSync && this.getSyncStatus)
       return Promise.reject(reportError("ERR_REPORT_SYNC_UNAVAILABLE"));
-    return this.dispatch(query, basis, currentSync, true).then((result) => {
-      const entry = this.saveColdResult(key, query, basis, result, currentSync);
+    return this.dispatch(query, currentSync, true).then((result) => {
+      const entry = this.saveColdResult(key, query, result, currentSync);
       return this.publicResult(entry, currentSync);
     });
   }
 
-  private cacheKey(query: ViewQuery, basis: UsdBasis): string {
+  private cacheKey(query: ViewQuery): string {
     return JSON.stringify(
       this.accountMappingVersion
-        ? [query, basis, this.accountMappingVersion()]
-        : [query, basis],
+        ? [query, this.accountMappingVersion()]
+        : [query],
     );
   }
 
@@ -448,24 +422,19 @@ export class ViewService {
         source: sourceFileState(sourcePath).identity,
         book: book.id,
       };
-      // 套餐边界参与预估，格式 2 及更早的派生结果不能恢复；原始账本保持完整。
-      // 格式 4 不再保存额度重置记录，格式 3 的结果仍可直接使用。旧版本校验要求该字段，
-      // 换用新格式号让回滚后的旧版本清空缓存重新计算，而不是停用持久缓存。
-      const namespace = JSON.stringify({ format: 4, ...identity });
-      cache = new ViewCache(cachePath, namespace, [
-        JSON.stringify({ format: 3, ...identity }),
-      ]);
+      // 格式 5 合并为单一标准 API USD 估值并移除历史 Credits 单位；旧格式缓存直接清空重建。
+      const namespace = JSON.stringify({ format: 5, ...identity });
+      cache = new ViewCache(cachePath, namespace);
       for (const saved of cache.load()) {
-        if (saved.key !== this.cacheKey(saved.query, saved.basis)) {
+        if (saved.key !== this.cacheKey(saved.query)) {
           // 合并版本变化及首次升级的旧键属于正常失效，不能因此停用持久缓存。
           if (this.accountMappingVersion) {
             const oldKey: unknown = JSON.parse(saved.key);
             if (
               Array.isArray(oldKey) &&
-              (oldKey.length === 2 ||
-                (oldKey.length === 3 && typeof oldKey[2] === "string")) &&
-              JSON.stringify(oldKey.slice(0, 2)) ===
-                JSON.stringify([saved.query, saved.basis])
+              (oldKey.length === 1 ||
+                (oldKey.length === 2 && typeof oldKey[1] === "string")) &&
+              JSON.stringify(oldKey[0]) === JSON.stringify(saved.query)
             )
               continue;
           }
@@ -589,7 +558,6 @@ export class ViewService {
     this.pendingCacheWrites.set(entry.key, {
       key: entry.key,
       query: entry.query,
-      basis: entry.basis,
       value: entry.value,
       lastUsed: entry.lastUsed,
     });
@@ -752,11 +720,10 @@ export class ViewService {
 
   private dispatch(
     query: ViewQuery,
-    basis: UsdBasis,
     sync: SyncStatus | undefined,
     refresh: boolean,
   ): Promise<LedgerView> {
-    const key = this.cacheKey(query, basis);
+    const key = this.cacheKey(query);
     const running = this.active.get(key);
     if (running) return running;
     if (this.closed || this.failed)
@@ -789,7 +756,6 @@ export class ViewService {
         this.worker.postMessage({
           id,
           query,
-          basis,
           sync,
           refresh,
           queuedAt: performance.timeOrigin + performance.now(),
@@ -813,7 +779,6 @@ export class ViewService {
   private saveColdResult(
     key: string,
     query: ViewQuery,
-    basis: UsdBasis,
     value: LedgerView,
     sync?: SyncStatus,
   ): CacheEntry {
@@ -830,7 +795,6 @@ export class ViewService {
     const entry: CacheEntry = {
       key,
       query,
-      basis,
       value,
       lastUsed: this.now(),
       refreshing: false,
@@ -880,7 +844,7 @@ export class ViewService {
       return Promise.resolve();
     }
     entry.refreshing = true;
-    const task = this.dispatch(entry.query, entry.basis, sync, true)
+    const task = this.dispatch(entry.query, sync, true)
       .then((result) => {
         if (this.closed || this.cache.get(entry.key) !== entry) return;
         entry.value = result;

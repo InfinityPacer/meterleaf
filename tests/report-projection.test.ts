@@ -41,7 +41,6 @@ function fact(id: string, input = 10): UsageFact {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }

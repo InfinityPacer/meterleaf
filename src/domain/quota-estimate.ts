@@ -7,7 +7,6 @@ export interface QuotaEstimateObservation {
 
 export interface QuotaEstimateAmounts {
   usd: string | null;
-  credits: string | null;
 }
 
 /** 金额必须累计自同一窗口起点并截止到给定采样时刻，缺价保留 null。 */
@@ -22,10 +21,9 @@ export interface QuotaSegmentEstimate extends QuotaEstimateAmounts {
   /** 当前单调段的百分比跨度，不表示独立样本数量或统计置信度。 */
   deltaPercent: number | null;
   reason: "eligible" | "insufficient-data" | "unpriced";
-  units: Record<
-    "usd" | "credits",
-    { reason: UnitEstimateReason; positivePairCount: number }
-  >;
+  units: {
+    usd: { reason: UnitEstimateReason; positivePairCount: number };
+  };
 }
 
 const maxObservations = 32;
@@ -210,8 +208,8 @@ export function roughQuotaEstimate(
     }
     return latestCharges;
   };
-  const roughUnit = (unit: "usd" | "credits") => {
-    const amounts = monotonicAmounts(charges.map((charge) => charge[unit]));
+  const roughUsd = () => {
+    const amounts = monotonicAmounts(charges.map((charge) => charge.usd));
     if (amounts === null) return null;
     let numerator = new Decimal(0);
     let denominator = new Decimal(0);
@@ -231,7 +229,7 @@ export function roughQuotaEstimate(
     // 正常已有估值的平台仍固定首次点，避免每次推送都改变估值。
     if (!numerator.gt(0)) {
       if (canReadLatest && latest.percent >= minimumObservedPercent) {
-        const latestAmount = readLatestCharges()[unit];
+        const latestAmount = readLatestCharges().usd;
         if (latestAmount !== null) {
           const value = new Decimal(latestAmount);
           if (value.isFinite() && value.gt(0))
@@ -249,7 +247,7 @@ export function roughQuotaEstimate(
       hasLaterPlateauSample &&
       Number.isInteger(latest!.percent)
     ) {
-      const latestAmount = readLatestCharges()[unit];
+      const latestAmount = readLatestCharges().usd;
       if (latestAmount !== null) {
         const value = new Decimal(latestAmount);
         if (value.isFinite()) {
@@ -269,7 +267,7 @@ export function roughQuotaEstimate(
     }
     return estimate.toString();
   };
-  return { usd: roughUnit("usd"), credits: roughUnit("credits") };
+  return { usd: roughUsd() };
 }
 
 /**
@@ -310,26 +308,17 @@ export function estimateQuotaSegments(
     charges.map((charge) => charge.usd),
     pairs,
   );
-  const credits = estimateUnit(
-    charges.map((charge) => charge.credits),
-    pairs,
-  );
   return {
     usd: usd.amount,
-    credits: credits.amount,
     deltaPercent,
     reason:
-      usd.reason === "eligible" || credits.reason === "eligible"
+      usd.reason === "eligible"
         ? "eligible"
         : pairs.length < minPositivePairs
           ? "insufficient-data"
           : "unpriced",
     units: {
       usd: { reason: usd.reason, positivePairCount: usd.positivePairCount },
-      credits: {
-        reason: credits.reason,
-        positivePairCount: credits.positivePairCount,
-      },
     },
   };
 }

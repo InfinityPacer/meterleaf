@@ -29,7 +29,6 @@ function imageFact(): UsageFact {
     gatewayCost: "99",
     gatewayBilled: "42",
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -38,9 +37,7 @@ test("image and text sub-buckets are independently priced without double countin
   const fact = imageFact();
   const before = structuredClone(fact);
   const valued = valueUsage(fact, book);
-  expect(valued.apiUsd.amount).toBe("0.010725");
-  expect(valued.subscriptionUsd.amount).toBe("0.010725");
-  expect(valued.credits.amount).toBeNull();
+  expect(valued.usd.amount).toBe("0.010725");
   expect(fact).toEqual(before);
 });
 
@@ -55,9 +52,7 @@ test("aggregate cache pricing preserves cached-only image requests without inven
   };
   const before = structuredClone(fact);
   const valued = valueUsage(fact, book);
-  expect(valued.apiUsd.amount).toBe("0.00475");
-  expect(valued.subscriptionUsd.amount).toBe("0.00475");
-  expect(valued.credits.amount).toBeNull();
+  expect(valued.usd.amount).toBe("0.00475");
   expect(fact).toEqual(before);
 });
 
@@ -95,9 +90,7 @@ test("Image 2.5 variants and snapshots share Image 2 rates without adding generi
     "gpt-image-2.5-flare-2026-09-08",
   ]) {
     const result = valueUsage({ ...imageFact(), model }, book);
-    expect(result.apiUsd.amount).toBe("0.010725");
-    expect(result.subscriptionUsd.amount).toBe("0.010725");
-    expect(result.credits.amount).toBeNull();
+    expect(result.usd.amount).toBe("0.010725");
     const textOutput = imageFact();
     textOutput.model = model;
     textOutput.tokens.output! += 1;
@@ -191,7 +184,6 @@ test("price revision revalues legacy image facts without replacing facts or sync
       )!;
       expect(row.fact).toEqual(expected);
       expect(row.valuation.usd.amount).toBe(usd);
-      expect(row.valuation.credits.amount).toBeNull();
       const stored = store.db
         .query<{ payload: string }, [string]>(
           "SELECT payload FROM usage_facts WHERE external_id=?",

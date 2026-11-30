@@ -46,11 +46,7 @@ const activeStandardByModel = new Map<
   { input: string; cacheRead: string | null; output: string | null }
 >();
 for (const rule of book.rules) {
-  if (
-    rule.currency !== "usd" ||
-    rule.usdBasis !== "subscription" ||
-    rule.tier !== "standard"
-  ) {
+  if (rule.currency !== "usd" || rule.tier !== "standard") {
     continue;
   }
   const from = Date.parse(rule.effectiveFrom);

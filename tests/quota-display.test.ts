@@ -26,7 +26,6 @@ type QuotaEstimate = NonNullable<AccountWindow["estimate"]>;
 function quotaEstimate(overrides: Partial<QuotaEstimate> = {}): QuotaEstimate {
   return {
     usd: "1481.58",
-    credits: "37039.57",
     deltaPercent: null,
     reason: "eligible",
     ...overrides,
@@ -58,11 +57,10 @@ test("old sample keeps concise usage without claiming synchronization failure", 
   );
 });
 
-test("formats an eligible estimate in the requested unit", () => {
+test("formats an eligible estimate in USD", () => {
   const quota = { ...window, estimate: quotaEstimate() };
 
   expect(estimateAmount(quota, "usd", now)).toBe("$1,481.58");
-  expect(estimateAmount(quota, "credits", now)).toBe("37,039.6");
 });
 
 test("rough, historical and blended estimates display plain amounts without a prefix", () => {
@@ -70,24 +68,20 @@ test("rough, historical and blended estimates display plain amounts without a pr
     const quota = {
       ...window,
       estimate: quotaEstimate({
-        methods: { usd: method, credits: "segments" },
+        methods: { usd: method },
       }),
     };
     expect(estimateAmount(quota, "usd", now)).toBe("$1,481.58");
-    expect(estimateAmount(quota, "credits", now)).toBe("37,039.6");
   }
   const missing = {
     ...window,
     estimate: quotaEstimate({
       usd: null,
-      methods: { usd: "rough", credits: "previous-period" },
+      methods: { usd: "rough" },
     }),
   };
   expect(estimateAmount(missing, "usd", now)).toBe("N/A");
-  expect(estimateAmount(missing, "credits", now)).toBe("37,039.6");
-  expect(estimateAmount({ ...missing, resetsAt: now }, "credits", now)).toBe(
-    "N/A",
-  );
+  expect(estimateAmount({ ...missing, resetsAt: now }, "usd", now)).toBe("N/A");
 });
 
 test("missing, ineligible, and expired estimates display N/A", () => {
