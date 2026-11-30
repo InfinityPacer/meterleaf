@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useMemo } from "react";
 import { Menu as ActionMenu } from "@base-ui/react/menu";
 import { preferenceSchemas, usePreference } from "../lib/preferences";
 import {
@@ -108,6 +108,15 @@ function emptyPerformance(): ReportPerformance {
 
 function rowPerformance(row: Row): ReportPerformance {
   return row.performance ?? emptyPerformance();
+}
+
+function hasPerformanceData(row: Row): boolean {
+  const perf = rowPerformance(row);
+  return (
+    performanceAvgFirstTokenMs(perf) !== null ||
+    performanceAvgDurationMs(perf) !== null ||
+    performanceTps(perf) !== null
+  );
 }
 
 function performanceSamplesText(perf: ReportPerformance, requests: number) {
@@ -302,9 +311,17 @@ export function ReportTable({
     sorting[0] && allowedSortIds.has(sorting[0].id)
       ? sorting
       : [{ id: "key", desc: false }];
+  const visibleData = useMemo(
+    () => (mode === "performance" ? data.filter(hasPerformanceData) : data),
+    [data, mode],
+  );
+  const visibleCount =
+    mode === "performance"
+      ? visibleData.reduce((total, row) => total + row.requests, 0)
+      : count;
   const table = useTable({
     features,
-    data,
+    data: visibleData,
     columns,
     state: { sorting: effectiveSorting },
     onSortingChange: setSorting,
@@ -312,7 +329,7 @@ export function ReportTable({
   });
   useEffect(() => {
     table.setPageIndex(0);
-  }, [data, mode]);
+  }, [visibleData, mode]);
   const activeSorting = effectiveSorting[0] ?? { id: "key", desc: false };
   const mobileReportHeaders =
     mode === "performance"
@@ -336,7 +353,7 @@ export function ReportTable({
       <div className="section-heading report-heading">
         <div>
           <h2>分组汇总</h2>
-          <span className="muted">{count.toLocaleString()} 次请求</span>
+          <span className="muted">{visibleCount.toLocaleString()} 次请求</span>
         </div>
         <div className="mobile-data-controls mobile-report-controls">
           <ActionMenu.Root>
@@ -440,344 +457,361 @@ export function ReportTable({
       {dimension === "week" && (
         <p className="muted report-period">周一起始，首尾周按所选范围统计</p>
       )}
-      {mode === "performance" && data.length > 0 && (
+      {mode === "performance" && visibleData.length > 0 && (
         <Suspense fallback={<div className="performance-chart-wrap" />}>
           <PerformanceChart
-            data={data}
+            data={visibleData}
             dimension={dimension}
             accounts={accounts}
           />
         </Suspense>
       )}
-      <div
-        className="table-scroll report-table-scroll"
-        role="region"
-        aria-label="汇总表格"
-        tabIndex={0}
-      >
-        <table aria-label="汇总结果">
-          <thead>
-            {table.getHeaderGroups().map((group) => (
-              <tr key={group.id}>
-                {group.headers.map((header) => (
-                  <th
-                    key={header.id}
-                    className={header.id === "key" ? "" : "numeric"}
-                    aria-sort={
-                      header.column.getIsSorted() === "asc"
-                        ? "ascending"
-                        : header.column.getIsSorted() === "desc"
-                          ? "descending"
-                          : "none"
-                    }
-                  >
-                    <button onClick={header.column.getToggleSortingHandler()}>
-                      {flexRender(
-                        header.column.columnDef.header,
-                        header.getContext(),
-                      )}
-                      {header.column.getIsSorted() === "asc" ? (
-                        <ArrowUp size={12} />
-                      ) : header.column.getIsSorted() === "desc" ? (
-                        <ArrowDown size={12} />
-                      ) : (
-                        <ArrowUpDown size={11} className="sort-idle" />
-                      )}
-                    </button>
-                  </th>
-                ))}
-              </tr>
-            ))}
-          </thead>
-          <tbody>
-            {table.getRowModel().rows.map((row) => (
-              <tr key={row.id}>
-                {row.getAllCells().map((cell) => (
-                  <td
-                    key={cell.id}
-                    className={cell.column.id === "key" ? "" : "numeric"}
-                  >
-                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-          {data.length > 1 && (
-            <tfoot>
-              <tr>
-                {(() => {
-                  const totals = totalRow(data);
-                  const cells: Record<string, string | null> = {
-                    key: "合计",
-                    tokens: compact(totals.tokens),
-                    input: compact(totals.input),
-                    cacheRead: compact(totals.cacheRead),
-                    cacheWrite: compact(totals.cacheWrite),
-                    output: compact(totals.output),
-                    cacheRate: formatPercent(cacheHitRate(totals)),
-                    requests: totals.requests.toLocaleString(),
-                    usd: amount(totals.usd, "usd"),
-                    perfSamples: performanceSamplesText(
-                      totals.performance,
-                      totals.requests,
-                    ),
-                    avgFirstTokenMs: formatLatencyMs(
-                      performanceAvgFirstTokenMs(totals.performance),
-                    ),
-                    avgDurationMs: formatLatencyMs(
-                      performanceAvgDurationMs(totals.performance),
-                    ),
-                    tps: formatTps(performanceTps(totals.performance)),
-                  };
-                  return table.getAllLeafColumns().map((column) =>
-                    column.id === "key" ? (
-                      <th key={column.id} scope="row">
-                        {cells.key}
-                      </th>
-                    ) : (
-                      <td key={column.id} className="numeric">
-                        {cells[column.id]}
-                      </td>
-                    ),
-                  );
-                })()}
-              </tr>
-            </tfoot>
-          )}
-        </table>
-      </div>
-      <div
-        className="mobile-report-list"
-        role="region"
-        aria-label="汇总列表"
-        tabIndex={0}
-      >
-        <div className="mobile-report-columns">
-          {mobileReportHeaders.map((header) => {
-            const column = table.getColumn(header.id);
-            if (!column) return null;
-            const direction = column.getIsSorted();
-            const directionLabel =
-              direction === "asc"
-                ? "升序"
-                : direction === "desc"
-                  ? "降序"
-                  : "未排序";
-            return (
-              <button
-                key={header.id}
-                type="button"
-                data-sort-direction={direction || "none"}
-                aria-label={`按${header.label}排序，当前${directionLabel}`}
-                onClick={column.getToggleSortingHandler()}
-              >
-                <span>{header.label}</span>
-                {direction === "asc" ? (
-                  <ArrowUp size={12} aria-hidden="true" />
-                ) : direction === "desc" ? (
-                  <ArrowDown size={12} aria-hidden="true" />
-                ) : (
-                  <ArrowUpDown size={12} aria-hidden="true" />
-                )}
-              </button>
-            );
-          })}
-        </div>
-        {table.getRowModel().rows.map((row) => {
-          const item = row.original;
-          const keyLabel = reportRowLabel(item.key, dimension, accounts);
-          const perf = rowPerformance(item);
-          return (
-            <details key={item.key} className="mobile-report-item">
-              <summary>
-                <span className="mobile-report-key">
-                  {dimension === "model" && (
-                    <i
-                      style={{ background: modelColor(item.key) }}
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span>{keyLabel}</span>
-                </span>
-                {mode === "performance" ? (
-                  <>
-                    <span>
-                      <span className="sr-only">有效样本 </span>
-                      {perf.durationKnown > 0
-                        ? perf.durationKnown.toLocaleString()
-                        : "N/A"}
-                    </span>
-                    <span>
-                      <span className="sr-only">平均首字延迟 </span>
-                      {formatLatencyMs(performanceAvgFirstTokenMs(perf))}
-                    </span>
-                    <span className="mobile-report-usd">
-                      <span className="sr-only">生成速度 </span>
-                      <strong>{formatTps(performanceTps(perf))}</strong>
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span>
-                      <span className="sr-only">请求数 </span>
-                      {item.requests.toLocaleString()}
-                    </span>
-                    <span>
-                      <span className="sr-only">Tokens </span>
-                      {compact(item.tokens)}
-                    </span>
-                    <span className="mobile-report-usd">
-                      <span className="sr-only">费用 </span>
-                      <strong>{amount(numericAmount(item.usd), "usd")}</strong>
-                    </span>
-                  </>
-                )}
-              </summary>
-              <dl className="mobile-report-details">
-                <div>
-                  <dt>分组</dt>
-                  <dd>{keyLabel}</dd>
-                </div>
-                {mode === "performance" ? (
-                  <>
-                    <div>
-                      <dt>请求数</dt>
-                      <dd>{item.requests.toLocaleString()}</dd>
-                    </div>
-                    <div>
-                      <dt>有效样本</dt>
-                      <dd>{performanceSamplesText(perf, item.requests)}</dd>
-                    </div>
-                    <div>
-                      <dt>平均首字延迟</dt>
-                      <dd>
-                        {formatLatencyMs(performanceAvgFirstTokenMs(perf))}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>平均总耗时</dt>
-                      <dd>{formatLatencyMs(performanceAvgDurationMs(perf))}</dd>
-                    </div>
-                    <div>
-                      <dt>生成速度</dt>
-                      <dd>
-                        <strong>{formatTps(performanceTps(perf))}</strong>
-                      </dd>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div>
-                      <dt>总 Tokens</dt>
-                      <dd>{compact(item.tokens)}</dd>
-                    </div>
-                    <div>
-                      <dt>输入</dt>
-                      <dd>{compact(item.input)}</dd>
-                    </div>
-                    <div>
-                      <dt>缓存读取</dt>
-                      <dd className="cache-text">{compact(item.cacheRead)}</dd>
-                    </div>
-                    <div>
-                      <dt>缓存写入</dt>
-                      <dd>{compact(item.cacheWrite)}</dd>
-                    </div>
-                    <div>
-                      <dt>输出</dt>
-                      <dd>{compact(item.output)}</dd>
-                    </div>
-                    <div>
-                      <dt>缓存命中率</dt>
-                      <dd>{formatPercent(cacheHitRate(item))}</dd>
-                    </div>
-                    <div>
-                      <dt>请求数</dt>
-                      <dd>{item.requests.toLocaleString()}</dd>
-                    </div>
-                    <div>
-                      <dt>费用</dt>
-                      <dd>
-                        <strong>
-                          {amount(numericAmount(item.usd), "usd")}
-                        </strong>
-                      </dd>
-                    </div>
-                  </>
-                )}
-              </dl>
-            </details>
-          );
-        })}
-        {data.length > 1 &&
-          (() => {
-            const totals = totalRow(data);
-            return (
-              <div className="mobile-report-total">
-                <span>合计</span>
-                {mode === "performance" ? (
-                  <>
-                    <span>
-                      {totals.performance.durationKnown > 0
-                        ? totals.performance.durationKnown.toLocaleString()
-                        : "N/A"}
-                    </span>
-                    <span>
-                      {formatLatencyMs(
-                        performanceAvgFirstTokenMs(totals.performance),
-                      )}
-                    </span>
-                    <span className="mobile-report-usd">
-                      <strong>
-                        {formatTps(performanceTps(totals.performance))}
-                      </strong>
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span>{totals.requests.toLocaleString()}</span>
-                    <span>{compact(totals.tokens)}</span>
-                    <span className="mobile-report-usd">
-                      <strong>{amount(totals.usd, "usd")}</strong>
-                    </span>
-                  </>
-                )}
-              </div>
-            );
-          })()}
-      </div>
-      {!data.length ? (
+      {!visibleData.length ? (
         <div className="empty-state">
-          <h3>没有可汇总的用量</h3>
+          <h3>
+            {mode === "performance"
+              ? "没有可汇总的响应性能数据"
+              : "没有可汇总的用量"}
+          </h3>
         </div>
       ) : (
-        <div className="pagination">
-          <span>
-            第 {table.state.pagination.pageIndex + 1} / {table.getPageCount()}{" "}
-            页
-          </span>
-          <div>
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label="上一页"
-              disabled={!table.getCanPreviousPage()}
-              onClick={() => table.previousPage()}
-            >
-              <ChevronLeft size={15} />
-            </Button>
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label="下一页"
-              disabled={!table.getCanNextPage()}
-              onClick={() => table.nextPage()}
-            >
-              <ChevronRight size={15} />
-            </Button>
+        <>
+          <div
+            className="table-scroll report-table-scroll"
+            role="region"
+            aria-label="汇总表格"
+            tabIndex={0}
+          >
+            <table aria-label="汇总结果">
+              <thead>
+                {table.getHeaderGroups().map((group) => (
+                  <tr key={group.id}>
+                    {group.headers.map((header) => (
+                      <th
+                        key={header.id}
+                        className={header.id === "key" ? "" : "numeric"}
+                        aria-sort={
+                          header.column.getIsSorted() === "asc"
+                            ? "ascending"
+                            : header.column.getIsSorted() === "desc"
+                              ? "descending"
+                              : "none"
+                        }
+                      >
+                        <button
+                          onClick={header.column.getToggleSortingHandler()}
+                        >
+                          {flexRender(
+                            header.column.columnDef.header,
+                            header.getContext(),
+                          )}
+                          {header.column.getIsSorted() === "asc" ? (
+                            <ArrowUp size={12} />
+                          ) : header.column.getIsSorted() === "desc" ? (
+                            <ArrowDown size={12} />
+                          ) : (
+                            <ArrowUpDown size={11} className="sort-idle" />
+                          )}
+                        </button>
+                      </th>
+                    ))}
+                  </tr>
+                ))}
+              </thead>
+              <tbody>
+                {table.getRowModel().rows.map((row) => (
+                  <tr key={row.id}>
+                    {row.getAllCells().map((cell) => (
+                      <td
+                        key={cell.id}
+                        className={cell.column.id === "key" ? "" : "numeric"}
+                      >
+                        {flexRender(
+                          cell.column.columnDef.cell,
+                          cell.getContext(),
+                        )}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+              {visibleData.length > 1 && (
+                <tfoot>
+                  <tr>
+                    {(() => {
+                      const totals = totalRow(visibleData);
+                      const cells: Record<string, string | null> = {
+                        key: "合计",
+                        tokens: compact(totals.tokens),
+                        input: compact(totals.input),
+                        cacheRead: compact(totals.cacheRead),
+                        cacheWrite: compact(totals.cacheWrite),
+                        output: compact(totals.output),
+                        cacheRate: formatPercent(cacheHitRate(totals)),
+                        requests: totals.requests.toLocaleString(),
+                        usd: amount(totals.usd, "usd"),
+                        perfSamples: performanceSamplesText(
+                          totals.performance,
+                          totals.requests,
+                        ),
+                        avgFirstTokenMs: formatLatencyMs(
+                          performanceAvgFirstTokenMs(totals.performance),
+                        ),
+                        avgDurationMs: formatLatencyMs(
+                          performanceAvgDurationMs(totals.performance),
+                        ),
+                        tps: formatTps(performanceTps(totals.performance)),
+                      };
+                      return table.getAllLeafColumns().map((column) =>
+                        column.id === "key" ? (
+                          <th key={column.id} scope="row">
+                            {cells.key}
+                          </th>
+                        ) : (
+                          <td key={column.id} className="numeric">
+                            {cells[column.id]}
+                          </td>
+                        ),
+                      );
+                    })()}
+                  </tr>
+                </tfoot>
+              )}
+            </table>
           </div>
-        </div>
+          <div
+            className="mobile-report-list"
+            role="region"
+            aria-label="汇总列表"
+            tabIndex={0}
+          >
+            <div className="mobile-report-columns">
+              {mobileReportHeaders.map((header) => {
+                const column = table.getColumn(header.id);
+                if (!column) return null;
+                const direction = column.getIsSorted();
+                const directionLabel =
+                  direction === "asc"
+                    ? "升序"
+                    : direction === "desc"
+                      ? "降序"
+                      : "未排序";
+                return (
+                  <button
+                    key={header.id}
+                    type="button"
+                    data-sort-direction={direction || "none"}
+                    aria-label={`按${header.label}排序，当前${directionLabel}`}
+                    onClick={column.getToggleSortingHandler()}
+                  >
+                    <span>{header.label}</span>
+                    {direction === "asc" ? (
+                      <ArrowUp size={12} aria-hidden="true" />
+                    ) : direction === "desc" ? (
+                      <ArrowDown size={12} aria-hidden="true" />
+                    ) : (
+                      <ArrowUpDown size={12} aria-hidden="true" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {table.getRowModel().rows.map((row) => {
+              const item = row.original;
+              const keyLabel = reportRowLabel(item.key, dimension, accounts);
+              const perf = rowPerformance(item);
+              return (
+                <details key={item.key} className="mobile-report-item">
+                  <summary>
+                    <span className="mobile-report-key">
+                      {dimension === "model" && (
+                        <i
+                          style={{ background: modelColor(item.key) }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{keyLabel}</span>
+                    </span>
+                    {mode === "performance" ? (
+                      <>
+                        <span>
+                          <span className="sr-only">有效样本 </span>
+                          {perf.durationKnown > 0
+                            ? perf.durationKnown.toLocaleString()
+                            : "N/A"}
+                        </span>
+                        <span>
+                          <span className="sr-only">平均首字延迟 </span>
+                          {formatLatencyMs(performanceAvgFirstTokenMs(perf))}
+                        </span>
+                        <span className="mobile-report-usd">
+                          <span className="sr-only">生成速度 </span>
+                          <strong>{formatTps(performanceTps(perf))}</strong>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>
+                          <span className="sr-only">请求数 </span>
+                          {item.requests.toLocaleString()}
+                        </span>
+                        <span>
+                          <span className="sr-only">Tokens </span>
+                          {compact(item.tokens)}
+                        </span>
+                        <span className="mobile-report-usd">
+                          <span className="sr-only">费用 </span>
+                          <strong>
+                            {amount(numericAmount(item.usd), "usd")}
+                          </strong>
+                        </span>
+                      </>
+                    )}
+                  </summary>
+                  <dl className="mobile-report-details">
+                    <div>
+                      <dt>分组</dt>
+                      <dd>{keyLabel}</dd>
+                    </div>
+                    {mode === "performance" ? (
+                      <>
+                        <div>
+                          <dt>请求数</dt>
+                          <dd>{item.requests.toLocaleString()}</dd>
+                        </div>
+                        <div>
+                          <dt>有效样本</dt>
+                          <dd>{performanceSamplesText(perf, item.requests)}</dd>
+                        </div>
+                        <div>
+                          <dt>平均首字延迟</dt>
+                          <dd>
+                            {formatLatencyMs(performanceAvgFirstTokenMs(perf))}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>平均总耗时</dt>
+                          <dd>
+                            {formatLatencyMs(performanceAvgDurationMs(perf))}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>生成速度</dt>
+                          <dd>
+                            <strong>{formatTps(performanceTps(perf))}</strong>
+                          </dd>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div>
+                          <dt>总 Tokens</dt>
+                          <dd>{compact(item.tokens)}</dd>
+                        </div>
+                        <div>
+                          <dt>输入</dt>
+                          <dd>{compact(item.input)}</dd>
+                        </div>
+                        <div>
+                          <dt>缓存读取</dt>
+                          <dd className="cache-text">
+                            {compact(item.cacheRead)}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>缓存写入</dt>
+                          <dd>{compact(item.cacheWrite)}</dd>
+                        </div>
+                        <div>
+                          <dt>输出</dt>
+                          <dd>{compact(item.output)}</dd>
+                        </div>
+                        <div>
+                          <dt>缓存命中率</dt>
+                          <dd>{formatPercent(cacheHitRate(item))}</dd>
+                        </div>
+                        <div>
+                          <dt>请求数</dt>
+                          <dd>{item.requests.toLocaleString()}</dd>
+                        </div>
+                        <div>
+                          <dt>费用</dt>
+                          <dd>
+                            <strong>
+                              {amount(numericAmount(item.usd), "usd")}
+                            </strong>
+                          </dd>
+                        </div>
+                      </>
+                    )}
+                  </dl>
+                </details>
+              );
+            })}
+            {visibleData.length > 1 &&
+              (() => {
+                const totals = totalRow(visibleData);
+                return (
+                  <div className="mobile-report-total">
+                    <span>合计</span>
+                    {mode === "performance" ? (
+                      <>
+                        <span>
+                          {totals.performance.durationKnown > 0
+                            ? totals.performance.durationKnown.toLocaleString()
+                            : "N/A"}
+                        </span>
+                        <span>
+                          {formatLatencyMs(
+                            performanceAvgFirstTokenMs(totals.performance),
+                          )}
+                        </span>
+                        <span className="mobile-report-usd">
+                          <strong>
+                            {formatTps(performanceTps(totals.performance))}
+                          </strong>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{totals.requests.toLocaleString()}</span>
+                        <span>{compact(totals.tokens)}</span>
+                        <span className="mobile-report-usd">
+                          <strong>{amount(totals.usd, "usd")}</strong>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+          </div>
+          <div className="pagination">
+            <span>
+              第 {table.state.pagination.pageIndex + 1} / {table.getPageCount()}{" "}
+              页
+            </span>
+            <div>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label="上一页"
+                disabled={!table.getCanPreviousPage()}
+                onClick={() => table.previousPage()}
+              >
+                <ChevronLeft size={15} />
+              </Button>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label="下一页"
+                disabled={!table.getCanNextPage()}
+                onClick={() => table.nextPage()}
+              >
+                <ChevronRight size={15} />
+              </Button>
+            </div>
+          </div>
+        </>
       )}
     </section>
   );
