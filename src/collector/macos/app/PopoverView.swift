@@ -165,7 +165,7 @@ struct PopoverView: View {
           .padding(.horizontal, 12)
           .padding(.vertical, 6)
       } else {
-        ScrollView(.vertical, showsIndicators: true) {
+        ScrollView(.vertical, showsIndicators: false) {
           LazyVStack(spacing: 8) {
             if store.isEditingOrder {
               HStack(spacing: 6) {
@@ -235,6 +235,7 @@ struct PopoverView: View {
           .padding(.top, 2)
           .padding(.bottom, 12)
         }
+        .scrollIndicators(.hidden)
         .frame(maxHeight: 468)
       }
     }
