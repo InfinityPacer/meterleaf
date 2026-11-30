@@ -66,11 +66,15 @@ final class AppStore {
   var recentLogs: [(line: String, isError: Bool)] = []
   var clockNow: Date = Date()
 
-  // 跨端统一排序与分组（从服务端 quota-summary 同步，编辑时先本地乐观更新再提交服务端）
+  // 跨端统一排序与分组（从服务端 quota-summary 同步，编辑时先本地乐观更新再串行合并提交服务端）
   var accountOrder: [String] = []
   var accountGrouping: Bool = false
   var isEditingOrder: Bool = false
   var savingAccountDisplay: Bool = false
+  private var pendingDisplayOrder: [String]? = nil
+  private var pendingDisplayGrouping: Bool? = nil
+  private var displaySaveTask: Task<Void, Never>? = nil
+  private var displayPreEditSnapshot: (order: [String], grouping: Bool)? = nil
 
   // 界面状态与偏好
   var selectedTab: SettingsTab = .general
@@ -423,29 +427,73 @@ final class AppStore {
   }
 
   private func commitAccountDisplay(order: [String]?, grouping: Bool?) {
-    if let order { self.accountOrder = order }
-    if let grouping { self.accountGrouping = grouping }
+    if displaySaveTask == nil {
+      displayPreEditSnapshot = (accountOrder, accountGrouping)
+    }
+    if let order {
+      self.accountOrder = order
+      self.pendingDisplayOrder = order
+    }
+    if let grouping {
+      self.accountGrouping = grouping
+      self.pendingDisplayGrouping = grouping
+    }
     onPopoverLayoutChanged?()
     savingAccountDisplay = true
 
-    var args = ["account-display", "--json"]
-    if let order,
-       let data = try? JSONSerialization.data(withJSONObject: order),
-       let text = String(data: data, encoding: .utf8) {
-      args.append(contentsOf: ["--order", text])
-    }
-    if let grouping {
-      args.append(contentsOf: ["--grouping", grouping ? "true" : "false"])
-    }
-    Task {
-      let output = await bridge.runCLI(args, timeoutSeconds: 15)
-      savingAccountDisplay = false
-      if let data = output.stdout.data(using: .utf8),
-         let decoded = try? JSONDecoder().decode(AccountDisplaySyncResult.self, from: data),
-         decoded.ok {
-        if let serverOrder = decoded.order { self.accountOrder = serverOrder }
-        if let serverGrouping = decoded.grouping { self.accountGrouping = serverGrouping }
+    guard displaySaveTask == nil else { return }
+    displaySaveTask = Task { [weak self] in
+      guard let self else { return }
+      while self.pendingDisplayOrder != nil || self.pendingDisplayGrouping != nil {
+        let nextOrder = self.pendingDisplayOrder
+        let nextGrouping = self.pendingDisplayGrouping
+        self.pendingDisplayOrder = nil
+        self.pendingDisplayGrouping = nil
+
+        var args = ["account-display", "--json"]
+        if let nextOrder,
+           let data = try? JSONSerialization.data(withJSONObject: nextOrder),
+           let text = String(data: data, encoding: .utf8) {
+          args.append(contentsOf: ["--order", text])
+        }
+        if let nextGrouping {
+          args.append(contentsOf: ["--grouping", nextGrouping ? "true" : "false"])
+        }
+
+        let output = await self.bridge.runCLI(args, timeoutSeconds: 15)
+        let decoded: AccountDisplaySyncResult? = output.stdout
+          .data(using: .utf8)
+          .flatMap { try? JSONDecoder().decode(AccountDisplaySyncResult.self, from: $0) }
+        let succeeded = output.exitCode == 0 && (decoded?.ok == true)
+
+        if succeeded {
+          if self.pendingDisplayOrder == nil, let serverOrder = decoded?.order {
+            self.accountOrder = serverOrder
+          }
+          if self.pendingDisplayGrouping == nil, let serverGrouping = decoded?.grouping {
+            self.accountGrouping = serverGrouping
+          }
+          // 用服务端已确认落盘的值推进回滚基线，不把尚未落盘的新草稿当作已提交值。
+          let committedOrder = decoded?.order ?? self.displayPreEditSnapshot?.order ?? self.accountOrder
+          let committedGrouping = decoded?.grouping ?? self.displayPreEditSnapshot?.grouping ?? self.accountGrouping
+          self.displayPreEditSnapshot = (committedOrder, committedGrouping)
+        } else if self.pendingDisplayOrder == nil && self.pendingDisplayGrouping == nil {
+          if let snapshot = self.displayPreEditSnapshot {
+            self.accountOrder = snapshot.order
+            self.accountGrouping = snapshot.grouping
+          }
+          let detail = decoded?.error
+            ?? (output.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              ? "退出码 \(output.exitCode)"
+              : output.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+          let message = "偏好保存失败（\(detail)）"
+          self.syncFeedback = .failed(message)
+          self.saveBannerMessage = (.error, message)
+        }
       }
+      self.savingAccountDisplay = false
+      self.displaySaveTask = nil
+      self.displayPreEditSnapshot = nil
       self.loadLocalFiles()
     }
   }

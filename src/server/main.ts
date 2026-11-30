@@ -206,7 +206,7 @@ async function main() {
             invalidateQuotaSummary();
             return result;
           },
-          grouping: () => store.accountGrouping(),
+          grouping: () => store.accountGroupingPreference(),
           setGrouping: (grouping) => {
             const result = store.setAccountGrouping(grouping);
             invalidateQuotaSummary();

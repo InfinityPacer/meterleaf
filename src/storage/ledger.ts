@@ -890,6 +890,7 @@ export class LedgerStore {
 
   setAccountOrder(order: readonly string[]): string[] {
     return this.db.transaction(() => {
+      const previous = this.accountOrder();
       const seen = new Set<string>();
       const cleaned: string[] = [];
       for (const raw of order) {
@@ -897,21 +898,35 @@ export class LedgerStore {
         if (!id || seen.has(id)) continue;
         seen.add(id);
         cleaned.push(id);
-        if (cleaned.length >= 500) break;
       }
-      this.setState("local:account-order", cleaned);
+      const changed =
+        cleaned.length !== previous.length ||
+        cleaned.some((item, index) => item !== previous[index]);
+      if (changed) {
+        this.setState("local:account-order", cleaned);
+        this.bumpRevision();
+      }
       return cleaned;
     })();
   }
 
+  /** 跨端同步的「按平台分组展示」原始偏好；未显式设置时返回 null，便于网页升级后迁移本机旧偏好。 */
+  accountGroupingPreference(): boolean | null {
+    return this.getState<boolean>("local:account-grouping");
+  }
+
   /** 跨端同步的「按平台分组展示」偏好；默认关闭。 */
   accountGrouping(): boolean {
-    return this.getState<boolean>("local:account-grouping") ?? false;
+    return this.accountGroupingPreference() ?? false;
   }
 
   setAccountGrouping(grouping: boolean): boolean {
     return this.db.transaction(() => {
-      this.setState("local:account-grouping", grouping);
+      const previous = this.accountGroupingPreference();
+      if (previous !== grouping) {
+        this.setState("local:account-grouping", grouping);
+        this.bumpRevision();
+      }
       return grouping;
     })();
   }

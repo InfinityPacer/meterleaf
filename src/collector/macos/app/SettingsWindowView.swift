@@ -25,56 +25,53 @@ struct SettingsWindowView: View {
   // MARK: - Floating Translucent Tahoe Sidebar
 
   private var sidebarPane: some View {
-    VStack(spacing: 0) {
-      VStack(alignment: .leading, spacing: 4) {
-        Spacer().frame(height: 28)
+    VStack(alignment: .leading, spacing: 4) {
+      Spacer().frame(height: 36)
 
-        ForEach(SettingsTab.allCases) { tab in
-          sidebarButton(tab)
-        }
+      ForEach(SettingsTab.allCases) { tab in
+        sidebarButton(tab)
+      }
 
-        Spacer()
+      Spacer()
 
-        Divider()
-          .overlay(colors.line)
-          .padding(.vertical, 8)
+      Divider()
+        .overlay(colors.line)
+        .padding(.vertical, 8)
 
-        VStack(alignment: .leading, spacing: 3) {
-          HStack(spacing: 6) {
-            Text("Meterleaf \(store.collectorStatus?.version ?? "")")
-              .font(.system(size: 11))
-              .foregroundStyle(colors.faint)
-              .lineLimit(1)
-            if store.isDevBundle {
-              Text("DEV")
-                .font(.system(size: 9, weight: .bold))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .foregroundStyle(colors.forecastUrgent)
-                .background(colors.warn.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            }
-          }
-          Text("数据目录权限 0700")
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 6) {
+          Text("Meterleaf \(store.collectorStatus?.version ?? "")")
             .font(.system(size: 11))
             .foregroundStyle(colors.faint)
+            .lineLimit(1)
+          if store.isDevBundle {
+            Text("DEV")
+              .font(.system(size: 9, weight: .bold))
+              .padding(.horizontal, 4)
+              .padding(.vertical, 1)
+              .foregroundStyle(colors.forecastUrgent)
+              .background(colors.warn.opacity(0.14))
+              .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+          }
         }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 2)
+        Text("数据目录权限 0700")
+          .font(.system(size: 11))
+          .foregroundStyle(colors.faint)
       }
-      .padding(10)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .stroke(colors.glassBorder, lineWidth: 0.5)
-      )
-      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .padding(.horizontal, 8)
+      .padding(.bottom, 4)
     }
-    .padding(.top, 12)
+    .padding(.horizontal, 12)
+    .padding(.top, 10)
     .padding(.bottom, 12)
-    .padding(.leading, 12)
-    .frame(width: 212)
+    .frame(width: 210)
+    .frame(maxHeight: .infinity)
+    .background(colors.sidebar)
+    .overlay(alignment: .trailing) {
+      Rectangle()
+        .fill(colors.line)
+        .frame(width: 0.5)
+    }
   }
 
   private func sidebarButton(_ tab: SettingsTab) -> some View {

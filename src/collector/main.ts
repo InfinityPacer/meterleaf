@@ -551,50 +551,11 @@ async function runAccountDisplay(
       order?: string[];
       grouping?: boolean;
     };
-    // 立即同步更新本地 quota-summary.json，让菜单栏界面瞬时一致且不等下一轮轮询。
-    const summaryPath = join(paths.dataDir, QUOTA_SUMMARY_FILE);
-    try {
-      const existing = JSON.parse(readFileSync(summaryPath, "utf8")) as {
-        schemaVersion: 1;
-        fetchedAt: string;
-        logins: {
-          claude: { configDir: string; account: string }[];
-          agy: {
-            appDataDir: string;
-            profile: string | null;
-            account: string;
-          }[];
-          codex: { channel: string; account: string }[];
-        };
-        summary: {
-          schemaVersion: 1;
-          asOf: string;
-          order?: string[];
-          grouping?: boolean;
-          accounts: { id: string }[];
-          [k: string]: unknown;
-        };
-      };
-      if (existing?.schemaVersion === 1 && existing.summary?.accounts) {
-        const nextOrder = result.order ?? body.order ?? existing.summary.order;
-        const nextGrouping =
-          result.grouping ?? body.grouping ?? existing.summary.grouping;
-        if (nextOrder) {
-          existing.summary.order = nextOrder;
-          const rank = new Map(nextOrder.map((id, idx) => [id, idx]));
-          existing.summary.accounts.sort(
-            (a, b) =>
-              (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity),
-          );
-        }
-        if (nextGrouping !== undefined) {
-          existing.summary.grouping = nextGrouping;
-        }
-        writeQuotaSummary(summaryPath, existing as never);
-      }
-    } catch {
-      // 本地摘要暂不存在或解析失败不影响服务端保存成功。
-    }
+    // 在与后台同步共用的运行锁保护下同步更新本地 quota-summary.json，避免覆盖并发同步刚写出的新额度。
+    await patchLocalQuotaSummaryDisplay(paths, {
+      order: result.order ?? body.order,
+      grouping: result.grouping ?? body.grouping,
+    });
     return emit({
       ok: true,
       order: result.order ?? body.order,
@@ -605,6 +566,70 @@ async function runAccountDisplay(
       ok: false,
       error: error instanceof Error ? error.message : String(error),
     });
+  }
+}
+
+/** 持同步锁补丁本地 quota-summary.json 的展示顺序与分组；锁被长时间占用时放弃覆盖，留给正在运行的同步写回最新摘要。 */
+export async function patchLocalQuotaSummaryDisplay(
+  paths: Pick<CollectorPaths, "dataDir" | "lockFile">,
+  patch: { order?: string[]; grouping?: boolean },
+  options: { maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<boolean> {
+  const maxAttempts = options.maxAttempts ?? 40;
+  const retryDelayMs = options.retryDelayMs ?? 50;
+  mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
+  let release: (() => void) | null = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    release = acquireLock(paths.lockFile);
+    if (release) break;
+    await Bun.sleep(retryDelayMs);
+  }
+  if (!release) return false;
+  try {
+    const summaryPath = join(paths.dataDir, QUOTA_SUMMARY_FILE);
+    const existing = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+      schemaVersion: 1;
+      fetchedAt: string;
+      logins: {
+        claude: { configDir: string; account: string }[];
+        agy: {
+          appDataDir: string;
+          profile: string | null;
+          account: string;
+        }[];
+        codex: { channel: string; account: string }[];
+      };
+      summary: {
+        schemaVersion: 1;
+        asOf: string;
+        order?: string[];
+        grouping?: boolean;
+        accounts: { id: string }[];
+        [k: string]: unknown;
+      };
+    };
+    if (existing?.schemaVersion === 1 && existing.summary?.accounts) {
+      const nextOrder = patch.order ?? existing.summary.order;
+      const nextGrouping = patch.grouping ?? existing.summary.grouping;
+      if (nextOrder) {
+        existing.summary.order = nextOrder;
+        const rank = new Map(nextOrder.map((id, idx) => [id, idx]));
+        existing.summary.accounts.sort(
+          (a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity),
+        );
+      }
+      if (nextGrouping !== undefined) {
+        existing.summary.grouping = nextGrouping;
+      }
+      writeQuotaSummary(summaryPath, existing as never);
+      return true;
+    }
+    return false;
+  } catch {
+    // 本地摘要暂不存在或解析失败不影响服务端保存成功。
+    return false;
+  } finally {
+    release();
   }
 }
 

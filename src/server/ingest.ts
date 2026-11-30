@@ -170,7 +170,7 @@ export function registerQuotaSummaryRoute(
 
 const collectorAccountDisplayPatchSchema = z
   .object({
-    order: z.array(z.string().min(1).max(512)).max(500).optional(),
+    order: z.array(z.string().min(1).max(4096)).optional(),
     grouping: z.boolean().optional(),
   })
   .strict()

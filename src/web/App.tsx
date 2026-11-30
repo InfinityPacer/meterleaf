@@ -815,20 +815,29 @@ export function App() {
   const [localAccountGrouping, setLocalAccountGrouping] =
     usePreference<boolean>("account-grouping", prefs.accountGrouping, false);
   const [editingAccountOrder, setEditingAccountOrder] = useState(false);
+  const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
+  const [pendingGrouping, setPendingGrouping] = useState<boolean | null>(null);
+  const orderSeqRef = useRef(0);
+  const groupingSeqRef = useRef(0);
   const accountArchive = useAccountArchive();
   const serverDisplayWritable = Boolean(accountArchive.data?.writable);
   const serverOrder = accountArchive.data?.order;
   const serverGrouping = accountArchive.data?.grouping;
-  // 服务端可写且已保存顺序时以服务端为准（跨端统一）；首次升级服务端尚无顺序时，保留并自动迁移本机已有顺序。
+  // 服务端可写且已保存偏好时以服务端为准（跨端统一）；首次升级服务端尚未设置时保留并自动迁移本机已有偏好。
   const accountOrder =
-    serverDisplayWritable && serverOrder && serverOrder.length > 0
+    pendingOrder ??
+    (serverDisplayWritable && serverOrder && serverOrder.length > 0
       ? serverOrder
-      : localAccountOrder;
+      : localAccountOrder);
   const accountGrouping =
-    serverDisplayWritable && serverGrouping !== undefined
+    pendingGrouping ??
+    (serverDisplayWritable &&
+    serverGrouping !== undefined &&
+    serverGrouping !== null
       ? serverGrouping
-      : localAccountGrouping;
+      : localAccountGrouping);
   const migratedLocalOrderRef = useRef(false);
+  const migratedLocalGroupingRef = useRef(false);
   useEffect(() => {
     if (
       !migratedLocalOrderRef.current &&
@@ -846,17 +855,63 @@ export function App() {
     localAccountOrder,
     accountArchive.mutation,
   ]);
-  const setAccountOrder = (next: string[]) => {
-    setLocalAccountOrder(next);
-    if (serverDisplayWritable) {
-      accountArchive.mutation.mutate({ order: next });
+  useEffect(() => {
+    if (
+      !migratedLocalGroupingRef.current &&
+      serverDisplayWritable &&
+      serverGrouping === null &&
+      localAccountGrouping === true
+    ) {
+      migratedLocalGroupingRef.current = true;
+      accountArchive.mutation.mutate({ grouping: true });
     }
+  }, [
+    serverDisplayWritable,
+    serverGrouping,
+    localAccountGrouping,
+    accountArchive.mutation,
+  ]);
+  const setAccountOrder = (next: string[]) => {
+    if (!serverDisplayWritable) {
+      setLocalAccountOrder(next);
+      return;
+    }
+    const seq = ++orderSeqRef.current;
+    setPendingOrder(next);
+    accountArchive.mutation.mutate(
+      { order: next },
+      {
+        onSuccess: (state) => {
+          if (orderSeqRef.current === seq) {
+            setLocalAccountOrder(state.order ?? next);
+          }
+        },
+        onSettled: () => {
+          if (orderSeqRef.current === seq) setPendingOrder(null);
+        },
+      },
+    );
   };
   const setAccountGrouping = (next: boolean) => {
-    setLocalAccountGrouping(next);
-    if (serverDisplayWritable) {
-      accountArchive.mutation.mutate({ grouping: next });
+    if (!serverDisplayWritable) {
+      setLocalAccountGrouping(next);
+      return;
     }
+    const seq = ++groupingSeqRef.current;
+    setPendingGrouping(next);
+    accountArchive.mutation.mutate(
+      { grouping: next },
+      {
+        onSuccess: (state) => {
+          if (groupingSeqRef.current === seq) {
+            setLocalAccountGrouping(state.grouping ?? next);
+          }
+        },
+        onSettled: () => {
+          if (groupingSeqRef.current === seq) setPendingGrouping(null);
+        },
+      },
+    );
   };
   const accountMerge = useAccountMerge();
   const [accountToMerge, setAccountToMerge] = useState<LedgerAccount | null>(

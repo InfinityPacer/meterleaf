@@ -832,7 +832,8 @@ enum MeterleafFormat {
       (effectivePercent(window: window, now: now) != nil || !(window.resetsAt ?? "").isEmpty)
   }
 
-  /// 对齐 quota-display.ts 的 quotaPercentText / quotaLabel（不把 99.6 错四舍五入为 100%）。
+  /// 对齐 quota-display.ts 的 quotaLabel / quotaPercentText：
+  /// 仅 Command Code 取 1 位小数并把 [99.95, 100) 截为 99.9，其余平台按上游原值显示。
   static func percentRawText(percent: Double, platform: String?) -> String {
     if platform == "commandcode" {
       if percent >= 99.95 && percent < 100 { return "99.9" }
@@ -841,16 +842,10 @@ enum MeterleafFormat {
         ? "\(Int(rounded))"
         : formatDecimalOne(rounded)
     }
-    if percent >= 99.5 && percent < 100 {
-      return "99.9"
-    }
     if percent.truncatingRemainder(dividingBy: 1) == 0 {
       return "\(Int(percent))"
     }
-    let rounded = (percent * 10.0).rounded(.toNearestOrAwayFromZero) / 10.0
-    return rounded.truncatingRemainder(dividingBy: 1) == 0
-      ? "\(Int(rounded))"
-      : formatDecimalOne(rounded)
+    return String(percent)
   }
 
   static func percentStatusLabel(window: QuotaSummaryWindow, platform: String?, now: Date = Date()) -> String {

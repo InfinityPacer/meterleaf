@@ -1,4 +1,23 @@
+import AppKit
 import SwiftUI
+
+/// 放在浮窗顶栏与底栏背景中的原生拖拽层，在无边框 NSPanel 内可靠触发系统窗口拖动，
+/// 不拦截前景按钮与卡片点击。
+private struct WindowDragSurface: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSView {
+    DragHandlingView()
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {}
+
+  private final class DragHandlingView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+      window?.performDrag(with: event)
+    }
+  }
+}
 
 struct PopoverView: View {
   @Bindable var store: AppStore
@@ -133,6 +152,7 @@ struct PopoverView: View {
     .padding(.horizontal, 16)
     .padding(.top, 14)
     .padding(.bottom, 11)
+    .background(WindowDragSurface())
   }
 
   private func subMetricsText(today: QuotaSummaryToday?) -> String {
@@ -233,10 +253,23 @@ struct PopoverView: View {
           }
           .padding(.horizontal, 12)
           .padding(.top, 2)
-          .padding(.bottom, 12)
+          .padding(.bottom, 14)
         }
         .scrollIndicators(.hidden)
         .frame(maxHeight: 468)
+        .mask(
+          VStack(spacing: 0) {
+            Color.black
+            if accounts.count > 2 {
+              LinearGradient(
+                colors: [.black, .black.opacity(0.2)],
+                startPoint: .top,
+                endPoint: .bottom
+              )
+              .frame(height: 12)
+            }
+          }
+        )
       }
     }
   }
@@ -406,6 +439,7 @@ struct PopoverView: View {
     .padding(.horizontal, 14)
     .padding(.top, 10)
     .padding(.bottom, 12)
+    .background(WindowDragSurface())
     .background(Color.primary.opacity(0.03))
     .overlay(alignment: .top) {
       Rectangle()

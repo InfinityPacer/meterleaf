@@ -52,10 +52,10 @@ interface AppOptions {
     /** 本地标记为共享的账户列表；不支持的账本不提供。 */
     shared?(): string[];
     setShared?(id: string, shared: boolean): string[];
-    /** 跨端同步的账户展示顺序与平台分组偏好；不支持的账本不提供。 */
+    /** 跨端同步的账户展示顺序与平台分组偏好；不支持的账本不提供。grouping 为 null 表示尚未显式设置。 */
     order?(): string[];
     setOrder?(order: string[]): string[];
-    grouping?(): boolean;
+    grouping?(): boolean | null;
     setGrouping?(grouping: boolean): boolean;
   };
   snapshot: (days: number, dateRange?: DateRange) => LedgerSnapshot;
@@ -193,12 +193,13 @@ export function createApp({
     plans: accountArchive?.plans?.() ?? {},
     shared: accountArchive?.shared?.() ?? [],
     order: accountArchive?.order?.() ?? [],
-    grouping: accountArchive?.grouping?.() ?? false,
+    grouping: accountArchive?.grouping?.() ?? null,
     writable: Boolean(accountArchive),
   });
   app.get("/api/accounts/archive", displayState);
   app.put("/api/accounts/archive", (request, reply) => {
     const id = z.string().min(1).max(512);
+    const orderId = z.string().min(1).max(4096);
     const parsed = z
       .union([
         z.object({ id, archived: z.boolean() }).strict(),
@@ -218,7 +219,7 @@ export function createApp({
         // null 恢复自动识别。
         z.object({ id, plan: z.enum(manualAccountPlans).nullable() }).strict(),
         z.object({ id, shared: z.boolean() }).strict(),
-        z.object({ order: z.array(id).max(500) }).strict(),
+        z.object({ order: z.array(orderId) }).strict(),
         z.object({ grouping: z.boolean() }).strict(),
       ])
       .safeParse(request.body);

@@ -50,7 +50,7 @@ test("account display API archives, restores and hides without invoking source s
         plans: Record<string, string>;
         shared: string[];
         order: string[];
-        grouping: boolean;
+        grouping: boolean | null;
         writable: boolean;
       }>(),
     ).toEqual({
@@ -60,7 +60,7 @@ test("account display API archives, restores and hides without invoking source s
       plans: {},
       shared: [],
       order: [],
-      grouping: false,
+      grouping: null,
       writable: true,
     });
     expect(

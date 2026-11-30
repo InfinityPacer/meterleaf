@@ -66,6 +66,7 @@ struct MeterleafColors {
   private var isDark: Bool { scheme == .dark }
 
   var canvas: Color { isDark ? Color(hex: 0x0F0F11) : Color(hex: 0xF7F7F8) }
+  var sidebar: Color { isDark ? Color(hex: 0x121215) : Color(hex: 0xFBFBFC) }
   var surface: Color { isDark ? Color(hex: 0x161619) : Color(hex: 0xFFFFFF) }
   var cardSurface: Color {
     isDark
