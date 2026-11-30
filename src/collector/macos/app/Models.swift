@@ -610,9 +610,65 @@ enum MeterleafFormat {
       : "\(shanghaiMonthDay(rounded)) 重置"
   }
 
-  static func forecastRightNote(
+  /// 与网页版 QuotaWindow.tsx 对齐的节奏预测行（预计用完时间 / 重置前预计余量 + 悬停速率说明）。
+  static func forecastLine(
     window: QuotaSummaryWindow,
     isShort: Bool,
+    now: Date = Date()
+  ) -> (text: String, urgent: Bool, tooltip: String)? {
+    guard effectiveState(window: window, now: now) == "active",
+          let forecast = window.forecast else {
+      return nil
+    }
+    let basis: String = {
+      if isShort, let rate = forecast.cycleRatePerDay {
+        return String(format: "按本周期均速 %.1f%%/小时推算", rate / 24.0)
+      }
+      if forecast.method == "blended-48h",
+         let cycle = forecast.cycleRatePerDay,
+         let recent = forecast.recent48hRatePerDay {
+        return String(format: "按本周期 %.1f%%/天 与近 48h %.1f%%/天 混合推算", cycle, recent)
+      }
+      if let cycle = forecast.cycleRatePerDay {
+        return String(format: "按本周期均速 %.1f%%/天 推算", cycle)
+      }
+      return ""
+    }()
+
+    if forecast.status == "depleting", let depletesDate = parseISO(forecast.depletesAt) {
+      let hours = max(0, depletesDate.timeIntervalSince(now) / 3600.0)
+      let urgent = isShort ? hours <= 1.0 : hours <= 12.0
+      let text: String
+      if hours < 1 {
+        text = "预计约 \(max(1, Int((hours * 60).rounded()))) 分钟后用完"
+      } else if hours < 10 {
+        let half = (hours * 2).rounded() / 2
+        let num = half.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(half))" : String(format: "%.1f", half)
+        text = "预计约 \(num) 小时后用完"
+      } else if hours < 48 {
+        text = "预计约 \(Int(hours.rounded())) 小时后用完"
+      } else {
+        let days = ((hours / 24.0) * 2).rounded() / 2
+        let num = days.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(days))" : String(format: "%.1f", days)
+        text = "预计约 \(num) 天后用完"
+      }
+      let exact = shanghaiMonthDayTime(depletesDate)
+      let tip = basis.isEmpty ? "预计 \(exact) 用完" : "预计 \(exact) 用完 · \(basis)"
+      return (text, urgent, tip)
+    }
+
+    if let rem = forecast.projectedRemainingPercent {
+      let clamped = max(0, min(100, Int(rem.rounded())))
+      let text = "重置前预计余 \(clamped)%"
+      let tip = basis.isEmpty ? "按当前节奏\(text)" : "按当前节奏\(text) · \(basis)"
+      return (text, false, tip)
+    }
+    return nil
+  }
+
+  /// 窗口底栏右侧量级或状态信息（对齐网页版 Tokens · 请求数，同时兼容旧服务端仅提供 remaining.usd）。
+  static func windowFooterRightNote(
+    window: QuotaSummaryWindow,
     shared: Bool,
     now: Date = Date()
   ) -> (text: String, urgent: Bool) {
@@ -622,38 +678,8 @@ enum MeterleafFormat {
     if shared {
       return ("共享账户", false)
     }
-    if let forecast = window.forecast {
-      if forecast.status == "depleting", let depletesDate = parseISO(forecast.depletesAt) {
-        let hours = max(0, depletesDate.timeIntervalSince(now) / 3600.0)
-        let urgent = isShort ? hours <= 1.0 : hours <= 12.0
-        if hours < 1 {
-          return ("约 \(max(1, Int((hours * 60).rounded()))) 分钟后用完", urgent)
-        }
-        if hours < 10 {
-          let half = (hours * 2).rounded() / 2
-          let num = half.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(half))" : String(format: "%.1f", half)
-          return ("约 \(num) 小时后用完", urgent)
-        }
-        if hours < 48 {
-          return ("约 \(Int(hours.rounded())) 小时后用完", urgent)
-        }
-        let days = ((hours / 24.0) * 2).rounded() / 2
-        let num = days.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(days))" : String(format: "%.1f", days)
-        return ("约 \(num) 天后用完", false)
-      }
-      if let rem = forecast.projectedRemainingPercent {
-        let clamped = max(0, min(100, Int(rem.rounded())))
-        if let remUsd = formatUsdRoundedWhole(window.remaining.usd) {
-          return ("剩余约 \(remUsd)", false)
-        }
-        return ("重置前预计余 \(clamped)%", false)
-      }
-    }
-    if let remUsd = formatUsdRoundedWhole(window.remaining.usd) {
-      return ("剩余约 \(remUsd)", false)
-    }
-    if let hit = window.periodCacheRate, hit.isFinite {
-      return (String(format: "命中 %.1f%%", hit), false)
+    if let tokens = window.periodTokens, let reqs = window.periodRequests {
+      return ("\(formatTokens(tokens)) Tokens · \(reqs) 次", false)
     }
     if let reqs = window.periodRequests, reqs > 0 {
       return ("\(reqs) 次请求", false)
@@ -661,8 +687,8 @@ enum MeterleafFormat {
     if let tokens = window.periodTokens, tokens > 0 {
       return ("\(formatTokens(tokens)) Tokens", false)
     }
-    if window.periodUsd == nil && effectivePercent(window: window, now: now) != nil {
-      return ("含未计价模型", false)
+    if let remUsd = formatUsdRoundedWhole(window.remaining.usd) {
+      return ("剩余约 \(remUsd)", false)
     }
     return ("", false)
   }
@@ -683,47 +709,80 @@ extension QuotaSummaryAccount {
     windows["fiveHourThirdParty"] != nil || windows["sevenDayThirdParty"] != nil
   }
 
-  /// 按设计稿规则划分主展示窗口（最多 2 条）与点击展开的次级窗口。
+  private func makeDisplayItem(key: String, label: String, isShort: Bool, now: Date) -> DisplayWindowItem? {
+    guard let w = windows[key] else { return nil }
+    let st = MeterleafFormat.effectiveState(window: w, now: now)
+    let unopened = MeterleafFormat.isUnopened(window: w, now: now)
+    let waiting = st == "expired" || (st == "unknown" && !unopened && w.percent == nil)
+    return DisplayWindowItem(
+      id: "\(id):\(key)",
+      key: key,
+      label: label,
+      window: w,
+      isShort: isShort,
+      waiting: waiting,
+      unopened: unopened
+    )
+  }
+
+  /// 按网页版 quota-display.ts 规则划分主展示窗口与展开区次级窗口：
+  /// 双池账户按池独立折叠已用尽周额度对应的 5h 窗口，保证活跃池的 7d 直接可见。
   func partitionedWindows(now: Date = Date()) -> (primary: [DisplayWindowItem], secondary: [DisplayWindowItem]) {
-    var all: [DisplayWindowItem] = []
-    let orderedKeys: [(String, String, Bool)] = isThirdPartyPool
-      ? [
-          ("fiveHour", "Gemini 5h", true),
-          ("sevenDayThirdParty", "Claude 7d", false),
-          ("sevenDay", "Gemini 7d", false),
-          ("fiveHourThirdParty", "Claude 5h", true),
-        ]
-      : [
-          ("fiveHour", "5 小时", true),
-          ("sevenDay", "7 天", false),
-          ("monthly", platform == "commandcode" ? "账单周期" : "月度", false),
-          ("sevenDayFable", "Fable 周额度", false),
-        ]
+    if isThirdPartyPool {
+      var primary: [DisplayWindowItem] = []
+      var secondary: [DisplayWindowItem] = []
 
-    for (key, label, isShort) in orderedKeys {
-      guard let w = windows[key] else { continue }
-      let st = MeterleafFormat.effectiveState(window: w, now: now)
-      let unopened = MeterleafFormat.isUnopened(window: w, now: now)
-      let waiting = st == "expired" || (st == "unknown" && !unopened && w.percent == nil)
-      all.append(DisplayWindowItem(
-        id: "\(id):\(key)",
-        key: key,
-        label: label,
-        window: w,
-        isShort: isShort,
-        waiting: waiting,
-        unopened: unopened
-      ))
+      let g5 = makeDisplayItem(key: "fiveHour", label: "Gemini 5h", isShort: true, now: now)
+      let g7 = makeDisplayItem(key: "sevenDay", label: "Gemini 7d", isShort: false, now: now)
+      let c5 = makeDisplayItem(key: "fiveHourThirdParty", label: "Claude 5h", isShort: true, now: now)
+      let c7 = makeDisplayItem(key: "sevenDayThirdParty", label: "Claude 7d", isShort: false, now: now)
+
+      let g7Exhausted = g7.flatMap { MeterleafFormat.effectivePercent(window: $0.window, now: now) } == 100
+      let c7Exhausted = c7.flatMap { MeterleafFormat.effectivePercent(window: $0.window, now: now) } == 100
+
+      if g7Exhausted {
+        if let g7 { primary.append(g7) }
+        if let g5 { secondary.append(g5) }
+      } else {
+        if let g5, !g5.waiting { primary.append(g5) }
+        if let g7 { primary.append(g7) }
+        if let g5, g5.waiting { secondary.append(g5) }
+      }
+
+      if c7Exhausted {
+        if let c7 { primary.append(c7) }
+        if let c5 { secondary.append(c5) }
+      } else {
+        if let c5, !c5.waiting { primary.append(c5) }
+        if let c7 { primary.append(c7) }
+        if let c5, c5.waiting { secondary.append(c5) }
+      }
+
+      if primary.isEmpty {
+        return (secondary, [])
+      }
+      return (primary, secondary)
     }
 
-    // 优先展示最活跃或最高比例的主窗口（非 Fable），次级折叠到展开区
-    let primaryCandidates = all.filter { $0.key != "sevenDayFable" }
-    let fable = all.filter { $0.key == "sevenDayFable" }
-    if primaryCandidates.count <= 2 {
-      return (primaryCandidates, fable)
+    var primary: [DisplayWindowItem] = []
+    var secondary: [DisplayWindowItem] = []
+    let w5 = makeDisplayItem(key: "fiveHour", label: "5 小时", isShort: true, now: now)
+    let w7 = makeDisplayItem(key: "sevenDay", label: "7 天", isShort: false, now: now)
+    let wm = makeDisplayItem(key: "monthly", label: platform == "commandcode" ? "账单周期" : "月度", isShort: false, now: now)
+    let wf = makeDisplayItem(key: "sevenDayFable", label: "Fable 周额度", isShort: false, now: now)
+
+    let w7Exhausted = w7.flatMap { MeterleafFormat.effectivePercent(window: $0.window, now: now) } == 100
+    if w7Exhausted {
+      if let w7 { primary.append(w7) }
+      if let w5 { secondary.append(w5) }
+      if let wm { secondary.append(wm) }
+      if let wf { secondary.append(wf) }
+    } else {
+      if let w5 { primary.append(w5) }
+      if let w7 { primary.append(w7) }
+      if let wm { primary.append(wm) }
+      if let wf { secondary.append(wf) }
     }
-    let primary = Array(primaryCandidates.prefix(2))
-    let secondary = Array(primaryCandidates.dropFirst(2)) + fable
     return (primary, secondary)
   }
 

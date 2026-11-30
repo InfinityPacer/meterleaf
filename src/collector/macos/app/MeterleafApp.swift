@@ -121,11 +121,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     store?.stopMonitoring()
   }
 
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
+  }
+
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {
       statusBar?.showPopover()
     }
     return true
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    if let closed = notification.object as? NSWindow, closed === settingsWindow {
+      // 关闭设置窗口后立即切回无程序坞的纯菜单栏模式。
+      NSApp.setActivationPolicy(.accessory)
+    }
   }
 
   private func showSettingsWindow(tab: SettingsTab) {
@@ -140,12 +151,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       window.titleVisibility = .hidden
       window.isMovableByWindowBackground = true
       window.isReleasedWhenClosed = false
+      window.hidesOnDeactivate = false
       window.setContentSize(NSSize(width: 820, height: 564))
       window.center()
       window.delegate = self
       self.settingsWindow = window
     }
     guard let window = settingsWindow else { return }
+    // 打开设置窗口期间切为常规激活策略，跳转系统设置后关闭能自动回到设置窗口，不会被压到其他窗口后面。
+    if launchOptions.snapshotOutPath == nil {
+      NSApp.setActivationPolicy(.regular)
+    }
     window.makeKeyAndOrderFront(nil)
     window.makeFirstResponder(nil)
     NSApp.activate(ignoringOtherApps: true)

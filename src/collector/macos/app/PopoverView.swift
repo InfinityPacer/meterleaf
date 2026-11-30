@@ -57,12 +57,6 @@ struct PopoverView: View {
             .font(.system(size: 27, weight: .semibold).monospacedDigit())
             .foregroundStyle(colors.ink)
             .tracking(-0.6)
-
-          if let incomplete = today?.incompleteUsd, incomplete > 0 {
-            Text("含 \(incomplete) 条未计价")
-              .font(.system(size: 11.5, weight: .medium))
-              .foregroundStyle(colors.forecastUrgent)
-          }
         }
 
         Text(subMetricsText(today: today))
@@ -103,6 +97,7 @@ struct PopoverView: View {
     guard let today else {
       if store.isUninitialized { return "尚未初始化采集器配置" }
       if store.hasConfigError { return "配置文件校验失败，请打开设置排查" }
+      if store.quotaSummary != nil { return "服务端升级后显示今日估值与明细" }
       return "等待首次取回服务端摘要"
     }
     var parts: [String] = []
@@ -591,12 +586,17 @@ private struct WindowRowView: View {
     let estUsd: String? = (!shared && !exhausted && item.window.estimate?.reason == "eligible")
       ? item.window.estimate?.usd.map { MeterleafFormat.formatUsd($0) }
       : nil
-    let note = MeterleafFormat.forecastRightNote(
+    let forecast = MeterleafFormat.forecastLine(
       window: item.window,
       isShort: item.isShort,
+      now: now
+    )
+    let note = MeterleafFormat.windowFooterRightNote(
+      window: item.window,
       shared: shared,
       now: now
     )
+    let cacheRate = item.window.periodCacheRate
 
     return VStack(alignment: .leading, spacing: 5) {
       HStack(alignment: .firstTextBaseline) {
@@ -607,6 +607,11 @@ private struct WindowRowView: View {
           Text("已用 \(MeterleafFormat.percentText(window: item.window, platform: platform, now: now))")
             .font(.system(size: 12, weight: exhausted ? .semibold : .medium).monospacedDigit())
             .foregroundStyle(exhausted ? colors.quotaAlert : colors.muted)
+          if let cacheRate, cacheRate.isFinite {
+            Text(String(format: "命中 %.1f%%", cacheRate))
+              .font(.system(size: 11).monospacedDigit())
+              .foregroundStyle(colors.faint)
+          }
         }
         Spacer()
         Text(MeterleafFormat.resetLabel(window: item.window, isShort: item.isShort, now: now))
@@ -615,6 +620,13 @@ private struct WindowRowView: View {
       }
 
       progressBar(percent: pct)
+
+      if let forecast {
+        Text(forecast.text)
+          .font(.system(size: 11, weight: forecast.urgent ? .medium : .regular).monospacedDigit())
+          .foregroundStyle(forecast.urgent ? colors.forecastUrgent : colors.muted)
+          .help(forecast.tooltip)
+      }
 
       HStack(alignment: .firstTextBaseline, spacing: 6) {
         HStack(spacing: 0) {
