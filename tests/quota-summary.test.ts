@@ -6,8 +6,10 @@ import { LedgerStore } from "../src/storage/ledger";
 import {
   QUOTA_SUMMARY_PATH,
   buildQuotaSummary,
+  buildTodaySummary,
   type QuotaSummary,
 } from "../src/shared/quota-summary";
+import type { LedgerView } from "../src/shared/ledger-view";
 import type {
   AccountWindow,
   LedgerAccount,
@@ -81,6 +83,8 @@ test("summary lists visible subscription accounts with remaining value per windo
       name: "alice",
       plan: "max-20x",
       platform: "anthropic",
+      kind: "subscription",
+      sampledAt: null,
       members: ["mac:alice", "mac:bob"],
       windows: {
         fiveHour: {
@@ -89,6 +93,12 @@ test("summary lists visible subscription accounts with remaining value per windo
           sampledAt: "2026-11-17T08:00:00.000Z",
           state: "active",
           remaining: { usd: null },
+          periodUsd: "120",
+          estimate: {
+            usd: null,
+            deltaPercent: null,
+            reason: "window-unknown",
+          },
         },
         sevenDay: {
           percent: 40,
@@ -96,6 +106,12 @@ test("summary lists visible subscription accounts with remaining value per windo
           sampledAt: "2026-11-17T08:00:00.000Z",
           state: "active",
           remaining: { usd: "180" },
+          periodUsd: "120",
+          estimate: {
+            usd: "300",
+            deltaPercent: null,
+            reason: "eligible",
+          },
         },
       },
     },
@@ -133,7 +149,9 @@ test("members follow merges so a collector can find the account it is logged int
   });
 });
 
-function setup(read: () => Promise<QuotaSummary>) {
+function setup(
+  read: (options?: { activeRefresh?: boolean }) => Promise<QuotaSummary>,
+) {
   return createApp({
     snapshot: () => ({}) as LedgerSnapshot,
     ingest: { keys: [{ sourceId: "mac", sha256: digest }], save() {} },
@@ -212,4 +230,124 @@ test("summary includes active account credits when reported", () => {
     {},
   );
   expect(summary.accounts[0]?.credits).toEqual(credits);
+});
+
+test("summary includes non-subscription accounts that carry quota windows or credits and forwards today/report metadata", () => {
+  const summary = buildQuotaSummary(
+    "2026-11-30T06:25:00.000Z",
+    [
+      account({
+        id: "mac:api-with-quota",
+        name: "API Quota",
+        kind: "api",
+        plan: "api",
+        shared: true,
+        fiveHour: window({
+          startsAt: "2026-11-30T02:00:00.000Z",
+          stale: false,
+          periodRequests: 14,
+          periodTokens: 1_200_000,
+          periodCacheRate: 88.5,
+        }),
+      }),
+      account({
+        id: "mac:plain-api",
+        name: "Plain API",
+        kind: "api",
+        plan: "api",
+      }),
+    ],
+    { archived: [], hidden: [], aliases: {} },
+    {},
+    {
+      reportAsOf: "2026-11-30T06:24:00.000Z",
+      reportStatus: { refreshing: false, rebuilding: false, lastError: null },
+      today: {
+        date: "2026-11-30",
+        usd: "29.85",
+        incompleteUsd: 0,
+        tokens: 42_800_000,
+        incompleteTokens: 0,
+        requests: 184,
+        cacheRate: 89.2,
+      },
+    },
+  );
+  expect(summary.accounts.map((item) => item.id)).toEqual([
+    "mac:api-with-quota",
+  ]);
+  expect(summary.accounts[0]?.shared).toBe(true);
+  expect(summary.accounts[0]?.windows.fiveHour?.startsAt).toBe(
+    "2026-11-30T02:00:00.000Z",
+  );
+  expect(summary.accounts[0]?.windows.fiveHour?.periodCacheRate).toBe(88.5);
+  expect(summary.reportAsOf).toBe("2026-11-30T06:24:00.000Z");
+  expect(summary.today?.usd).toBe("29.85");
+});
+
+test("buildTodaySummary preserves null when all requests are unpriced and returns zero when empty", () => {
+  const emptyView = {
+    count: 0,
+    usdSummary: { value: 0, hasKnown: false, knownRows: 0, incompleteRows: 0 },
+    tokenSummary: {
+      value: 0,
+      hasKnown: false,
+      knownRows: 0,
+      incompleteRows: 0,
+    },
+    cacheRate: null,
+  } as LedgerView["view"];
+  expect(buildTodaySummary("2026-11-30", emptyView)).toEqual({
+    date: "2026-11-30",
+    usd: "0",
+    incompleteUsd: 0,
+    tokens: 0,
+    incompleteTokens: 0,
+    requests: 0,
+    cacheRate: null,
+  });
+
+  const unpricedView = {
+    count: 3,
+    usdSummary: { value: 0, hasKnown: false, knownRows: 0, incompleteRows: 3 },
+    tokenSummary: {
+      value: 9000,
+      hasKnown: true,
+      knownRows: 3,
+      incompleteRows: 0,
+    },
+    cacheRate: 75,
+  } as LedgerView["view"];
+  expect(buildTodaySummary("2026-11-30", unpricedView)).toEqual({
+    date: "2026-11-30",
+    usd: null,
+    incompleteUsd: 3,
+    tokens: 9000,
+    incompleteTokens: 0,
+    requests: 3,
+    cacheRate: 75,
+  });
+});
+
+test("refresh=1 query param forwards activeRefresh to quotaSummary handler", async () => {
+  const seen: boolean[] = [];
+  const app = setup(async (options) => {
+    seen.push(Boolean(options?.activeRefresh));
+    return {
+      schemaVersion: 1,
+      asOf: "2026-11-30T06:25:00.000Z",
+      accounts: [],
+    };
+  });
+  await app.inject({
+    method: "GET",
+    url: QUOTA_SUMMARY_PATH,
+    headers: { authorization: `Bearer ${key}` },
+  });
+  await app.inject({
+    method: "GET",
+    url: `${QUOTA_SUMMARY_PATH}?refresh=1`,
+    headers: { authorization: `Bearer ${key}` },
+  });
+  expect(seen).toEqual([false, true]);
 });

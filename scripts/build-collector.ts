@@ -2,6 +2,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -17,8 +18,8 @@ import {
 
 /**
  * 构建采集器：dist/meterleaf-collector 是通用命令行可执行文件；在 macOS 上另外打包
- * 应用包。包内带 SMAppService 注册助手与后台任务 plist，
- * 让后台任务在“登录项与扩展”中显示 Meterleaf 名称与图标。
+ * 面向 macOS 26 (Tahoe) 的菜单栏原生应用包。包内保留 SMAppService 注册助手、后台任务 plist
+ * 与命令行采集器，使后台任务在“登录项与扩展”中显示 Meterleaf 名称与图标，且后台采集独立于界面运行。
  *
  * 默认构建用于开发验证，生成标识不同的 `Meterleaf Dev.app`。系统按应用标识解析已登记的
  * 后台任务，两个同标识的应用包同时存在时，后台任务可能改跑仓库里刚构建的那份。
@@ -29,6 +30,7 @@ const bundleIdentifier = release
   ? BUNDLE_IDENTIFIER
   : `${BUNDLE_IDENTIFIER}.dev`;
 const displayName = release ? "Meterleaf" : "Meterleaf Dev";
+const appExecutable = "Meterleaf";
 const root = resolve(import.meta.dir, "..");
 const dist = join(root, "dist");
 const binary = join(dist, "meterleaf-collector");
@@ -45,7 +47,7 @@ function run(command: string[]) {
   }
 }
 
-function runQuiet(command: string[]) {
+function runQuiet(command: string[]): string {
   const result = Bun.spawnSync(command, {
     cwd: root,
     stdout: "pipe",
@@ -56,6 +58,7 @@ function runQuiet(command: string[]) {
       `${command.join(" ")} 失败: ${result.stderr.toString().trim()}`,
     );
   }
+  return result.stdout.toString().trim();
 }
 
 function infoPlist(): string {
@@ -70,7 +73,7 @@ function infoPlist(): string {
   <key>CFBundleDisplayName</key>
   <string>${displayName}</string>
   <key>CFBundleExecutable</key>
-  <string>meterleaf-collector</string>
+  <string>${appExecutable}</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
@@ -82,10 +85,10 @@ function infoPlist(): string {
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>26.0</string>
   <key>LSUIElement</key>
   <true/>
-  <key>LSBackgroundOnly</key>
+  <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
 </plist>
@@ -155,20 +158,53 @@ if (process.platform === "darwin") {
   copyFileSync(binary, join(macos, "meterleaf-collector"));
   // 同步与 OTEL 中继各自一个 plist，安装时由注册助手按名称分别登记。
   writeServicePlists(agents, bundleIdentifier);
-  // SMAppService 需要 macOS 13；目标版本与 Info.plist 的 LSMinimumSystemVersion 一致。
   const arch = process.arch === "arm64" ? "arm64" : "x86_64";
+  const sdkPath = runQuiet([
+    "/usr/bin/xcrun",
+    "--sdk",
+    "macosx",
+    "--show-sdk-path",
+  ]);
+  // SMAppService 注册助手维持 macOS 13 目标且源码不变，确保已有登录项登记稳定。
   run([
     "/usr/bin/xcrun",
     "swiftc",
     "-O",
     "-target",
     `${arch}-apple-macos13.0`,
+    "-sdk",
+    sdkPath,
     "src/collector/macos/meterleaf-service.swift",
     "-o",
     join(macos, SERVICE_HELPER),
   ]);
+  // macOS 26 (Tahoe) 原生状态栏与采集器设置界面。
+  const appSourcesDir = join(root, "src", "collector", "macos", "app");
+  const appSources = readdirSync(appSourcesDir)
+    .filter((file) => file.endsWith(".swift"))
+    .sort()
+    .map((file) => join(appSourcesDir, file));
+  run([
+    "/usr/bin/xcrun",
+    "swiftc",
+    "-O",
+    "-parse-as-library",
+    "-target",
+    `${arch}-apple-macos26.0`,
+    "-sdk",
+    sdkPath,
+    "-framework",
+    "AppKit",
+    "-framework",
+    "SwiftUI",
+    "-framework",
+    "ServiceManagement",
+    ...appSources,
+    "-o",
+    join(macos, appExecutable),
+  ]);
   buildIcon(join(contents, "Resources", "AppIcon.icns"));
-  // 临时签名：先签包内助手，再签整个包，把 Info.plist、plist 与图标封入签名。
+  // 临时签名严格按由内而外顺序：先签注册助手与嵌套采集器，最后签整个应用包。
   runQuiet([
     "/usr/bin/codesign",
     "--force",
@@ -177,6 +213,15 @@ if (process.platform === "darwin") {
     "--identifier",
     `${bundleIdentifier}.service`,
     join(macos, SERVICE_HELPER),
+  ]);
+  runQuiet([
+    "/usr/bin/codesign",
+    "--force",
+    "--sign",
+    "-",
+    "--identifier",
+    `${bundleIdentifier}.cli`,
+    join(macos, "meterleaf-collector"),
   ]);
   runQuiet(["/usr/bin/codesign", "--force", "--sign", "-", bundle]);
   console.log(`已生成 ${bundle}`);

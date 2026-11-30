@@ -1,0 +1,243 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { generateKey, keyDigest, saveConfig } from "../src/collector/config";
+import { acquireLock } from "../src/collector/lock";
+import { main as collectorMain } from "../src/collector/main";
+import { readSyncStatus, SYNC_STATUS_FILE } from "../src/collector/sync-status";
+
+const tempDirs: string[] = [];
+
+function makeTempHome(): string {
+  const dir = mkdtempSync(join(tmpdir(), "meterleaf-cli-json-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function runCli(
+  env: Record<string, string>,
+  argv: string[],
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const savedEnv = { ...process.env };
+  const stdoutLines: string[] = [];
+  const stderrLines: string[] = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  Object.assign(process.env, env);
+  console.log = (...args: unknown[]) =>
+    stdoutLines.push(args.map(String).join(" "));
+  console.error = (...args: unknown[]) =>
+    stderrLines.push(args.map(String).join(" "));
+  try {
+    const code = await collectorMain(argv);
+    return {
+      code,
+      stdout: stdoutLines.join("\n"),
+      stderr: stderrLines.join("\n"),
+    };
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, savedEnv);
+  }
+}
+
+test("status --json and config get/set strip plaintext key, enforce optimistic version, and preserve unmanaged rules/tasks", async () => {
+  const home = makeTempHome();
+  const dataDir = join(home, "data");
+  const configFile = join(dataDir, "config.json");
+  const key = generateKey();
+  const taskScript = join(home, "hello.sh");
+  writeFileSync(taskScript, "#!/bin/sh\necho ok-task\n");
+  chmodSync(taskScript, 0o755);
+
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "https://meterleaf.example.test",
+      sourceId: "claude-code-test",
+      key,
+      createdAt: "2026-11-30T00:00:00.000Z",
+      modelAccounts: [
+        {
+          match: "deepseek-*",
+          id: "opencode-go",
+          name: "OpenCode Go",
+          platform: "opencode-go",
+          kind: "subscription",
+          plan: "go",
+        },
+      ],
+      tasks: [
+        {
+          name: "hello",
+          command: [taskScript],
+          everyMinutes: 10,
+          timeoutSeconds: 30,
+        },
+      ],
+    },
+    true,
+  );
+
+  const env = {
+    HOME: home,
+    METERLEAF_COLLECTOR_HOME: dataDir,
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  };
+
+  const statusRes = await runCli(env, ["status", "--json"]);
+  expect(statusRes.code).toBe(0);
+  expect(statusRes.stdout).not.toContain(key);
+  const statusJson = JSON.parse(statusRes.stdout);
+  expect(statusJson.configValid).toBe(true);
+  expect(statusJson.config.keyDigest).toBe(keyDigest(key));
+  expect(statusJson.config.key).toBeUndefined();
+  expect(statusJson.config.modelAccounts).toHaveLength(1);
+  expect(statusJson.tasks).toHaveLength(1);
+  expect(
+    statusJson.effectiveChannelAccounts.every(
+      (r: { builtIn: boolean }) => r.builtIn,
+    ),
+  ).toBe(true);
+
+  const getRes = await runCli(env, ["config", "get", "--json"]);
+  expect(getRes.code).toBe(0);
+  expect(getRes.stdout).not.toContain(key);
+  const getJson = JSON.parse(getRes.stdout);
+  expect(getJson.ok).toBe(true);
+  const version = getJson.version as string;
+
+  // Stale expected version is rejected with conflict: true.
+  const conflictRes = await runCli(env, [
+    "config",
+    "set",
+    "--json",
+    "--expected-version",
+    "stale-hash",
+    "--patch",
+    JSON.stringify({ otelRelay: { port: 4325 } }),
+  ]);
+  expect(conflictRes.code).toBe(1);
+  expect(JSON.parse(conflictRes.stdout).conflict).toBe(true);
+
+  // Matching expected version succeeds, preserves key + modelAccounts + tasks, and flags otelPortChanged.
+  const setRes = await runCli(env, [
+    "config",
+    "set",
+    "--json",
+    "--expected-version",
+    version,
+    "--patch",
+    JSON.stringify({
+      server: "https://updated.example.test/",
+      otelRelay: { port: 4325 },
+      commandcode: { enabled: false },
+    }),
+  ]);
+  expect(setRes.code).toBe(0);
+  expect(setRes.stdout).not.toContain(key);
+  const setJson = JSON.parse(setRes.stdout);
+  expect(setJson.ok).toBe(true);
+  expect(setJson.otelPortChanged).toBe(true);
+  expect(setJson.config.server).toBe("https://updated.example.test");
+  expect(setJson.config.otelRelay.port).toBe(4325);
+  expect(setJson.config.commandcode.enabled).toBe(false);
+  expect(setJson.config.modelAccounts).toHaveLength(1);
+  expect(setJson.config.tasks).toHaveLength(1);
+
+  // Underlying file still holds the original plaintext key intact.
+  const savedOnDisk = JSON.parse(readFileSync(configFile, "utf8"));
+  expect(savedOnDisk.key).toBe(key);
+
+  // tasks run --json runs the task and returns structured output.
+  const taskRunRes = await runCli(env, ["tasks", "run", "hello", "--json"]);
+  expect(taskRunRes.code).toBe(0);
+  const taskJson = JSON.parse(taskRunRes.stdout);
+  expect(taskJson.ok).toBe(true);
+  expect(taskJson.output).toContain("ok-task");
+});
+
+test("sync --json writes sync-status.json on invalid config and reports busy when locked", async () => {
+  const home = makeTempHome();
+  const dataDir = join(home, "data");
+  const configFile = join(dataDir, "config.json");
+  const env = {
+    HOME: home,
+    METERLEAF_COLLECTOR_HOME: dataDir,
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+  };
+
+  // Write an invalid config (conflicting account profiles / bad URL).
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "https://meterleaf.example.test",
+      sourceId: "claude-code-test",
+      key: generateKey(),
+      createdAt: "2026-11-30T00:00:00.000Z",
+    },
+    true,
+  );
+  writeFileSync(
+    configFile,
+    JSON.stringify({ server: "not-a-url", sourceId: "x", key: "bad" }),
+  );
+
+  const invalidSync = await runCli(env, ["sync", "--json"]);
+  expect(invalidSync.code).toBe(2);
+  const invalidJson = JSON.parse(invalidSync.stdout);
+  expect(invalidJson.outcome).toBe("failed");
+  expect(invalidJson.status.outcome).toBe("config-invalid");
+  expect(invalidJson.status.configError).toBeTruthy();
+
+  const onDisk = readSyncStatus(join(dataDir, SYNC_STATUS_FILE));
+  expect(onDisk?.outcome).toBe("config-invalid");
+  expect(onDisk?.configError).toBeTruthy();
+
+  const invalidStatus = await runCli(env, ["status", "--json"]);
+  expect(invalidStatus.code).toBe(0);
+  const statusParsed = JSON.parse(invalidStatus.stdout);
+  expect(statusParsed.configValid).toBe(false);
+  expect(statusParsed.configIssues.length).toBeGreaterThan(0);
+
+  // Restore valid config and acquire lock to verify busy outcome.
+  saveConfig(
+    dataDir,
+    configFile,
+    {
+      server: "http://127.0.0.1:1",
+      sourceId: "claude-code-test",
+      key: generateKey(),
+      createdAt: "2026-11-30T00:00:00.000Z",
+    },
+    true,
+  );
+  const release = acquireLock(join(dataDir, "sync.lock"));
+  expect(release).not.toBeNull();
+  try {
+    const busyRes = await runCli(env, ["sync", "--json"]);
+    expect(busyRes.code).toBe(0);
+    expect(JSON.parse(busyRes.stdout).outcome).toBe("busy");
+  } finally {
+    release?.();
+  }
+});

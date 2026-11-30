@@ -222,7 +222,7 @@ meterleaf-collector claude-profiles \
 
 修改设置后重新打开 Claude Code 会话才会生效。`meterleaf-collector status` 的待发送一行会列出 `OTEL` 数量，可以确认记录已经进入队列。后台任务未安装时，也可以手动运行 `meterleaf-collector otel-relay` 启动同一个入口。
 
-端口与其他 OTLP 工具冲突时，在采集器 `config.json` 里加入 `"otelRelay": { "port": 4320 }`，端口范围是 1024 到 65535。保存后重新执行一次 `meterleaf-collector install-launchd`，让后台任务按新端口重启；同时把 `settings.json` 里的地址改成同一个端口。
+端口与其他 OTLP 工具冲突时，可在原生设置窗口的「OTEL 中继」页直接改端口并点「保存并重启中继」，或在采集器 `config.json` 里加入 `"otelRelay": { "port": 4320 }`（端口范围 1024 到 65535）后执行 `meterleaf-collector otel-relay restart` 定向重启中继，不打断同步任务；同时把 `settings.json` 或 `config.toml` 里的地址改成同一个端口。
 
 希望 Claude Code 直接连服务端时，旧配置仍然可用。把地址换成这台电脑访问 Meterleaf 的地址，并保留 `otelHeadersHelper`。
 
@@ -258,20 +258,25 @@ protocol = "json"
 
 服务端比采集器先升级时，旧采集器推送的用量还没有 `attribution` 字段。如果配置过 `modelAccounts`，这段时间里 OTEL 会暂时覆盖模型映射的归属；采集器升级后会重发全部已推送用量，归属随之恢复。所以用过模型映射时，请在升级服务端后尽快升级采集器。
 
-## 安装
+## 安装与菜单栏应用
 
-采集器需要 macOS 13 或更新版本，目前不提供下载，需要在这台 Mac 上从仓库构建。构建需要 Bun 1.4.4 或更新版本，以及 Xcode 命令行工具（没有时执行 `xcode-select --install`）。
+`Meterleaf.app` 同时包含原生 macOS 26（Tahoe）菜单栏实时面板、采集器设置窗口，以及包内命令行采集器与后台任务注册助手。目前不提供预编译下载，需要在这台 Mac 上从仓库构建。构建需要 macOS 26、Bun 1.4.4 或更新版本，以及 Xcode / Xcode 命令行工具。
 
 ```sh
 bun install --frozen-lockfile
 bun run build:app
 ```
 
-构建产物是 `dist/Meterleaf.app`，把它移到「应用程序」文件夹，不要在 `dist` 里留一份。系统按应用标识找后台任务要运行的程序，同一标识有两份应用时，后台任务可能改跑 `dist` 里那份。开发验证用的 `bun run build:collector` 生成标识不同的 `Meterleaf Dev.app`，不受这个影响。以下命令中的 `meterleaf-collector` 指应用内的可执行文件。
+构建产物是 `dist/Meterleaf.app`，把它移到「应用程序」文件夹，不要在 `dist` 里留一份。系统按应用标识找后台任务要运行的程序，同一标识有两份应用时，后台任务可能改跑 `dist` 里那份。开发验证用的 `bun run build:collector` 生成标识不同的 `Meterleaf Dev.app`（状态栏与设置侧栏带 `DEV` 标记且禁用后台注册），不会接管正式版后台任务。以下命令中的 `meterleaf-collector` 指应用内的可执行文件。
 
 ```sh
 alias meterleaf-collector="/Applications/Meterleaf.app/Contents/MacOS/meterleaf-collector"
 ```
+
+双击打开「应用程序」中的 `Meterleaf.app` 后，应用会常驻顶部菜单栏（不占程序坞图标）。
+
+- **菜单栏与弹出面板**：展示上海自然日「今天」的 API 折算估值（USD）、Tokens 与请求汇总、各活跃账户额度窗口与 Codex 额外 Credits 余额，支持在设置里切换纯图标、最高窗口比例、今日估值与双微条四种菜单栏形态，点击账户卡片可原地展开次级窗口，点击刷新会通过本机 `meterleaf-collector sync --json` 触发同步并更新摘要。
+- **采集器设置窗口**：提供「通用与连接」「采集来源」「OTEL 中继」「规则与任务」「状态与日志」五个原生页面，覆盖服务端地址与连通测试、SMAppService 后台任务与登录自启、各来源路径与开关、OTEL 端口定向重启与配置片段复制、归账规则与额外任务的只读查看和一键运行，以及本机队列状态与日志查看。界面进程不读取明文写入密钥，也不直接打开 `state.sqlite`，退出菜单栏界面不影响后台定时同步与 OTEL 中继继续运行。
 
 ## 首次接入
 
@@ -359,7 +364,7 @@ meterleaf-collector statusline-cache ~/.cache/claude-statusline/rate-limits.tsv
 
 每轮推送成功后，采集器向服务端读取一份订阅账户的额度摘要，写到数据目录下的 `quota-summary.json`，只有当前用户可读。本机的 Claude Code 会话或其他脚本读这份文件，就能在开工前看到每个订阅账户还剩多少额度，判断该用哪个账户，不需要登录网页。
 
-- **内容**：每个订阅账户的展示名、套餐和各额度窗口（5 小时、7 天、Fable 周额度、Antigravity 的两个额度池、按月额度），每个窗口带已用百分比、重置时间、采样时间，以及按本周期花费速度折算的剩余金额。Claude、Gemini 池和 Codex 的 5 小时窗口、已到期或未计价的窗口没有剩余金额。服务端最多每 5 分钟更新一次摘要，各窗口的采样时间照实给出。API 账户、已归档和已隐藏的账户不列出，网页上设置的别名和账户合并都已应用。文件里没有邮箱、用量明细或密钥。
+- **内容**：包含上海自然日「今天」的累计标准 API USD 估值、Tokens、请求数与缓存命中率，以及各订阅账户和带有效额度窗口或额外 Credits 余额的活跃账户。每个账户附带展示名、套餐、共享标记、额外 Credits 余额和各额度窗口（5 小时、7 天、Fable 周额度、Antigravity 的两个额度池、按月额度），每个窗口带已用百分比、重置时间、采样时间、本周期已用金额、整周期预估、剩余金额与节奏预测。已归档和已隐藏的账户不列出，网页上设置的别名和账户合并都已应用。文件里没有邮箱、请求明细或密钥。
 - **本机登录**：文件同时记下这台电脑各入口当前登录的账户，包括每个 Claude 配置目录、每个 Antigravity 实例（默认实例和 `antigravity-cli-<名字>`）以及 Codex 各通道。账户标识与摘要中每个账户的 `members` 同一格式，合并过的账户也能对上。
 - **取不到时**：服务端还在首次计算报表、尚未升级到提供摘要的版本，或网络不通时，保留上一份文件不动。读取方按 `fetchedAt` 判断新旧。原因在情况变化时写一行到后台任务日志，恢复时也写一行。
 

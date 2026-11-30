@@ -59,7 +59,9 @@ interface AppOptions {
   /** 本机采集器的推送入口；未配置写入密钥时不注册。 */
   ingest?: IngestTarget;
   /** 采集器凭写入密钥读取的订阅额度摘要；需同时配置 ingest。 */
-  quotaSummary?: () => Promise<QuotaSummary>;
+  quotaSummary?: (options?: {
+    activeRefresh?: boolean;
+  }) => Promise<QuotaSummary>;
   /** 未配置时不做认证，由部署方在反向代理层负责。 */
   githubAuth?: GithubAuthConfig;
   githubClient?: GithubClient;

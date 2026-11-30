@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createSub2ApiConnector } from "../connectors/sub2api";
 import { LedgerStore } from "../storage/ledger";
-import type { DateRange } from "../shared/date-range";
+import { shanghaiDate, type DateRange } from "../shared/date-range";
 import { createDemoLedger } from "../web/demo/ledger";
 import { createApp } from "./app";
 import { readConfig } from "./config";
@@ -15,25 +15,35 @@ import { CommandCodeQuotaRefresher } from "./commandcode";
 import { ref } from "../domain/account-merge";
 import { ViewService } from "./view-service";
 import type { ViewQuery } from "../shared/ledger-view";
-import { buildQuotaSummary } from "../shared/quota-summary";
+import { buildQuotaSummary, buildTodaySummary } from "../shared/quota-summary";
 
 const logger = createDiagnosticsLogger();
 /**
  * 每次刷新都要重算一份报表并临时补上未提交的新推送，采集器每分钟读取一次；
- * 摘要最多每 5 分钟刷新一次，其余读取直接返回缓存，窗口自带采样时间。
+ * 常规读取最多每 5 分钟刷新一次，手动活跃刷新（?refresh=1）受短冷却保护。
  */
 const QUOTA_SUMMARY_REFRESH_MS = 5 * 60_000;
-/** 额度摘要只用账户窗口；取总览最小的报表，采集器读取时顺带让它跟上新快照。 */
-const QUOTA_SUMMARY_QUERY: ViewQuery = {
-  filter: { days: 1, model: "all", account: "all", search: "" },
-  unit: "usd",
-  granularity: "day",
-  dimension: "model",
-  page: 0,
-  pageSize: 1,
-  sort: "occurredAt",
-  desc: true,
-};
+const QUOTA_SUMMARY_ACTIVE_COOLDOWN_MS = 15_000;
+
+/** 按上海自然日查询当日报表，同时产出账户额度窗口与今日累计估值。 */
+function quotaSummaryQuery(date: string): ViewQuery {
+  return {
+    filter: {
+      days: 1,
+      dateRange: { from: date, to: date },
+      model: "all",
+      account: "all",
+      search: "",
+    },
+    unit: "usd",
+    granularity: "hour",
+    dimension: "account",
+    page: 0,
+    pageSize: 1,
+    sort: "occurredAt",
+    desc: true,
+  };
+}
 let stage = "configuration";
 
 /** 单进程拥有账本与采集任务；退出时先停止采集，再关闭数据库。 */
@@ -139,36 +149,55 @@ async function main() {
       )
     : null;
   let quotaSummaryRefreshedAt = 0;
-  // TEMP(quota-drift): 追踪账本 revision，仅在有新写入或套餐变更时等待刷新，空闲时保持零开销缓存。
+  let quotaSummaryDate = "";
+  // TEMP(quota-drift): 追踪账本 revision，仅在有新写入或账户展示变更时等待刷新，空闲时保持零开销缓存。
   let quotaSummaryRevision = -1;
+  const invalidateQuotaSummary = () => {
+    quotaSummaryRefreshedAt = 0;
+    quotaSummaryRevision = -1;
+  };
   const app = createApp({
     githubAuth: config.githubAuth,
     accountMerge: store
       ? {
           read: () => store.accountMergeState(),
-          write: (id, targetId) => store.setAccountMerge(id, targetId),
+          write: (id, targetId) => {
+            const result = store.setAccountMerge(id, targetId);
+            invalidateQuotaSummary();
+            return result;
+          },
         }
       : undefined,
     accountArchive: store
       ? {
           read: () => store.archivedAccounts(),
-          write: (id, archived) => store.setAccountArchived(id, archived),
+          write: (id, archived) => {
+            const result = store.setAccountArchived(id, archived);
+            invalidateQuotaSummary();
+            return result;
+          },
           hidden: () => store.hiddenAccounts(),
-          hide: (id) => store.hideAccount(id),
+          hide: (id) => {
+            const result = store.hideAccount(id);
+            invalidateQuotaSummary();
+            return result;
+          },
           aliases: () => store.accountAliases(),
-          setAlias: (id, alias) => store.setAccountAlias(id, alias),
+          setAlias: (id, alias) => {
+            const result = store.setAccountAlias(id, alias);
+            invalidateQuotaSummary();
+            return result;
+          },
           plans: () => store.accountPlans(),
           setPlan: (id, plan) => {
             const result = store.setAccountPlan(id, plan);
-            quotaSummaryRefreshedAt = 0;
-            quotaSummaryRevision = -1;
+            invalidateQuotaSummary();
             return result;
           },
           shared: () => store.sharedAccounts(),
           setShared: (id, shared) => {
             const result = store.setAccountShared(id, shared);
-            quotaSummaryRefreshedAt = 0;
-            quotaSummaryRevision = -1;
+            invalidateQuotaSummary();
             return result;
           },
         }
@@ -205,18 +234,33 @@ async function main() {
         }
       : undefined,
     quotaSummary: reports
-      ? async () => {
-          // TEMP(quota-drift): 账本有新推送时立刻触发并等待增量刷新，消除 5-6 分钟漂移盲窗。
+      ? async (options) => {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const todayDate = shanghaiDate(nowIso);
+          if (options?.activeRefresh) {
+            for (const refresher of providerQuotaRefreshers) {
+              refresher.updatePresence("collector-quota-summary", true);
+            }
+          }
+          // TEMP(quota-drift): 账本有新推送、跨自然日或手动刷新越过冷却时等待增量刷新，消除漂移盲窗。
           const currentRevision = store!.revision();
           const revisionChanged = currentRevision !== quotaSummaryRevision;
+          const dateChanged = todayDate !== quotaSummaryDate;
+          const activeDue =
+            Boolean(options?.activeRefresh) &&
+            nowMs - quotaSummaryRefreshedAt >= QUOTA_SUMMARY_ACTIVE_COOLDOWN_MS;
           const refresh =
             revisionChanged ||
-            Date.now() - quotaSummaryRefreshedAt >= QUOTA_SUMMARY_REFRESH_MS;
+            dateChanged ||
+            activeDue ||
+            nowMs - quotaSummaryRefreshedAt >= QUOTA_SUMMARY_REFRESH_MS;
+          const awaitRefresh = revisionChanged || dateChanged || activeDue;
           const view = await reports.read(
-            QUOTA_SUMMARY_QUERY,
+            quotaSummaryQuery(todayDate),
             undefined,
             refresh,
-            revisionChanged,
+            awaitRefresh,
           );
           if (
             refresh &&
@@ -225,6 +269,7 @@ async function main() {
           ) {
             quotaSummaryRefreshedAt = Date.now();
             quotaSummaryRevision = currentRevision;
+            quotaSummaryDate = todayDate;
           }
           return buildQuotaSummary(
             new Date().toISOString(),
@@ -235,6 +280,11 @@ async function main() {
               aliases: store!.accountAliases(),
             },
             store!.accountMembers(),
+            {
+              reportAsOf: view.asOf,
+              reportStatus: view.reportStatus,
+              today: buildTodaySummary(todayDate, view.view),
+            },
           );
         }
       : undefined,

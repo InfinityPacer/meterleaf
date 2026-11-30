@@ -1,10 +1,10 @@
 import Decimal from "decimal.js";
+import type { LedgerView } from "./ledger-view";
 import type { AccountCredits, AccountWindow, LedgerAccount } from "./report";
 
 /**
- * 采集器用写入密钥读取的订阅额度摘要，供本机会话判断该切换哪个账户。
- * 只含订阅账户的展示名、套餐和额度窗口，不含邮箱或用量明细；
- * 归档、隐藏与别名按网页同样的规则在服务端应用，本机不必复制这套展示状态。
+ * 采集器用写入密钥读取的额度与今日用量摘要，供本机会话与原生菜单栏应用展示。
+ * 不含邮箱或请求明细；归档、隐藏、别名与共享标记按网页同样的规则在服务端应用。
  */
 export const QUOTA_SUMMARY_PATH = "/api/collector/v1/quota-summary";
 export const QUOTA_SUMMARY_SCHEMA_VERSION = 1;
@@ -26,6 +26,15 @@ export interface QuotaSummaryWindow {
   state: "active" | "expired" | "unknown";
   /** 本周期剩余部分按当前花费速度折算的金额；没有金额推算的 5 小时窗口（第三方池除外）、已到期或未计价的窗口为 null。 */
   remaining: { usd: string | null };
+  /** 当前周期起点；周期未知或已过期时为 null。 */
+  startsAt?: string | null;
+  stale?: boolean;
+  periodUsd?: string | null;
+  periodRequests?: number | null;
+  periodTokens?: number | null;
+  periodCacheRate?: number | null;
+  estimate?: AccountWindow["estimate"];
+  forecast?: AccountWindow["forecast"];
   // TEMP(quota-drift): 百分比由采样后新增消费推算时透传 true，前端仅显示 `~` 标记。
   estimated?: boolean;
 }
@@ -35,6 +44,9 @@ export interface QuotaSummaryAccount {
   name: string;
   plan: string;
   platform: string | null;
+  kind?: LedgerAccount["kind"];
+  shared?: boolean;
+  sampledAt?: string | null;
   /** 合并到该账户的全部来源账户，格式同 id，本机用它找到自己登录的账户。 */
   members: string[];
   windows: Partial<Record<QuotaSummaryWindowKey, QuotaSummaryWindow>>;
@@ -42,10 +54,37 @@ export interface QuotaSummaryAccount {
   credits?: AccountCredits;
 }
 
+/** 上海自然日（Asia/Shanghai）的当日累计摘要；缺值保持 null，绝不补零。 */
+export interface QuotaSummaryToday {
+  date: string;
+  usd: string | null;
+  incompleteUsd: number;
+  tokens: number | null;
+  incompleteTokens: number;
+  requests: number;
+  cacheRate: number | null;
+}
+
+export interface QuotaSummaryReportStatus {
+  refreshing: boolean;
+  rebuilding?: boolean;
+  lastError: { kind: string; code?: string } | null;
+}
+
 export interface QuotaSummary {
   schemaVersion: typeof QUOTA_SUMMARY_SCHEMA_VERSION;
   asOf: string;
+  /** 报表视图自身的计算时刻；与响应生成时刻 asOf 区分，便于端侧识别刷新延迟。 */
+  reportAsOf?: string;
+  reportStatus?: QuotaSummaryReportStatus;
+  today?: QuotaSummaryToday;
   accounts: QuotaSummaryAccount[];
+}
+
+export interface QuotaSummaryOptions {
+  reportAsOf?: string;
+  reportStatus?: QuotaSummaryReportStatus;
+  today?: QuotaSummaryToday;
 }
 
 export interface AccountDisplayState {
@@ -61,20 +100,74 @@ function remainingUsd(window: AccountWindow) {
   return Decimal.max(new Decimal(estimate).sub(spent), 0).toString();
 }
 
+function hasQuotaOrCredits(account: LedgerAccount): boolean {
+  if (
+    account.fiveHour ||
+    account.sevenDay ||
+    account.sevenDayFable ||
+    account.fiveHourThirdParty ||
+    account.sevenDayThirdParty ||
+    account.monthly
+  ) {
+    return true;
+  }
+  const credits = account.credits;
+  return Boolean(
+    credits &&
+    (credits.unlimited || (credits.hasCredits && credits.balance !== null)),
+  );
+}
+
+/** 从上海自然日的报表视图提取今日累计摘要，全未计价时保留 usd 为 null，无请求时为 0。 */
+export function buildTodaySummary(
+  date: string,
+  view: LedgerView["view"],
+): QuotaSummaryToday {
+  if (view.count === 0) {
+    return {
+      date,
+      usd: "0",
+      incompleteUsd: 0,
+      tokens: 0,
+      incompleteTokens: 0,
+      requests: 0,
+      cacheRate: null,
+    };
+  }
+  return {
+    date,
+    usd: view.usdSummary.hasKnown ? String(view.usdSummary.value) : null,
+    incompleteUsd: view.usdSummary.incompleteRows,
+    tokens: view.tokenSummary.hasKnown ? view.tokenSummary.value : null,
+    incompleteTokens: view.tokenSummary.incompleteRows,
+    requests: view.count,
+    cacheRate: view.cacheRate,
+  };
+}
+
 export function buildQuotaSummary(
   asOf: string,
   accounts: readonly LedgerAccount[],
   display: AccountDisplayState,
   members: Readonly<Record<string, readonly string[]>>,
+  options?: QuotaSummaryOptions,
 ): QuotaSummary {
   const excluded = new Set([...display.archived, ...display.hidden]);
   return {
     schemaVersion: QUOTA_SUMMARY_SCHEMA_VERSION,
     asOf,
+    ...(options?.reportAsOf !== undefined
+      ? { reportAsOf: options.reportAsOf }
+      : {}),
+    ...(options?.reportStatus !== undefined
+      ? { reportStatus: options.reportStatus }
+      : {}),
+    ...(options?.today !== undefined ? { today: options.today } : {}),
     accounts: accounts
       .filter(
         (account) =>
-          account.kind === "subscription" && !excluded.has(account.id),
+          (account.kind === "subscription" || hasQuotaOrCredits(account)) &&
+          !excluded.has(account.id),
       )
       .map((account) => {
         const windows: QuotaSummaryAccount["windows"] = {};
@@ -89,6 +182,28 @@ export function buildQuotaSummary(
             remaining: {
               usd: remainingUsd(window),
             },
+            ...(window.startsAt !== undefined
+              ? { startsAt: window.startsAt }
+              : {}),
+            ...(window.stale !== undefined ? { stale: window.stale } : {}),
+            ...(window.periodUsd !== undefined
+              ? { periodUsd: window.periodUsd }
+              : {}),
+            ...(window.periodRequests !== undefined
+              ? { periodRequests: window.periodRequests }
+              : {}),
+            ...(window.periodTokens !== undefined
+              ? { periodTokens: window.periodTokens }
+              : {}),
+            ...(window.periodCacheRate !== undefined
+              ? { periodCacheRate: window.periodCacheRate }
+              : {}),
+            ...(window.estimate !== undefined
+              ? { estimate: window.estimate }
+              : {}),
+            ...(window.forecast !== undefined
+              ? { forecast: window.forecast }
+              : {}),
             // TEMP(quota-drift): 仅活跃窗口透传漂移估算标记，过期或未知窗口不带标记。
             ...(window.state === "active" && window.estimated
               ? { estimated: true }
@@ -100,6 +215,11 @@ export function buildQuotaSummary(
           name: display.aliases[account.id] ?? account.name,
           plan: account.plan,
           platform: account.platform ?? null,
+          kind: account.kind,
+          ...(account.shared ? { shared: true } : {}),
+          ...(account.sampledAt !== undefined
+            ? { sampledAt: account.sampledAt }
+            : {}),
           members: [...(members[account.id] ?? [account.id])],
           windows,
           ...(account.credits ? { credits: account.credits } : {}),
