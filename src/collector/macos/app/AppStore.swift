@@ -298,18 +298,6 @@ final class AppStore {
     MeterleafFormat.formatUsdCompactMenubar(quotaSummary?.summary.today?.usd)
   }
 
-  var hasMenubarAlert: Bool {
-    if hasSyncFailure || hasConfigError { return true }
-    if let pct = highestMenubarPercent, pct >= 95 { return true }
-    return false
-  }
-
-  var hasMenubarWarn: Bool {
-    guard !hasMenubarAlert else { return false }
-    if let pct = highestMenubarPercent, pct >= 85 { return true }
-    return false
-  }
-
   var reportDelayed: Bool {
     guard let summary = quotaSummary?.summary else { return false }
     if summary.reportStatus?.lastError != nil || summary.reportStatus?.rebuilding == true {

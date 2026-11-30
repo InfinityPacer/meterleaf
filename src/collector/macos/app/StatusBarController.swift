@@ -51,84 +51,49 @@ final class StatusBarController: NSObject {
 
   func updateStatusItemAppearance() {
     guard let button = statusItem.button else { return }
-    let hasAlert = store.hasMenubarAlert
-    let hasWarn = store.hasMenubarWarn
     let isDev = store.isDevBundle
     let mode = store.menubarMode
 
-    // 先重置标题与图像，按当前读数形态绘制高分屏模板矢量
+    // 菜单栏常驻保持克制单色模板风格，不亮红点或染琥珀/告警色，避免持续制造视觉焦虑。
     button.attributedTitle = NSAttributedString(string: "")
     button.title = ""
 
     switch mode {
     case .icon:
-      button.image = renderMenubarImage(
-        drawDot: hasAlert ? .alert : (hasWarn ? .warn : .none),
-        bars: nil,
-        devBadge: isDev
-      )
+      button.image = renderMenubarImage(bars: nil, devBadge: isDev)
       button.imagePosition = .imageOnly
 
     case .percent:
-      button.image = renderMenubarImage(
-        drawDot: hasAlert ? .alert : (hasWarn ? .warn : .none),
-        bars: nil,
-        devBadge: isDev
-      )
+      button.image = renderMenubarImage(bars: nil, devBadge: isDev)
       button.imagePosition = .imageLeading
       let text: String
-      let tintColor: NSColor?
       if let pct = store.highestMenubarPercent {
         text = " \(Int(pct.rounded()))%"
-        if pct >= 95 {
-          tintColor = NSColor(srgbRed: 0.937, green: 0.267, blue: 0.267, alpha: 1)
-        } else if pct >= 85 {
-          tintColor = NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1)
-        } else {
-          tintColor = nil
-        }
       } else {
         text = " —"
-        tintColor = nil
       }
-      button.attributedTitle = styledMenubarTitle(text, color: tintColor)
+      button.attributedTitle = styledMenubarTitle(text)
 
     case .usd:
-      button.image = renderMenubarImage(
-        drawDot: hasAlert ? .alert : (hasWarn ? .warn : .none),
-        bars: nil,
-        devBadge: isDev
-      )
+      button.image = renderMenubarImage(bars: nil, devBadge: isDev)
       button.imagePosition = .imageLeading
-      button.attributedTitle = styledMenubarTitle(" \(store.todayUsdCompact)", color: nil)
+      button.attributedTitle = styledMenubarTitle(" \(store.todayUsdCompact)")
 
     case .bars:
       let dual = store.menubarDualBarPercents
-      button.image = renderMenubarImage(
-        drawDot: hasAlert ? .alert : .none,
-        bars: (dual.short, dual.long),
-        devBadge: isDev
-      )
+      button.image = renderMenubarImage(bars: (dual.short, dual.long), devBadge: isDev)
       button.imagePosition = .imageOnly
     }
   }
 
-  private func styledMenubarTitle(_ text: String, color: NSColor?) -> NSAttributedString {
-    var attrs: [NSAttributedString.Key: Any] = [
+  private func styledMenubarTitle(_ text: String) -> NSAttributedString {
+    let attrs: [NSAttributedString.Key: Any] = [
       .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
     ]
-    if let color {
-      attrs[.foregroundColor] = color
-    }
     return NSAttributedString(string: text, attributes: attrs)
   }
 
-  private enum DotState {
-    case none, warn, alert
-  }
-
   private func renderMenubarImage(
-    drawDot: DotState,
     bars: (Double?, Double?)?,
     devBadge: Bool
   ) -> NSImage {
@@ -140,19 +105,9 @@ final class StatusBarController: NSObject {
     let totalWidth = leafWidth + barsGap + barsWidth + devGap + devWidth
     let height: CGFloat = 18
 
-    let hasColoredElement = drawDot != .none || devBadge || (bars != nil && ((bars?.0 ?? 0) >= 85 || (bars?.1 ?? 0) >= 85))
-
     let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: true) { _ in
-      let strokeColor: NSColor = hasColoredElement ? NSColor.labelColor : NSColor.black
+      let strokeColor: NSColor = devBadge ? NSColor.labelColor : NSColor.black
       self.drawLeaf(in: NSRect(x: 0, y: 1, width: 16, height: 16), color: strokeColor)
-
-      if drawDot != .none {
-        let dotColor = drawDot == .alert
-          ? NSColor(srgbRed: 0.937, green: 0.267, blue: 0.267, alpha: 1)
-          : NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1)
-        dotColor.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 11.5, y: 11.5, width: 4.8, height: 4.8)).fill()
-      }
 
       if let bars {
         let x = leafWidth + barsGap
@@ -163,16 +118,16 @@ final class StatusBarController: NSObject {
       if devBadge {
         let x = leafWidth + barsGap + barsWidth + devGap
         let badgeRect = NSRect(x: x, y: 2.5, width: devWidth, height: 13)
-        NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 0.18).setFill()
+        NSColor.labelColor.withAlphaComponent(0.10).setFill()
         let bg = NSBezierPath(roundedRect: badgeRect, xRadius: 3.5, yRadius: 3.5)
         bg.fill()
-        NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 0.55).setStroke()
+        NSColor.labelColor.withAlphaComponent(0.32).setStroke()
         bg.lineWidth = 0.6
         bg.stroke()
 
         let attrs: [NSAttributedString.Key: Any] = [
-          .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
-          .foregroundColor: NSColor(srgbRed: 0.85, green: 0.47, blue: 0.02, alpha: 1),
+          .font: NSFont.systemFont(ofSize: 8.5, weight: .semibold),
+          .foregroundColor: NSColor.labelColor.withAlphaComponent(0.75),
         ]
         let label = NSAttributedString(string: "DEV", attributes: attrs)
         let size = label.size()
@@ -181,7 +136,7 @@ final class StatusBarController: NSObject {
 
       return true
     }
-    image.isTemplate = !hasColoredElement
+    image.isTemplate = !devBadge
     return image
   }
 
@@ -218,15 +173,7 @@ final class StatusBarController: NSObject {
 
     guard let percent, percent > 0 else { return }
     let clamped = min(max(percent, 0), 100)
-    let fillColor: NSColor
-    if clamped >= 95 {
-      fillColor = NSColor(srgbRed: 0.937, green: 0.267, blue: 0.267, alpha: 1)
-    } else if clamped >= 85 {
-      fillColor = NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1)
-    } else {
-      fillColor = baseColor
-    }
-    fillColor.setFill()
+    baseColor.setFill()
     let fillWidth = max(2.5, rect.width * CGFloat(clamped / 100.0))
     let fillRect = NSRect(x: rect.minX, y: rect.minY, width: fillWidth, height: rect.height)
     NSBezierPath(roundedRect: fillRect, xRadius: 1.25, yRadius: 1.25).fill()
