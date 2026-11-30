@@ -5,12 +5,18 @@ import { defaultPriceBook } from "../src/domain/default-prices";
 import { priceBookSchema, valueUsage } from "../src/domain/pricing";
 import type { UsageFact } from "../src/domain/connector";
 import type { DateRange } from "../src/shared/date-range";
-import type { UsdBasis } from "../src/shared/report";
 
 test("live config is explicit and errors never repeat credentials", () => {
   expect(() => readConfig({})).toThrow(
     "Live mode needs SUB2API_DATABASE_URL, METERLEAF_INGEST_KEYS or METERLEAF_COMMAND_CODE_KEY",
   );
+  // 旧 .env 仍可能保留已废弃的 METERLEAF_USD_BASIS，启动时宽容忽略不报错。
+  expect(
+    readConfig({
+      METERLEAF_DEMO: "true",
+      METERLEAF_USD_BASIS: "subscription",
+    }).METERLEAF_DEMO,
+  ).toBe("true");
   // Compose 未填写时传入空字符串，只接入采集器也能启动。
   const pushOnly = readConfig({
     SUB2API_DATABASE_URL: "",
@@ -92,12 +98,11 @@ test("ledger route validates range and never falls back to demonstration on fail
 test("ledger route validates and forwards custom date ranges", async () => {
   const calls: {
     days: number;
-    usdBasis: UsdBasis | undefined;
     dateRange: DateRange | undefined;
   }[] = [];
   const app = createApp({
-    snapshot: (days, usdBasis, dateRange) => {
-      calls.push({ days, usdBasis, dateRange });
+    snapshot: (days, dateRange) => {
+      calls.push({ days, dateRange });
       return {
         mode: "live",
         asOf: "2026-09-08T00:00:00Z",
@@ -114,10 +119,15 @@ test("ledger route validates and forwards custom date ranges", async () => {
     expect(calls).toEqual([
       {
         days: 30,
-        usdBasis: "api",
         dateRange: { from: "2026-02-28", to: "2026-03-02" },
       },
     ]);
+
+    // 兼容旧版前端缓存参数，/api/view 宽容忽略历史 usdBasis 不报 400。
+    expect((await app.inject("/api/view?usdBasis=api")).statusCode).toBe(200);
+    expect(
+      (await app.inject("/api/view?usdBasis=subscription")).statusCode,
+    ).toBe(200);
 
     for (const path of [
       "/api/ledger?from=2026-02-28",
@@ -128,12 +138,12 @@ test("ledger route validates and forwards custom date ranges", async () => {
     ]) {
       expect((await app.inject(path)).statusCode).toBe(400);
     }
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(3);
   } finally {
     await app.close();
   }
 });
-test("Astra subscription long context does not inherit the API 2x rate", () => {
+test("Astra long context applies the standard API 2x rate", () => {
   const book = priceBookSchema.parse(defaultPriceBook);
   const fact: UsageFact = {
     sourceId: "test",
@@ -155,13 +165,9 @@ test("Astra subscription long context does not inherit the API 2x rate", () => {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
-  expect(valueUsage(fact, book).credits.amount).toBeNull();
-  expect(valueUsage(fact, book).usd.amount).toBe("3.05");
-  expect(valueUsage(fact, book, "api").usd.amount).toBe("6.075");
-  expect(valueUsage(fact, book, "api").credits.amount).toBeNull();
+  expect(valueUsage(fact, book).usd.amount).toBe("6.075");
 });
 test("Sol uses published promotional rates without an extra uniform 20 percent discount", () => {
   const fact: UsageFact = {
@@ -184,9 +190,7 @@ test("Sol uses published promotional rates without an extra uniform 20 percent d
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
   expect(valueUsage(fact, defaultPriceBook).usd.amount).toBe("2.44");
-  expect(valueUsage(fact, defaultPriceBook).credits.amount).toBeNull();
 });

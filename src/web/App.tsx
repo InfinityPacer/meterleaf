@@ -53,13 +53,10 @@ import type {
   LedgerRecord,
   ReportFilter,
   ReportUnit,
-  UsdBasis,
 } from "../shared/report";
 import { createDemoLedger, demoLifetimeTotals } from "./demo/ledger";
 import {
   createLedgerView,
-  withUsdVariants,
-  selectUsdView,
   type LedgerView,
   type ReportBuilding,
   type ViewQuery,
@@ -214,41 +211,23 @@ const initialFilter: ReportFilter = {
   search: "",
 };
 
-function readStoredUsdBasis(): UsdBasis | null {
-  try {
-    const value = localStorage.getItem("meterleaf-usd-basis");
-    return value === "api" || value === "subscription" ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 async function readLedger(
   viewQuery: ViewQuery,
-  usdBasis?: UsdBasis,
   signal?: AbortSignal,
   refresh = true,
   timeoutMs?: number,
 ): Promise<LedgerView> {
   const { filter } = viewQuery;
   if (import.meta.env.VITE_METERLEAF_DEMO === "true") {
-    const demo = (basis: UsdBasis) => {
-      const snapshot = createDemoLedger(basis);
-      return {
-        ...createLedgerView(snapshot, viewQuery),
-        lifetimeTotals: demoLifetimeTotals(snapshot),
-      };
+    const snapshot = createDemoLedger();
+    return {
+      ...createLedgerView(snapshot, viewQuery),
+      lifetimeTotals: demoLifetimeTotals(snapshot),
     };
-    return withUsdVariants(
-      demo("subscription"),
-      demo("api"),
-      usdBasis ?? "subscription",
-    );
   }
   const params = new URLSearchParams(
     filter.dateRange ?? { days: String(filter.days) },
   );
-  if (usdBasis) params.set("usdBasis", usdBasis);
   if (!refresh) params.set("refresh", "false");
   for (const key of ["model", "account", "search"] as const)
     params.set(key, filter[key]);
@@ -320,7 +299,6 @@ function readAccountTrend(
       sort: "occurredAt",
       desc: true,
     },
-    undefined,
     signal,
     refresh,
   );
@@ -420,7 +398,6 @@ function AccountRow({
   asOf,
   onOpen,
   archived = false,
-  usdBasis,
   compactUsage = false,
   usage,
 }: {
@@ -428,7 +405,6 @@ function AccountRow({
   asOf: string;
   onOpen: () => void;
   archived?: boolean;
-  usdBasis: UsdBasis;
   compactUsage?: boolean;
   usage?: AccountLifetime;
 }) {
@@ -612,7 +588,6 @@ function AccountRow({
                     accountId={account.id}
                     load={readAccountTrend}
                     metric="usd"
-                    usdBasis={usdBasis}
                   />
                 )}
               </span>
@@ -653,7 +628,6 @@ function OverviewQuotas({
   onRequests,
   renderActions,
   accountUsage,
-  usdBasis,
   compactUsage = false,
 }: {
   accounts: LedgerAccount[];
@@ -678,7 +652,6 @@ function OverviewQuotas({
   onRequests: (account: LedgerAccount) => void;
   renderActions: (account: LedgerAccount) => ReactNode;
   accountUsage?: Record<string, AccountLifetime>;
-  usdBasis: UsdBasis;
   compactUsage?: boolean;
 }) {
   const sorting = editingOrder && !showArchived;
@@ -696,7 +669,6 @@ function OverviewQuotas({
         account={account}
         asOf={asOf}
         archived={showArchived}
-        usdBasis={usdBasis}
         compactUsage={compactUsage}
         usage={accountUsage?.[account.id]}
         onOpen={() =>
@@ -919,9 +891,6 @@ export function App() {
     prefs.unit,
     page === "overview" ? "tokens" : "usd",
   );
-  const [usdBasisOverride, setUsdBasisOverride] = useState<UsdBasis | null>(
-    readStoredUsdBasis,
-  );
   const [granularity, setGranularity] = useScopedPreference<Granularity>(
     viewScope,
     "granularity",
@@ -1024,7 +993,6 @@ export function App() {
       const failed = client.getQueryState(queryKey)?.status === "error";
       return readLedger(
         viewQuery,
-        undefined,
         signal,
         failed || !cached?.reportStatus?.refreshing,
         cached ? undefined : INITIAL_LEDGER_READ_TIMEOUT_MS,
@@ -1078,16 +1046,7 @@ export function App() {
   useEffect(() => {
     document.title = `${pages.find((item) => item.id === page)?.name} · Meterleaf`;
   }, [page]);
-  const selectedView = useMemo(
-    () =>
-      query.data
-        ? selectUsdView(
-            query.data,
-            usdBasisOverride ?? query.data.usdBasis ?? "subscription",
-          )
-        : undefined,
-    [query.data, usdBasisOverride],
-  );
+  const selectedView = query.data;
   const accountAliases = accountArchive.data?.aliases;
   const snapshot = useMemo(
     () => selectedView && withAccountAliases(selectedView, accountAliases),
@@ -1101,13 +1060,7 @@ export function App() {
   const quotaSnapshot =
     snapshot ??
     (lastSnapshot
-      ? withAccountAliases(
-          selectUsdView(
-            lastSnapshot,
-            usdBasisOverride ?? lastSnapshot.usdBasis ?? "subscription",
-          ),
-          accountAliases,
-        )
+      ? withAccountAliases(lastSnapshot, accountAliases)
       : undefined);
   /** 重命名对话框需要上游原名作为默认值，别名清空后恢复它。 */
   const upstreamAccountName = (id: string) =>
@@ -1154,7 +1107,6 @@ export function App() {
     filter.account,
     { archived: archivedIds, hidden: hiddenIds },
   );
-  const usdBasis = usdBasisOverride ?? snapshot?.usdBasis ?? "subscription";
   const showArchivedAccounts = (show: boolean) => {
     setEditingAccountOrder(false);
     setShowArchived(show);
@@ -1387,19 +1339,12 @@ export function App() {
   const unitView = rangePending ? undefined : view?.units[unit];
   const totalSummary = unitView?.totalSummary ?? emptySummary;
   const total = totalSummary.value;
-  const usdNote = usdBasis === "subscription" ? "订阅等价" : "标准 API";
+  const usdNote = "标准 API 估值";
   const summaryAsOf = snapshot?.asOf ?? new Date().toISOString();
   // 首页历史至今读全历史累计，其它范围与统计报表都读当前报表结果。
   const usageSummary =
     page === "overview" && allTime && quotaSnapshot?.lifetimeTotals
-      ? summaryFromLifetime(
-          quotaSnapshot.lifetimeTotals,
-          // 全历史累计同时带两种美元口径，订阅等价下附上标准 API 总额供对照。
-          usdBasis === "subscription" &&
-            numericAmount(quotaSnapshot.lifetimeTotals.apiUsd) !== null
-            ? `订阅等价 · 标准 API ${amount(numericAmount(quotaSnapshot.lifetimeTotals.apiUsd), "usd")}`
-            : usdNote,
-        )
+      ? summaryFromLifetime(quotaSnapshot.lifetimeTotals, usdNote)
       : view && !rangePending
         ? summaryFromView(
             view,
@@ -1736,18 +1681,6 @@ export function App() {
                   ]}
                 />
               )}
-              <Segmented
-                label="计价口径"
-                value={usdBasis}
-                onChange={(basis) => {
-                  setUsdBasisOverride(basis);
-                  localStorage.setItem("meterleaf-usd-basis", basis);
-                }}
-                options={[
-                  { value: "subscription", label: "订阅等价" },
-                  { value: "api", label: "标准 API" },
-                ]}
-              />
               {mobile && page === "overview" && (
                 <>
                   <Segmented
@@ -1894,7 +1827,6 @@ export function App() {
                   asOf={quotaAsOf}
                   accountUsage={snapshot?.view.accountUsage}
                   compactUsage={smallScreen}
-                  usdBasis={usdBasis}
                   onOpen={setSelectedAccount}
                   onRequests={(account) => openAccountRequests(account.id)}
                   renderActions={renderAccountActions}

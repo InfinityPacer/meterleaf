@@ -42,7 +42,6 @@ function usage(overrides: Partial<UsageFact> = {}): UsageFact {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: { session_id: session, attribution: "timeline" },
     ...overrides,
   };

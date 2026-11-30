@@ -107,7 +107,6 @@ function usage(): StoredUsage {
     gatewayCost: "9",
     gatewayBilled: "8",
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {
       requested_model: "requested-model",
       requested_reasoning_effort: "high",
@@ -133,10 +132,9 @@ function sampledCharges(endInclusive: string) {
     (Date.parse(endInclusive) - Date.parse("2026-09-08T00:00:00.000Z")) /
     3_600_000;
   return endInclusive === now
-    ? { usd: "3", credits: "6" }
+    ? { usd: "3" }
     : {
         usd: new Decimal(hours).div(12).toString(),
-        credits: new Decimal(hours).div(6).toString(),
       };
 }
 
@@ -154,12 +152,11 @@ test("exports stable account identity and record projection helpers", () => {
   expect(resolver("test", "cycle-a")).toBe(ref("test", "cycle-a"));
   expect(resolver("test", "missing")).toBe(ref("test", "missing"));
 
-  const record = toLedgerRecord(usage(), resolver, "api");
+  const record = toLedgerRecord(usage(), resolver);
   expect(record).toMatchObject({
     id: "test:usage-1",
     accountId: "test:root",
     usd: "0.000253",
-    credits: null,
     details: {
       requestedModel: "requested-model",
       sentModel: "sent-model",
@@ -169,7 +166,7 @@ test("exports stable account identity and record projection helpers", () => {
       firstTokenMs: 4,
     },
   });
-  expect(record.valuation?.usdBasis).toBe("api");
+  expect(record.valuation?.usd.amount).toBe("0.000253");
 });
 
 test("quota reader sums through now and estimates only through sampledAt", () => {
@@ -182,9 +179,7 @@ test("quota reader sums through now and estimates only through sampledAt", () =>
   const view = quotaView(history, reader, now)!;
 
   expect(view.periodUsd).toBe("3");
-  expect(view.periodCredits).toBe("6");
   expect(fullWeekEstimate(view)).toBe("10");
-  expect(fullWeekEstimate(view, "credits")).toBe("20");
   expect(calls).toContainEqual(["2026-09-08T00:00:00.000Z", now]);
   for (const sample of history)
     expect(calls).toContainEqual([
@@ -204,7 +199,7 @@ test("quota reader is not called for unknown or expired windows", () => {
   let calls = 0;
   const reader: QuotaChargeReader = () => {
     calls += 1;
-    return { usd: "1", credits: "1" };
+    return { usd: "1" };
   };
   expect(
     quotaView([quota("seven-day", 10, { resetsAt: null })], reader, now)!.state,
@@ -225,7 +220,7 @@ test("quota reader is not called for unknown or expired windows", () => {
 });
 
 test("indexed snapshot aggregates child quotas without reading usage and keeps observed deleted accounts", () => {
-  const calls: [string, string, string, string][] = [];
+  const calls: [string, string, string][] = [];
   const snapshot = indexedSnapshot(
     {
       book: defaultPriceBook,
@@ -234,9 +229,8 @@ test("indexed snapshot aggregates child quotas without reading usage and keeps o
     },
     { status: () => syncStatus },
     now,
-    "subscription",
-    (accountId, startInclusive, endInclusive, basis) => {
-      calls.push([accountId, startInclusive, endInclusive, basis]);
+    (accountId, startInclusive, endInclusive) => {
+      calls.push([accountId, startInclusive, endInclusive]);
       return sampledCharges(endInclusive);
     },
     [ref("test", "deleted")],
@@ -249,12 +243,8 @@ test("indexed snapshot aggregates child quotas without reading usage and keeps o
   ]);
   expect(snapshot.accounts[0]!.sevenDay).toMatchObject({
     periodUsd: "3",
-    periodCredits: "6",
   });
   expect(fullWeekEstimate(snapshot.accounts[0]!.sevenDay!)).toBe("10");
-  expect(fullWeekEstimate(snapshot.accounts[0]!.sevenDay!, "credits")).toBe(
-    "20",
-  );
   expect(snapshot.accounts[1]).toMatchObject({
     name: "Account deleted",
     plan: "未提供",
@@ -262,25 +252,17 @@ test("indexed snapshot aggregates child quotas without reading usage and keeps o
     fiveHour: null,
     sevenDay: null,
   });
-  expect(calls).toContainEqual([
-    "test:root",
-    "2026-09-08T00:00:00.000Z",
-    now,
-    "subscription",
-  ]);
+  expect(calls).toContainEqual(["test:root", "2026-09-08T00:00:00.000Z", now]);
   for (const sample of quotaHistory())
     expect(calls).toContainEqual([
       "test:root",
       "2026-09-08T00:00:00.000Z",
       sample.fact.sampledAt!,
-      "subscription",
     ]);
   expect(
     calls.every(
-      ([id, start, , basis]) =>
-        id === "test:root" &&
-        start === "2026-09-08T00:00:00.000Z" &&
-        basis === "subscription",
+      ([id, start]) =>
+        id === "test:root" && start === "2026-09-08T00:00:00.000Z",
     ),
   ).toBe(true);
   expect(snapshot.pricing).toEqual({
@@ -296,7 +278,6 @@ test("the Fable weekly window reads only Fable usage and still estimates its bud
     scopes.push(modelScope);
     return {
       usd: new Decimal(sampledCharges(end).usd).mul(2).toString(),
-      credits: null,
     };
   };
   const view = quotaView(quotaHistory("seven-day-fable", 10), reader, now)!;
@@ -411,7 +392,7 @@ test("a new cycle or percent rollback estimates only its current monotonic segme
   }
 });
 
-test("real indexed and row snapshots agree on multi-point weekly and Fable estimates in both USD bases", () => {
+test("real indexed and row snapshots agree on multi-point weekly and Fable estimates", () => {
   const store = new LedgerStore(":memory:", defaultPriceBook);
   const index = new ReportIndex(":memory:");
   try {
@@ -439,40 +420,29 @@ test("real indexed and row snapshots agree on multi-point weekly and Fable estim
     );
     const resolver = createAccountResolver(store.accounts());
     index.replace(store.usage().map((row) => toLedgerRecord(row, resolver)));
-    for (const basis of ["subscription", "api"] as const) {
-      const rows = liveSnapshot(
-        store,
-        { status: () => syncStatus },
-        7,
-        now,
-        basis,
-      );
-      const indexed = indexedSnapshot(
-        store,
-        { status: () => syncStatus },
-        now,
-        basis,
-        (accountId, start, end, selectedBasis, scope) =>
-          index.sumWindow(accountId, start, end, selectedBasis, scope),
-      );
-      const rowAccount = rows.accounts.find((item) => item.id === "test:root")!;
-      const indexedAccount = indexed.accounts.find(
-        (item) => item.id === "test:root",
-      )!;
-      expect(indexedAccount.sevenDay).toEqual(rowAccount.sevenDay);
-      expect(indexedAccount.sevenDayFable).toEqual(rowAccount.sevenDayFable);
-      const valuation = valueUsage(records[0]!, defaultPriceBook);
-      const charge =
-        basis === "api" ? valuation.apiUsd : valuation.subscriptionUsd;
-      expect(fullWeekEstimate(indexedAccount.sevenDayFable!)).toBe(
-        new Decimal(charge.amount!).mul(10).toString(),
-      );
-      expect(indexedAccount.sevenDayFable?.periodUsd).toBe(
-        new Decimal(charge.amount!).mul(3).toString(),
-      );
-      expect(indexedAccount.sevenDayFable?.periodRequests).toBe(3);
-      expect(indexedAccount.sevenDay?.periodRequests).toBe(6);
-    }
+    const rows = liveSnapshot(store, { status: () => syncStatus }, 7, now);
+    const indexed = indexedSnapshot(
+      store,
+      { status: () => syncStatus },
+      now,
+      (accountId, start, end, scope) =>
+        index.sumWindow(accountId, start, end, scope),
+    );
+    const rowAccount = rows.accounts.find((item) => item.id === "test:root")!;
+    const indexedAccount = indexed.accounts.find(
+      (item) => item.id === "test:root",
+    )!;
+    expect(indexedAccount.sevenDay).toEqual(rowAccount.sevenDay);
+    expect(indexedAccount.sevenDayFable).toEqual(rowAccount.sevenDayFable);
+    const charge = valueUsage(records[0]!, defaultPriceBook).usd;
+    expect(fullWeekEstimate(indexedAccount.sevenDayFable!)).toBe(
+      new Decimal(charge.amount!).mul(10).toString(),
+    );
+    expect(indexedAccount.sevenDayFable?.periodUsd).toBe(
+      new Decimal(charge.amount!).mul(3).toString(),
+    );
+    expect(indexedAccount.sevenDayFable?.periodRequests).toBe(3);
+    expect(indexedAccount.sevenDay?.periodRequests).toBe(6);
   } finally {
     index.close();
     store.close();
@@ -498,7 +468,6 @@ test("previous weekly estimate covers the first 2% and yields linearly to the cu
     const factor = start === "2026-09-01T00:00:00.000Z" ? 1 : 2;
     return {
       usd: String(percent! * factor),
-      credits: String(percent! * factor * 10),
     };
   };
   // 上一周期每 1% 为 1，本周期为 2；2% 以后每个百分点本周期权重加 10%，粗估同样参与。
@@ -514,10 +483,7 @@ test("previous weekly estimate covers the first 2% and yields linearly to the cu
       now,
     )!;
     expect(fullWeekEstimate(result)).toBe(expected);
-    expect(fullWeekEstimate(result, "credits")).toBe(
-      new Decimal(expected).mul(10).toString(),
-    );
-    expect(result.estimate.methods).toEqual({ usd: method, credits: method });
+    expect(result.estimate.methods).toEqual({ usd: method });
     expect(result.periodUsd).toBe("42");
     expect(result.percent).toBe(current[count - 1]!.fact.percent);
   }
@@ -530,9 +496,7 @@ test("historical fallback never crosses sources or reuses a distant or too-small
     resetsAt: "2026-09-08T00:00:00.000Z",
   });
   const reader: QuotaChargeReader = (start) =>
-    start === "2026-09-08T00:00:00.000Z"
-      ? { usd: "2", credits: "20" }
-      : { usd: "10", credits: "100" };
+    start === "2026-09-08T00:00:00.000Z" ? { usd: "2" } : { usd: "10" };
   const borrowed = quotaView([prior, current], reader, now)!;
   expect(borrowed.estimate.methods?.usd).toBe("previous-period");
   expect(fullWeekEstimate(borrowed)).toBe("100");
@@ -553,8 +517,7 @@ test("historical fallback never crosses sources or reuses a distant or too-small
       quotaView([incompatible, current], reader, now)!.estimate,
     ).toMatchObject({
       usd: "200",
-      credits: "2000",
-      methods: { usd: "rough", credits: "rough" },
+      methods: { usd: "rough" },
     });
   }
 });
@@ -593,35 +556,25 @@ test("row and indexed snapshots read the previous cycle outside the selected rep
     );
     const resolver = createAccountResolver(store.accounts());
     index.replace(store.usage().map((row) => toLedgerRecord(row, resolver)));
-    for (const basis of ["subscription", "api"] as const) {
-      const rows = liveSnapshot(
-        store,
-        { status: () => syncStatus },
-        1,
-        now,
-        basis,
-      );
-      const indexed = indexedSnapshot(
-        store,
-        { status: () => syncStatus },
-        now,
-        basis,
-        (accountId, start, end, selectedBasis, scope) =>
-          index.sumWindow(accountId, start, end, selectedBasis, scope),
-      );
-      expect(indexed.accounts[0]!.sevenDay).toEqual(rows.accounts[0]!.sevenDay);
-      const valued = valueUsage(records[0]!, defaultPriceBook);
-      const charge = basis === "api" ? valued.apiUsd : valued.subscriptionUsd;
-      expect(rows.accounts[0]!.sevenDay).toMatchObject({
-        periodUsd: charge.amount,
-        periodRequests: 1,
-        estimate: { methods: { usd: "previous-period" } },
-      });
-      expect(fullWeekEstimate(rows.accounts[0]!.sevenDay!)).toBe(
-        new Decimal(charge.amount!).mul(10).toString(),
-      );
-      expect(rows.records).toHaveLength(1);
-    }
+    const rows = liveSnapshot(store, { status: () => syncStatus }, 1, now);
+    const indexed = indexedSnapshot(
+      store,
+      { status: () => syncStatus },
+      now,
+      (accountId, start, end, scope) =>
+        index.sumWindow(accountId, start, end, scope),
+    );
+    expect(indexed.accounts[0]!.sevenDay).toEqual(rows.accounts[0]!.sevenDay);
+    const charge = valueUsage(records[0]!, defaultPriceBook).usd;
+    expect(rows.accounts[0]!.sevenDay).toMatchObject({
+      periodUsd: charge.amount,
+      periodRequests: 1,
+      estimate: { methods: { usd: "previous-period" } },
+    });
+    expect(fullWeekEstimate(rows.accounts[0]!.sevenDay!)).toBe(
+      new Decimal(charge.amount!).mul(10).toString(),
+    );
+    expect(rows.records).toHaveLength(1);
   } finally {
     index.close();
     store.close();
@@ -648,7 +601,6 @@ test("rough current usage stays out within 2% and takes over by 12% without mult
       12;
     return {
       usd: String(percent! * (start.startsWith("2026-09-08") ? 20 : 10)),
-      credits: null,
     };
   };
   for (const [count, expected, method] of [
@@ -697,14 +649,12 @@ test("an early-reset previous cycle is borrowed only up to the current start, sk
   const current = quota("seven-day", 1);
   const samples = [...older, ...truncated, late, ...unstarted, current];
   const read: QuotaChargeReader = (start, end) => {
-    if (start === "2026-09-08T00:00:00.000Z")
-      return { usd: "2", credits: null };
-    if (end === late.fact.sampledAt) return { usd: "10000", credits: null };
+    if (start === "2026-09-08T00:00:00.000Z") return { usd: "2" };
+    if (end === late.fact.sampledAt) return { usd: "10000" };
     const percent = samples.find((sample) => sample.fact.sampledAt === end)!
       .fact.percent!;
     return {
       usd: String(percent * (start === "2026-09-01T12:00:00.000Z" ? 10 : 50)),
-      credits: null,
     };
   };
   const result = quotaView(samples, read, now)!;
@@ -726,9 +676,7 @@ test("an immediate previous cycle too small to estimate is not skipped for an ol
   });
   const current = quota("seven-day", 1);
   const read: QuotaChargeReader = (start) =>
-    start === "2026-09-08T00:00:00.000Z"
-      ? { usd: "2", credits: null }
-      : { usd: "10", credits: null };
+    start === "2026-09-08T00:00:00.000Z" ? { usd: "2" } : { usd: "10" };
   const result = quotaView([...older, immediate, current], read, now)!;
   expect(result.estimate.methods?.usd).toBe("rough");
   expect(fullWeekEstimate(result)).toBe("200");

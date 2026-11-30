@@ -35,13 +35,11 @@ export function summaryFromLifetime(
 ): UsageSummaryData {
   const { input, cacheRead, cacheWrite, output, total } = totals.tokens;
   const usd = numericAmount(totals.usd);
-  const credits = numericAmount(totals.credits);
   const days = totals.from ? spanDays(totals.from, totals.asOf) : null;
   return {
     tokens: total,
     tokensIncomplete: totals.tokens.incomplete > 0,
     usd,
-    credits: credits ? credits : null,
     requests: totals.count,
     cacheRate: inputSideRate(input, cacheRead, cacheWrite),
     composition: { input, cacheRead, cacheWrite, output },
@@ -77,10 +75,6 @@ export function summaryFromView(
     tokens,
     tokensIncomplete: view.tokenSummary.incompleteRows > 0,
     usd,
-    credits:
-      view.creditsSummary.hasKnown && view.creditsSummary.value
-        ? view.creditsSummary.value
-        : null,
     requests: view.count,
     cacheRate: view.cacheRate,
     composition: {
@@ -151,6 +145,5 @@ export const bucketNames: Record<Granularity, string> = {
 
 export const unitNames: Record<ReportUnit, string> = {
   usd: "费用",
-  credits: "Credits",
   tokens: "Tokens",
 };

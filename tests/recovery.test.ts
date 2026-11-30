@@ -28,7 +28,6 @@ function usage(id: string): UsageFact {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }

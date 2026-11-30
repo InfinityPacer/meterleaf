@@ -537,7 +537,6 @@ function mapUsageRow(row: Row, sourceId: string): UsageFact {
     gatewayCost: decimalText(row.total_cost),
     gatewayBilled: decimalText(row.actual_cost),
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata,
   };
 }

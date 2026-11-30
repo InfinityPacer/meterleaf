@@ -6,8 +6,6 @@ import { GridComponent, TooltipComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import type { EChartsCoreOption } from "echarts/core";
 import type { LedgerView, UnitView } from "../../shared/ledger-view";
-import { selectUsdView } from "../../shared/ledger-view";
-import type { UsdBasis } from "../../domain/pricing";
 import {
   amount,
   compact,
@@ -34,11 +32,10 @@ echarts.use([
 ]);
 
 export type AccountTrendMetric = "tokens" | "requests" | "usd";
-export type MiniTrendMetric =
-  "tokens" | "requests" | "usd" | "credits" | "percent";
+export type MiniTrendMetric = "tokens" | "requests" | "usd" | "percent";
 export type TrendVariant = "line" | "area" | "bar";
 
-/** 查询函数提供近 7 天逐小时报表，并保留原始美元双变体。 */
+/** 查询函数提供近 7 天逐小时报表。 */
 export type AccountTrendLoad = (
   accountId: string,
   signal: AbortSignal,
@@ -50,7 +47,6 @@ export interface AccountTrendProps {
   load: AccountTrendLoad;
   metric?: AccountTrendMetric;
   variant?: TrendVariant;
-  usdBasis?: UsdBasis;
   /** 所在位置已有标题时隐藏趋势说明，完整说明仍保留在 title 与读屏标签中。 */
   hideCaption?: boolean;
 }
@@ -73,7 +69,6 @@ const metricLabels: Record<MiniTrendMetric, string> = {
   tokens: "Tokens",
   requests: "Requests",
   usd: "USD",
-  credits: "Credits",
   percent: "%",
 };
 
@@ -338,7 +333,6 @@ export function AccountTrend({
   load,
   metric = "tokens",
   variant = "area",
-  usdBasis = "subscription",
   hideCaption = false,
 }: AccountTrendProps) {
   const { paused } = useLiveUpdates();
@@ -360,10 +354,7 @@ export function AccountTrend({
     refetchOnWindowFocus: false,
   });
 
-  const selectedView = useMemo(
-    () => (query.data ? selectUsdView(query.data, usdBasis) : undefined),
-    [query.data, usdBasis],
-  );
+  const selectedView = query.data;
   const points = useMemo(
     () =>
       selectedView

@@ -67,8 +67,7 @@ export const priceBookSchema = z
         .object({
           model: z.string().min(1),
           tier: z.enum(["standard", "priority", "flex"]),
-          currency: z.enum(["usd", "credits"]),
-          usdBasis: z.enum(["subscription", "api"]).optional(),
+          currency: z.literal("usd"),
           promotion: z
             .object({ description: z.string(), confirmedThrough: z.iso.date() })
             .strict()
@@ -88,13 +87,6 @@ export const priceBookSchema = z
           peak: peak.optional(),
         })
         .strict()
-        .refine(
-          (rule) =>
-            rule.currency === "usd"
-              ? rule.usdBasis !== undefined
-              : rule.usdBasis === undefined,
-          "USD rules require an estimate basis; credits rules must not have one",
-        )
         .refine(
           (rule) => !(rule.peak && (rule.longContext || rule.imageRates)),
           "Peak hours cannot be combined with long-context or image rates",
@@ -119,8 +111,7 @@ export const priceBookSchema = z
         if (
           rule.model !== other.model ||
           rule.currency !== other.currency ||
-          rule.tier !== other.tier ||
-          rule.usdBasis !== other.usdBasis
+          rule.tier !== other.tier
         )
           continue;
         const otherEnd = other.effectiveUntil
@@ -272,9 +263,8 @@ export function applyModelAliases(
 export function priceBookKey(book: PriceBook) {
   return `${book.id}@${book.version}`;
 }
-export type UsdBasis = "subscription" | "api";
 
-/** null 是不可估值，不是免费；两种计量单位可独立有价或缺价。 */
+/** null 是不可估值，不是免费。 */
 export interface Charge {
   amount: string | null;
   basis: "upstream" | "estimated" | "unpriced";
@@ -283,14 +273,10 @@ export interface Charge {
 }
 export interface Valuation {
   version: string;
-  usdBasis: UsdBasis;
   /** 经显式别名或路由前缀解析后实际命中的计价模型；与原始模型相同时省略。 */
   pricingModel?: string;
-  /** 当前展示口径及两个分支同时保存，切换展示不需要重采源用量。 */
+  /** 按标准公开 API 费率计算的 USD 估值；不冒充上游或订阅账单。 */
   usd: Charge;
-  apiUsd: Charge;
-  subscriptionUsd: Charge;
-  credits: Charge;
 }
 
 const ruleModelIndex = new WeakMap<PriceBook, Set<string>>();
@@ -358,12 +344,8 @@ function withinPeak(
   );
 }
 
-/** 先使用可证实的上游计量金额，否则逐币种查询独立费率；网关扣款从不充当上游金额。 */
-export function valueUsage(
-  fact: UsageFact,
-  book: PriceBook,
-  usdBasis: UsdBasis = "subscription",
-): Valuation {
+/** 先使用可证实的上游计量金额，否则按标准公开 API 费率独立估值；网关扣款从不充当上游金额。 */
+export function valueUsage(fact: UsageFact, book: PriceBook): Valuation {
   const assumedStandard = fact.tier === null;
   const tier =
     fact.tier === null || fact.tier === "default" || fact.tier === "auto"
@@ -379,14 +361,9 @@ export function valueUsage(
   });
   const resolved = resolvePricingModel(fact.model, book);
   const pricingModel = resolved.pricingModel;
-  const calculate = (currency: "usd" | "credits", basis?: UsdBasis): Charge => {
-    const upstream =
-      currency === "usd" ? fact.upstreamUsd : fact.upstreamCredits;
-    if (
-      upstream !== null &&
-      /^\d+(\.\d+)?$/.test(upstream) &&
-      (currency === "credits" || fact.upstreamUsdBasis === basis)
-    )
+  const calculate = (): Charge => {
+    const upstream = fact.upstreamUsd;
+    if (upstream !== null && /^\d+(\.\d+)?$/.test(upstream))
       return {
         amount: new Decimal(upstream).toString(),
         basis: "upstream",
@@ -409,8 +386,7 @@ export function valueUsage(
       (rule) =>
         rule.model === pricingModel &&
         rule.tier === tier &&
-        rule.currency === currency &&
-        (currency === "credits" || rule.usdBasis === basis) &&
+        rule.currency === "usd" &&
         Date.parse(rule.effectiveFrom) <= Date.parse(fact.occurredAt) &&
         (!rule.effectiveUntil ||
           Date.parse(fact.occurredAt) < Date.parse(rule.effectiveUntil)),
@@ -518,17 +494,11 @@ export function valueUsage(
       assumedStandard,
     };
   };
-  const apiUsd = calculate("usd", "api");
-  const subscriptionUsd = calculate("usd", "subscription");
   return {
     version: priceBookKey(book),
-    usdBasis,
     ...(resolved.hasRules && pricingModel !== fact.model
       ? { pricingModel }
       : {}),
-    usd: usdBasis === "api" ? apiUsd : subscriptionUsd,
-    apiUsd,
-    subscriptionUsd,
-    credits: calculate("credits"),
+    usd: calculate(),
   };
 }

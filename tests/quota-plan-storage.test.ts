@@ -251,7 +251,6 @@ test("late quotas cannot revert an account-only plan change newer than the sampl
             gatewayCost: null,
             gatewayBilled: null,
             upstreamUsd: null,
-            upstreamCredits: null,
             metadata: {},
           },
         ],

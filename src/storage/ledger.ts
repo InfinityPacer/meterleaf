@@ -245,9 +245,7 @@ export interface ReportUsageMetric {
   cacheRead: number | null;
   cacheWrite: number | null;
   output: number | null;
-  apiUsd: string | null;
-  subscriptionUsd: string | null;
-  credits: string | null;
+  usd: string | null;
 }
 
 export interface ReportUsageChange {
@@ -279,9 +277,7 @@ interface ReportMetricRow {
   cache_read: number | string | null;
   cache_write: number | string | null;
   output: number | string | null;
-  api_usd: string | number | null;
-  subscription_usd: string | number | null;
-  credits: string | number | null;
+  usd: string | number | null;
   has_fact: number;
   has_valuation: number;
 }
@@ -629,10 +625,7 @@ export class LedgerStore {
              ON u.source_id = v.source_id
             AND u.external_id = v.external_id
           WHERE v.version = ?
-            AND (
-              json_extract(v.payload, '$.subscriptionUsd.reason') = 'missing-rate'
-              OR json_extract(v.payload, '$.apiUsd.reason') = 'missing-rate'
-            )
+            AND json_extract(v.payload, '$.usd.reason') = 'missing-rate'
             AND instr(json_extract(u.payload, '$.model'), '/') > 0`,
       )
       .all(version);
@@ -2634,16 +2627,12 @@ export class LedgerStore {
   }
 
   private reportMetricFromRow(row: ReportMetricRow): ReportUsageMetric {
-    let apiUsd = reportAmount(row.api_usd);
-    let subscriptionUsd = reportAmount(row.subscription_usd);
-    let credits = reportAmount(row.credits);
+    let usd = reportAmount(row.usd);
     // 自定义价格版本可能还没有为历史事实落盘估值，只解析这条缺失估值的事实。
     if (!row.has_valuation && row.payload) {
       const fact = JSON.parse(row.payload) as UsageFact;
       const valuation = valueUsage(withSub2ApiImageUsage(fact), this.book);
-      apiUsd = valuation.apiUsd.amount;
-      subscriptionUsd = valuation.subscriptionUsd.amount;
-      credits = valuation.credits.amount;
+      usd = valuation.usd.amount;
     }
     return {
       sourceId: row.source_id,
@@ -2653,9 +2642,7 @@ export class LedgerStore {
       cacheRead: reportToken(row.cache_read),
       cacheWrite: reportToken(row.cache_write),
       output: reportToken(row.output),
-      apiUsd,
-      subscriptionUsd,
-      credits,
+      usd,
     };
   }
 
@@ -2673,9 +2660,7 @@ export class LedgerStore {
       json_extract(u.payload, '$.tokens.cacheRead') AS cache_read,
       json_extract(u.payload, '$.tokens.cacheWrite') AS cache_write,
       json_extract(u.payload, '$.tokens.output') AS output,
-      json_extract(v.payload, '$.apiUsd.amount') AS api_usd,
-      json_extract(v.payload, '$.subscriptionUsd.amount') AS subscription_usd,
-      json_extract(v.payload, '$.credits.amount') AS credits,
+      json_extract(v.payload, '$.usd.amount') AS usd,
       CASE WHEN u.source_id IS NOT NULL THEN 1 ELSE 0 END AS has_fact,
       CASE WHEN v.source_id IS NOT NULL THEN 1 ELSE 0 END AS has_valuation`;
   }

@@ -223,58 +223,52 @@ function fact(tokens: Partial<UsageFact["tokens"]>, tier = "standard") {
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   } satisfies UsageFact;
 }
 
 test("Claude valuation prices 1-hour cache writes separately and prices a missing TTL split at the 1-hour rate", () => {
   // Opus 5.5 官方价：输入 4、5 分钟写入 5、1 小时写入 8、缓存读取 0.2（0.05x）、输出 20。
-  const standard = valueUsage(fact({}), defaultPriceBook, "api");
-  expect(standard.apiUsd.amount).toBe(String(4 + 0.2 + 5 + 2 * 8 + 20));
-  expect(standard.subscriptionUsd.amount).toBe(standard.apiUsd.amount);
+  const standard = valueUsage(fact({}), defaultPriceBook);
+  expect(standard.usd.amount).toBe(String(4 + 0.2 + 5 + 2 * 8 + 20));
 
   // 快速模式对应 priority 档，缓存倍率叠加在快速模式基础价上。
-  const fast = valueUsage(fact({}, "fast"), defaultPriceBook, "api");
-  expect(fast.apiUsd.amount).toBe(String(8 + 0.4 + 10 + 2 * 16 + 40));
+  const fast = valueUsage(fact({}, "fast"), defaultPriceBook);
+  expect(fast.usd.amount).toBe(String(8 + 0.4 + 10 + 2 * 16 + 40));
 
   const unknownSplit = valueUsage(
     fact({ cacheWrite1h: null }),
     defaultPriceBook,
-    "api",
   );
   // 只知道 1M 是 5 分钟写入时，其余 2M 按 1 小时价 8 计。
-  expect(unknownSplit.apiUsd.amount).toBe(String(4 + 0.2 + 5 + 2 * 8 + 20));
+  expect(unknownSplit.usd.amount).toBe(String(4 + 0.2 + 5 + 2 * 8 + 20));
   // 两档都未知时整笔 3M 按 1 小时价计。
   expect(
     valueUsage(
       fact({ cacheWrite5m: null, cacheWrite1h: null }),
       defaultPriceBook,
-      "api",
-    ).apiUsd.amount,
+    ).usd.amount,
   ).toBe(String(4 + 0.2 + 3 * 8 + 20));
   expect(
-    valueUsage(fact({ cacheWrite1h: 4_000_000 }), defaultPriceBook, "api")
-      .apiUsd.reason,
+    valueUsage(fact({ cacheWrite1h: 4_000_000 }), defaultPriceBook).usd.reason,
   ).toBe("invalid-cache-ttl-subset");
   // 没有缓存写入时不需要 TTL 拆分。
   expect(
     valueUsage(
       fact({ cacheWrite: 0, cacheWrite5m: null, cacheWrite1h: null }),
       defaultPriceBook,
-      "api",
-    ).apiUsd.amount,
+    ).usd.amount,
   ).toBe(String(4 + 0.2 + 20));
 });
 
 test("Opus 4.8 uses its own standard and fast-mode rates", () => {
   // Opus 4.8 官方价与 Opus 5 相同：标准档 5 / 6.25 / 10 / 0.5 / 25，快速模式 10 / 50 再叠加缓存倍率。
   const opus48 = { ...fact({}), model: "claude-opus-4-8" };
-  expect(valueUsage(opus48, defaultPriceBook, "api").apiUsd.amount).toBe(
+  expect(valueUsage(opus48, defaultPriceBook).usd.amount).toBe(
     String(5 + 0.5 + 6.25 + 2 * 10 + 25),
   );
   const fast = { ...fact({}, "fast"), model: "claude-opus-4-8" };
-  expect(valueUsage(fast, defaultPriceBook, "api").apiUsd.amount).toBe(
+  expect(valueUsage(fast, defaultPriceBook).usd.amount).toBe(
     String(10 + 1 + 12.5 + 2 * 20 + 50),
   );
 });
@@ -284,11 +278,11 @@ test("models without a 1-hour rate stay unpriced instead of using the 5-minute p
     ...fact({ cacheWrite: 0, cacheWrite5m: null, cacheWrite1h: 5 }),
     model: "gpt-5.4",
   };
-  expect(valueUsage(openai, defaultPriceBook, "api").apiUsd.reason).toBe(
+  expect(valueUsage(openai, defaultPriceBook).usd.reason).toBe(
     "unsupported-rate-bucket",
   );
   const unknownModel = { ...fact({}), model: "claude-opus-4-7" };
-  expect(valueUsage(unknownModel, defaultPriceBook, "api").apiUsd.reason).toBe(
+  expect(valueUsage(unknownModel, defaultPriceBook).usd.reason).toBe(
     "missing-rate",
   );
 });

@@ -44,7 +44,6 @@ const fact: UsageFact = {
   gatewayCost: null,
   gatewayBilled: null,
   upstreamUsd: null,
-  upstreamCredits: null,
   metadata: {},
 };
 
@@ -119,7 +118,12 @@ test("sync logs stage counts and emits recovery without per-record events", asyn
   const sync = new SyncRunner(
     connector,
     store,
-    { intervalMs: 30_000, sweepMs: 24 * 60 * 60 * 1000, pageSize: 10, pagesPerPoll: 1 },
+    {
+      intervalMs: 30_000,
+      sweepMs: 24 * 60 * 60 * 1000,
+      pageSize: 10,
+      pagesPerPoll: 1,
+    },
     logger,
   );
 
@@ -147,15 +151,18 @@ test("sync logs stage counts and emits recovery without per-record events", asyn
       count: 1,
       initialComplete: false,
     });
-    expect(stages.find((event) => event.stage === "incremental")).toMatchObject({
-      count: 1,
-      pages: 1,
-      records: 1,
-      initialComplete: true,
-    });
+    expect(stages.find((event) => event.stage === "incremental")).toMatchObject(
+      {
+        count: 1,
+        pages: 1,
+        records: 1,
+        initialComplete: true,
+      },
+    );
     expect(
       stages.every(
-        (event) => typeof event.durationMs === "number" && event.durationMs >= 0,
+        (event) =>
+          typeof event.durationMs === "number" && event.durationMs >= 0,
       ),
     ).toBe(true);
 
@@ -171,11 +178,15 @@ test("sync logs stage counts and emits recovery without per-record events", asyn
 
     const complete = events.find((event) => event.event === "sync.complete");
     expect(complete).toMatchObject({ initialComplete: true, recovered: true });
-    expect(events.find((event) => event.event === "sync.recover")).toMatchObject({
+    expect(
+      events.find((event) => event.event === "sync.recover"),
+    ).toMatchObject({
       recovered: true,
       initialComplete: true,
     });
-    expect(events.filter((event) => event.event === "sync.record")).toHaveLength(0);
+    expect(
+      events.filter((event) => event.event === "sync.record"),
+    ).toHaveLength(0);
   } finally {
     await sync.stop();
     store.close();
@@ -192,15 +203,24 @@ test("sync attributes savePage SQLite failures to the usage stage", async () => 
     sourceId: "test",
     readAccounts: async () => [],
     readQuotas: async () => [],
-    readUsage: async () => ({ records: [fact], nextCursor: "usage-1", hasMore: false }),
+    readUsage: async () => ({
+      records: [fact],
+      nextCursor: "usage-1",
+      hasMore: false,
+    }),
     close: async () => {},
   };
   const store = new LedgerStore(":memory:", defaultPriceBook);
   store.savePage = () => {
-    const sqliteError = Object.assign(new Error("SQLITE constraint at secret SQL"), {
-      code: "SQLITE_CONSTRAINT",
+    const sqliteError = Object.assign(
+      new Error("SQLITE constraint at secret SQL"),
+      {
+        code: "SQLITE_CONSTRAINT",
+      },
+    );
+    throw new Error("SQLite write failed for fixture-password", {
+      cause: sqliteError,
     });
-    throw new Error("SQLite write failed for fixture-password", { cause: sqliteError });
   };
   const sync = new SyncRunner(connector, store, undefined, logger);
 

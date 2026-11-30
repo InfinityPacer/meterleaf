@@ -9,7 +9,7 @@ import {
 import type { SyncStatus } from "../src/server/sync";
 
 test("compact ledger preserves exact values, nulls, charges and report rows", async () => {
-  const snapshot = createDemoLedger("api");
+  const snapshot = createDemoLedger();
   const encoded = encodeLedger(snapshot);
   const decoded = decodeLedger(JSON.parse(JSON.stringify(encoded)));
   expect(decoded.records.length).toBe(snapshot.records.length);

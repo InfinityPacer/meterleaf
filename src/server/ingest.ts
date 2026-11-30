@@ -53,7 +53,6 @@ export function ingestToDomain(sourceId: string, batch: IngestBatch) {
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
     })),
     quotas: batch.quotas.map((quota): QuotaFact => ({
       sourceId,

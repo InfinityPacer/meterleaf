@@ -95,7 +95,8 @@ const envSchema = z.object({
     .default("sub2api"),
   METERLEAF_PRICE_BOOK: z.string().optional(),
   METERLEAF_MODEL_ALIASES: optionalText,
-  METERLEAF_USD_BASIS: z.enum(["subscription", "api"]).default("subscription"),
+  /** 已废弃的兼容项：现已合并为单一标准 API 估值，保留解析以免旧 .env 启动报错。 */
+  METERLEAF_USD_BASIS: optionalText,
   // Compose 对未填写的变量传入空字符串，按未配置处理。
   SUB2API_DATABASE_URL: z.preprocess(
     (value) => (value === "" ? undefined : value),

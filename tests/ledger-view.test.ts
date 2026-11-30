@@ -4,12 +4,7 @@ import type {
   LedgerSnapshot,
   ReportFilter,
 } from "../src/shared/report";
-import {
-  createLedgerView,
-  withUsdVariants,
-  selectUsdView,
-  type ViewQuery,
-} from "../src/shared/ledger-view";
+import { createLedgerView, type ViewQuery } from "../src/shared/ledger-view";
 import { createDemoLedger } from "../src/web/demo/ledger";
 import {
   aggregateReport,
@@ -54,7 +49,6 @@ function record(
     cacheWrite: 30,
     output: 40,
     usd: "0.10",
-    credits: "1.00",
     tier: "standard",
     quality: "estimated",
     priceVersion: "test-v1",
@@ -75,33 +69,6 @@ function snapshot(
 }
 
 describe("shared ledger view", () => {
-  test("USD presentations preserve each basis summary and sorted page", () => {
-    const q = query({ sort: "usd", desc: false, pageSize: 1 });
-    const subscription = createLedgerView(
-      snapshot([record("a", { usd: "1" }), record("b", { usd: "2" })]),
-      q,
-    );
-    const api = createLedgerView(
-      snapshot([record("a", { usd: "3" }), record("b", { usd: "2" })]),
-      q,
-    );
-    const bundle = withUsdVariants(subscription, api, "subscription");
-    const selectedApi = selectUsdView(bundle, "api");
-    const selectedSubscription = selectUsdView(bundle, "subscription");
-    expect(selectedApi.records[0]?.id).toBe("b");
-    expect(selectedSubscription.records[0]?.id).toBe("a");
-    expect(selectedApi.view.usdSummary.value).toBe(5);
-    expect(selectedSubscription.view.usdSummary.value).toBe(3);
-    expect(selectedApi.view.accountUsage?.["account-a"]?.usd).toBe("5");
-    expect(selectedSubscription.view.accountUsage?.["account-a"]?.usd).toBe(
-      "3",
-    );
-    expect(selectedApi.view.creditsSummary).toEqual(
-      selectedSubscription.view.creditsSummary,
-    );
-    expect(selectedApi.usdBasis).toBe("api");
-    expect(bundle.usdVariants?.api).not.toHaveProperty("usdVariants");
-  });
   test("returns all chart units with consistent partial-value semantics", () => {
     const source = snapshot([
       record("complete"),
@@ -109,7 +76,7 @@ describe("shared ledger view", () => {
     ]);
     for (const granularity of ["hour", "day", "week"] as const) {
       const result = createLedgerView(source, query({ granularity }));
-      for (const unit of ["usd", "credits", "tokens"] as const) {
+      for (const unit of ["usd", "tokens"] as const) {
         const view = result.view.units[unit];
         expect(view.totalSummary).toEqual(summarize(source.records, unit));
         expect(view.points).toEqual(series(source.records, granularity, unit));
@@ -124,7 +91,7 @@ describe("shared ledger view", () => {
     }
   });
   test("matches the existing report functions for every view output", () => {
-    const source = createDemoLedger("api");
+    const source = createDemoLedger();
     const filter: ReportFilter = {
       ...defaultFilter,
       dateRange: { from: "2026-09-02", to: "2026-09-04" },
@@ -136,7 +103,7 @@ describe("shared ledger view", () => {
       source,
       query({
         filter,
-        unit: "credits",
+        unit: "tokens",
         granularity: "week",
         dimension: "account",
         sort: "output",
@@ -151,9 +118,8 @@ describe("shared ledger view", () => {
       ),
     );
     expect(view.view.count).toBe(current.length);
-    expect(view.view.totalSummary).toEqual(summarize(current, "credits"));
+    expect(view.view.totalSummary).toEqual(summarize(current, "tokens"));
     expect(view.view.usdSummary).toEqual(summarize(current, "usd"));
-    expect(view.view.creditsSummary).toEqual(summarize(current, "credits"));
     expect(view.view.tokenSummary).toEqual(summarize(current, "tokens"));
     expect(view.view.previousUsdSummary).toEqual(summarize(previous, "usd"));
     expect(view.view.previousTokenSummary).toEqual(
@@ -163,14 +129,14 @@ describe("shared ledger view", () => {
     expect(view.view.cacheSummary).toEqual(
       tokenFieldSummary(current, "cacheRead"),
     );
-    expect(view.view.points).toEqual(series(current, "week", "credits"));
+    expect(view.view.points).toEqual(series(current, "week", "tokens"));
     expect(view.view.reportRows).toEqual(aggregateReport(current, "account"));
     expect(
       view.view.breakdown.map((item) => item.count).reduce((a, b) => a + b, 0),
     ).toBe(current.length);
     expect(view).toMatchObject({ mode: source.mode, asOf: source.asOf });
 
-    for (const unit of ["usd", "credits", "tokens"] as const) {
+    for (const unit of ["usd", "tokens"] as const) {
       for (const granularity of ["hour", "day", "week"] as const) {
         for (const dimension of [
           "hour",
@@ -206,7 +172,6 @@ describe("shared ledger view", () => {
         cacheWrite: null,
         output: null,
         usd: null,
-        credits: null,
         tier: "unknown",
         quality: "unpriced",
       }),

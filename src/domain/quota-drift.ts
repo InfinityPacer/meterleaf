@@ -219,22 +219,9 @@ export function applyQuotaDrift(
           new Decimal(win.estimate.usd).sub(deltaUsd),
           new Decimal(win.periodUsd),
         ).toString();
-        let adjustedCredits = win.estimate.credits;
-        if (
-          post.credits !== null &&
-          win.estimate.credits !== null &&
-          win.periodCredits !== null &&
-          win.periodCredits !== undefined
-        ) {
-          adjustedCredits = Decimal.max(
-            new Decimal(win.estimate.credits).sub(post.credits),
-            new Decimal(win.periodCredits),
-          ).toString();
-        }
         nextEstimate = {
           ...win.estimate,
           usd: adjustedUsd,
-          credits: adjustedCredits,
         };
       }
 

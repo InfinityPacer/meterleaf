@@ -15,7 +15,6 @@ import type {
   LedgerRecord,
   LedgerRecordDetails,
   LedgerSnapshot,
-  UsdBasis,
 } from "../shared/report";
 import type { LedgerStore, StoredUsage } from "../storage/ledger";
 import type { SyncRunner } from "./sync";
@@ -91,19 +90,12 @@ function requestDetails(fact: UsageFact): LedgerRecordDetails {
   };
 }
 
-/** 将已保存事实转换为报表记录，确保所有 USD 口径共享同一详情映射。 */
+/** 将已保存事实转换为报表记录。 */
 export function toLedgerRecord(
   row: StoredUsage,
   root: AccountResolver,
-  usdBasis: UsdBasis = "subscription",
 ): LedgerRecord {
-  const { fact } = row;
-  const valuation = {
-    ...row.valuation,
-    usdBasis,
-    usd:
-      usdBasis === "api" ? row.valuation.apiUsd : row.valuation.subscriptionUsd,
-  };
+  const { fact, valuation } = row;
   return {
     id: ref(fact.sourceId, fact.externalId),
     sourceId: fact.sourceId,
@@ -116,7 +108,6 @@ export function toLedgerRecord(
     cacheRead: fact.tokens.cacheRead,
     cacheWrite: fact.tokens.cacheWrite,
     usd: valuation.usd.amount,
-    credits: valuation.credits.amount,
     tier:
       fact.tier === "priority" || fact.tier === "fast"
         ? "priority"
@@ -136,26 +127,11 @@ export function toLedgerRecord(
   };
 }
 
-function selectedUsage(row: StoredUsage, usdBasis: UsdBasis): StoredUsage {
-  return {
-    ...row,
-    valuation: {
-      ...row.valuation,
-      usdBasis,
-      usd:
-        usdBasis === "api"
-          ? row.valuation.apiUsd
-          : row.valuation.subscriptionUsd,
-    },
-  };
-}
-
 export function liveSnapshot(
   store: LedgerStore,
   sync: Pick<SyncRunner, "status"> | null,
   days: number,
   now: string,
-  usdBasis: UsdBasis = "subscription",
   dateRange?: DateRange,
 ): LedgerSnapshot {
   const sourceAccounts = store.accounts();
@@ -191,12 +167,10 @@ export function liveSnapshot(
     new Date(loadedStart).toISOString(),
     new Date(loadedEnd).toISOString(),
   );
-  const periodUsage = usage
-    .map((row) => selectedUsage(row, usdBasis))
-    .filter((row) => {
-      const time = Date.parse(row.fact.occurredAt);
-      return time >= accountStart && time <= nowTime;
-    });
+  const periodUsage = usage.filter((row) => {
+    const time = Date.parse(row.fact.occurredAt);
+    return time >= accountStart && time <= nowTime;
+  });
   const records: LedgerRecord[] = usage
     .filter((row) => {
       const time = Date.parse(row.fact.occurredAt);
@@ -204,7 +178,7 @@ export function liveSnapshot(
         ? time > reportStart && time <= reportEnd
         : time >= reportStart && time < reportEnd;
     })
-    .map((row) => toLedgerRecord(row, root, usdBasis));
+    .map((row) => toLedgerRecord(row, root));
   const canonical = new Map<string, SourceAccount>();
   for (const account of sourceAccounts) {
     const key = root(account.sourceId, account.externalId);
@@ -321,7 +295,6 @@ export function liveSnapshot(
   );
   return {
     mode: "live",
-    usdBasis,
     asOf: now,
     accounts: driftedAccounts,
     records,
@@ -371,16 +344,13 @@ export function indexedSnapshot(
     Partial<Pick<LedgerStore, "accountMerges" | "sharedAccounts">>,
   sync: Pick<SyncRunner, "status"> | null,
   now: string,
-  usdBasis: UsdBasis,
   sumWindow: (
     accountId: string,
     startInclusive: string,
     endInclusive: string,
-    basis: UsdBasis,
     modelScope: ((model: string) => boolean) | null,
   ) => {
     usd: string | null;
-    credits: string | null;
     count?: number;
     tokens?: number | null;
     cacheRate?: number | null;
@@ -434,7 +404,7 @@ export function indexedSnapshot(
     const withShared = (opts: QuotaViewOptions = {}): QuotaViewOptions =>
       shared ? { ...opts, disableEstimate: true } : opts;
     const reader: QuotaChargeReader = (startInclusive, endInclusive, scope) =>
-      sumWindow(id, startInclusive, endInclusive, usdBasis, scope);
+      sumWindow(id, startInclusive, endInclusive, scope);
     const shortOptions = withShared(
       quotaViewOptions(account.platform, "short"),
     );
@@ -507,13 +477,11 @@ export function indexedSnapshot(
   // TEMP(quota-drift): 纯内存叠加采样后新增消费，复用索引汇总与既有 scope 缓存。
   const driftedAccounts = applyQuotaDrift(
     accounts,
-    (accountId, start, end, scope) =>
-      sumWindow(accountId, start, end, usdBasis, scope),
+    (accountId, start, end, scope) => sumWindow(accountId, start, end, scope),
     now,
   );
   return {
     mode: "live",
-    usdBasis,
     asOf: now,
     accounts: driftedAccounts,
     sync: sync?.status(),

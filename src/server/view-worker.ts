@@ -6,7 +6,6 @@ import { prunableChangeLogThrough } from "../storage/change-log-retention";
 import { sourceFileState } from "../storage/source-file-state";
 import { priceBookKey, type PriceBook } from "../domain/pricing";
 import type { ViewQuery } from "../shared/ledger-view";
-import type { UsdBasis } from "../shared/report";
 import { indexFiles } from "./index-files";
 import { ReportProjection, type IndexedPricing } from "./report-projection";
 import { ReportInputCache } from "./report-inputs";
@@ -321,7 +320,6 @@ parentPort!.on(
     type?: "catch-up";
     id: number;
     query: ViewQuery;
-    basis: UsdBasis;
     sync?: SyncStatus;
     /** 与主线程共享绝对时钟；缺失或无效时队列耗时按 0 计。 */
     queuedAt?: number;

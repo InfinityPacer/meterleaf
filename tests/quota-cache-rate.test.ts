@@ -32,12 +32,10 @@ function usage(
       gatewayCost: null,
       gatewayBilled: null,
       upstreamUsd: null,
-      upstreamCredits: null,
       metadata: {},
     },
     valuation: {
       usd: { amount: null },
-      credits: { amount: null },
     } as unknown as Valuation,
   };
 }

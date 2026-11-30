@@ -80,7 +80,6 @@ function usage(
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -234,7 +233,7 @@ test("cached report inputs produce the same views as fresh reads at every time",
       set.ensure();
       return readReportView(
         { store: ledger.reader, ...set, inputs: cache },
-        { query, basis: "subscription" },
+        { query },
         iso(now),
         false,
       ).result;
@@ -454,11 +453,7 @@ test("window sums reused across readers follow index writes", async () => {
   const sum = () =>
     ledger.reader.db.transaction(() => {
       set.ensure();
-      return set.projection.index.windowReader()(
-        ...window,
-        "subscription",
-        null,
-      );
+      return set.projection.index.windowReader()(...window, null);
     })();
   try {
     const first = sum();
@@ -476,31 +471,27 @@ test("window sums reused across readers follow index writes", async () => {
     );
     const updated = sum();
     expect(updated.count).toBe((first.count ?? 0) + 1);
-    expect(updated).toEqual(
-      set.projection.index.sumWindow(...window, "subscription"),
-    );
+    expect(updated).toEqual(set.projection.index.sumWindow(...window));
     // 模型范围在不同读取器中出现的先后不同，沿用的汇总也不能张冠李戴。
     const fable = (model: string) => model.startsWith("claude-fable-");
     const opus = (model: string) => model.startsWith("claude-opus-");
     const scoped = (scopes: ((model: string) => boolean)[]) =>
       ledger.reader.db.transaction(() => {
         const reader = set.projection.index.windowReader();
-        return scopes.map((scope) => reader(...window, "subscription", scope));
+        return scopes.map((scope) => reader(...window, scope));
       })();
     const [fableFirst] = scoped([fable, opus]);
     const [opusFirst] = scoped([opus, fable]);
     expect(fableFirst).toEqual(
-      set.projection.index.sumWindow(...window, "subscription", fable),
+      set.projection.index.sumWindow(...window, fable),
     );
-    expect(opusFirst).toEqual(
-      set.projection.index.sumWindow(...window, "subscription", opus),
-    );
+    expect(opusFirst).toEqual(set.projection.index.sumWindow(...window, opus));
     expect(opusFirst).not.toEqual(fableFirst);
     // 全量重建（价格表或账户映射变化）同样不能沿用旧汇总。
     set.projection.index.replace([]);
-    expect(
-      set.projection.index.windowReader()(...window, "subscription", null),
-    ).toMatchObject({ count: 0 });
+    expect(set.projection.index.windowReader()(...window, null)).toMatchObject({
+      count: 0,
+    });
   } finally {
     set.close();
     await ledger.close();
@@ -517,7 +508,7 @@ test("a write between two worker queries is reflected in the second", async () =
   const claudeA = (view: Awaited<ReturnType<ViewService["read"]>>) =>
     view.accounts.find((item) => item.id === `${SOURCE}:claude-a`);
   try {
-    const first = await reports.read(overview, "subscription");
+    const first = await reports.read(overview);
     expect(first.ledgerRevision).toBe(ledger.writer.revision());
     const now = Date.now();
     ledger.writer.saveIngestBatch(
@@ -539,12 +530,12 @@ test("a write between two worker queries is reflected in the second", async () =
     );
     ledger.writer.setAccountMerge(`${SOURCE}:codex`, null);
     // 已缓存结果先返回旧值，刷新完成后才包含新提交。
-    await reports.read(overview, "subscription");
+    await reports.read(overview);
     const deadline = Date.now() + 5_000;
-    let second = await reports.read(overview, "subscription", undefined, false);
+    let second = await reports.read(overview, undefined, false);
     while (second.reportStatus?.refreshing && Date.now() < deadline) {
       await Bun.sleep(10);
-      second = await reports.read(overview, "subscription", undefined, false);
+      second = await reports.read(overview, undefined, false);
     }
     expect(second.ledgerRevision).toBe(ledger.writer.revision());
     expect(second.ledgerRevision).not.toBe(first.ledgerRevision);

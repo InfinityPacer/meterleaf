@@ -66,7 +66,7 @@ test("ledger page window keeps first, last, nearby pages and bounded jumps", () 
 });
 
 test("ledger pagination exposes mobile and desktop text plus one current page", () => {
-  const record = createDemoLedger("api").records[0]!;
+  const record = createDemoLedger().records[0]!;
   const html = renderToStaticMarkup(
     <LedgerTable
       records={[record]}
@@ -129,7 +129,7 @@ test.each([
 ])(
   "mobile requests display effective effort $expected and an unprefixed account",
   ({ actual, requested, expected }) => {
-    const record = createDemoLedger("api").records[0]!;
+    const record = createDemoLedger().records[0]!;
     const html = renderToStaticMarkup(
       <LedgerTable
         records={[
@@ -184,7 +184,7 @@ test.each([
 );
 
 test("ledger table and mobile list render per-request cache hit rate and keep unknowns as N/A", () => {
-  const base = createDemoLedger("api").records[0]!;
+  const base = createDemoLedger().records[0]!;
   const html = renderToStaticMarkup(
     <LedgerTable
       records={[
@@ -241,7 +241,7 @@ test("ledger table and mobile list render per-request cache hit rate and keep un
 });
 
 test("ledger table renders first token latency and duration in seconds, supports column visibility and stepped page size", () => {
-  const base = createDemoLedger("api").records[0]!;
+  const base = createDemoLedger().records[0]!;
   const html = renderToStaticMarkup(
     <LedgerTable
       records={[
@@ -399,7 +399,7 @@ test("ledger width tiers and incremental column overrides stay responsive withou
 });
 
 test("narrow width tiers fold reasoning effort inline, shorten headers, and show mobile sort feedback", () => {
-  const base = createDemoLedger("api").records[0]!;
+  const base = createDemoLedger().records[0]!;
   const record = {
     ...base,
     id: "req-inline-effort",

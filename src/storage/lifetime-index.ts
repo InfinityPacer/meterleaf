@@ -11,7 +11,6 @@ import type {
   ReportUsageChangeStream,
   ReportUsageMetric,
 } from "./ledger";
-import type { UsdBasis } from "../domain/pricing";
 import type { LifetimeTotals } from "../shared/ledger-view";
 
 /** LifetimeIndex 只读取事实账本；索引文件是独立的派生数据，不拥有源账本写权限。 */
@@ -62,9 +61,7 @@ interface MutableTotals {
   output: MutableNumber;
   tokenTotal: MutableNumber;
   incompleteTokenRows: number;
-  apiUsd: MutableAmount;
-  subscriptionUsd: MutableAmount;
-  credits: MutableAmount;
+  usd: MutableAmount;
   boundsDirty: boolean;
 }
 
@@ -97,12 +94,8 @@ interface StateRow {
   token_total: number;
   token_total_known: number;
   incomplete_token_rows: number;
-  api_usd_total: string;
-  api_usd_known: number;
-  subscription_usd_total: string;
-  subscription_usd_known: number;
-  credits_total: string;
-  credits_known: number;
+  usd_total: string;
+  usd_known: number;
 }
 
 interface IndexMetricRow {
@@ -113,9 +106,7 @@ interface IndexMetricRow {
   cache_read: number | null;
   cache_write: number | null;
   output: number | null;
-  api_usd: string | null;
-  subscription_usd: string | null;
-  credits: string | null;
+  usd: string | null;
 }
 
 interface SourceObservation {
@@ -144,9 +135,7 @@ function emptyTotals(): MutableTotals {
     output: emptyNumber(),
     tokenTotal: emptyNumber(),
     incompleteTokenRows: 0,
-    apiUsd: emptyAmount(),
-    subscriptionUsd: emptyAmount(),
-    credits: emptyAmount(),
+    usd: emptyAmount(),
     boundsDirty: false,
   };
 }
@@ -170,9 +159,7 @@ function cloneTotals(value: MutableTotals): MutableTotals {
     output: cloneNumber(value.output),
     tokenTotal: cloneNumber(value.tokenTotal),
     incompleteTokenRows: value.incompleteTokenRows,
-    apiUsd: cloneAmount(value.apiUsd),
-    subscriptionUsd: cloneAmount(value.subscriptionUsd),
-    credits: cloneAmount(value.credits),
+    usd: cloneAmount(value.usd),
     boundsDirty: value.boundsDirty,
   };
 }
@@ -219,9 +206,7 @@ function metricFromRow(row: IndexMetricRow): ReportUsageMetric {
     cacheRead: row.cache_read,
     cacheWrite: row.cache_write,
     output: row.output,
-    apiUsd: row.api_usd,
-    subscriptionUsd: row.subscription_usd,
-    credits: row.credits,
+    usd: row.usd,
   };
 }
 
@@ -255,9 +240,7 @@ function addMetric(totals: MutableTotals, metric: ReportUsageMetric) {
   if (knownTokens.length !== tokenValues.length)
     totals.incompleteTokenRows += 1;
 
-  addAmount(totals.apiUsd, metric.apiUsd, 1);
-  addAmount(totals.subscriptionUsd, metric.subscriptionUsd, 1);
-  addAmount(totals.credits, metric.credits, 1);
+  addAmount(totals.usd, metric.usd, 1);
 }
 
 function removeMetric(totals: MutableTotals, metric: ReportUsageMetric) {
@@ -288,9 +271,7 @@ function removeMetric(totals: MutableTotals, metric: ReportUsageMetric) {
   if (knownTokens.length !== tokenValues.length)
     totals.incompleteTokenRows -= 1;
 
-  addAmount(totals.apiUsd, metric.apiUsd, -1);
-  addAmount(totals.subscriptionUsd, metric.subscriptionUsd, -1);
-  addAmount(totals.credits, metric.credits, -1);
+  addAmount(totals.usd, metric.usd, -1);
 }
 
 function stateFromRow(row: StateRow): MutableState {
@@ -319,17 +300,9 @@ function stateFromRow(row: StateRow): MutableState {
         known: row.token_total_known,
       },
       incompleteTokenRows: row.incomplete_token_rows,
-      apiUsd: {
-        value: new Decimal(row.api_usd_total),
-        known: row.api_usd_known,
-      },
-      subscriptionUsd: {
-        value: new Decimal(row.subscription_usd_total),
-        known: row.subscription_usd_known,
-      },
-      credits: {
-        value: new Decimal(row.credits_total),
-        known: row.credits_known,
+      usd: {
+        value: new Decimal(row.usd_total),
+        known: row.usd_known,
       },
       boundsDirty: false,
     },
@@ -352,12 +325,8 @@ export class LifetimeIndex {
     this.db = new Database(path, { create: true, strict: true });
     assertReadableSchema(this.db, "lifetime");
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
-    migrateSchema(this.db, "lifetime", [
-      {
-        revision: DATABASE_BASELINE_REVISION,
-        downRevision: null,
-        apply: (db) =>
-          db.exec(`
+    const createTables = (db: Database) =>
+      db.exec(`
       CREATE TABLE IF NOT EXISTS lifetime_index_state (
         price_book_key TEXT PRIMARY KEY,
         source_identity TEXT NOT NULL,
@@ -379,12 +348,8 @@ export class LifetimeIndex {
         token_total REAL NOT NULL,
         token_total_known INTEGER NOT NULL,
         incomplete_token_rows INTEGER NOT NULL,
-        api_usd_total TEXT NOT NULL,
-        api_usd_known INTEGER NOT NULL,
-        subscription_usd_total TEXT NOT NULL,
-        subscription_usd_known INTEGER NOT NULL,
-        credits_total TEXT NOT NULL,
-        credits_known INTEGER NOT NULL
+        usd_total TEXT NOT NULL,
+        usd_known INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS lifetime_index_rows (
         price_book_key TEXT NOT NULL,
@@ -395,16 +360,34 @@ export class LifetimeIndex {
         cache_read REAL,
         cache_write REAL,
         output REAL,
-        api_usd TEXT,
-        subscription_usd TEXT,
-        credits TEXT,
+        usd TEXT,
         PRIMARY KEY (price_book_key, source_id, external_id)
       );
       CREATE INDEX IF NOT EXISTS lifetime_index_rows_time
         ON lifetime_index_rows(price_book_key, occurred_at);
-    `),
+    `);
+    migrateSchema(this.db, "lifetime", [
+      {
+        revision: DATABASE_BASELINE_REVISION,
+        downRevision: null,
+        apply: createTables,
       },
     ]);
+    // 旧版多口径/Credits 缓存表结构直接重建（派生缓存无事实损失）。
+    const columns = new Set(
+      this.db
+        .query<{ name: string }, []>("PRAGMA table_info(lifetime_index_state)")
+        .all()
+        .map((row) => row.name),
+    );
+    if (!columns.has("usd_total")) {
+      this.db.transaction(() => {
+        this.db.exec(
+          "DROP TABLE IF EXISTS lifetime_index_state; DROP TABLE IF EXISTS lifetime_index_rows;",
+        );
+        createTables(this.db);
+      })();
+    }
   }
 
   /**
@@ -498,7 +481,6 @@ export class LifetimeIndex {
    * 版本，调用方负责把结果标记为过渡结果。
    */
   value(
-    basis: UsdBasis,
     asOf: string,
     options: { transitional?: boolean } = {},
   ): LifetimeTotals {
@@ -507,7 +489,6 @@ export class LifetimeIndex {
       (options.transitional ? this.loadAnyState() : undefined);
     if (!state) throw new Error("Lifetime index has not been built");
     const totals = state.totals;
-    const selected = basis === "api" ? totals.apiUsd : totals.subscriptionUsd;
     return {
       asOf,
       from: totals.from,
@@ -521,17 +502,10 @@ export class LifetimeIndex {
         total: this.knownNumber(totals.tokenTotal),
         incomplete: totals.incompleteTokenRows,
       },
-      usd: this.knownAmount(selected),
-      apiUsd: this.knownAmount(totals.apiUsd),
-      subscriptionUsd: this.knownAmount(totals.subscriptionUsd),
-      credits: this.knownAmount(totals.credits),
+      usd: this.knownAmount(totals.usd),
       incomplete: {
-        usd: totals.count - selected.known,
-        apiUsd: totals.count - totals.apiUsd.known,
-        subscriptionUsd: totals.count - totals.subscriptionUsd.known,
-        credits: totals.count - totals.credits.known,
+        usd: totals.count - totals.usd.known,
       },
-      usdBasis: basis,
       priceVersion: this.options.priceBookKey,
     };
   }
@@ -571,9 +545,7 @@ export class LifetimeIndex {
                 cache_write_total, cache_write_known,
                 output_total, output_known,
                 token_total, token_total_known, incomplete_token_rows,
-                api_usd_total, api_usd_known,
-                subscription_usd_total, subscription_usd_known,
-                credits_total, credits_known
+                usd_total, usd_known
            FROM lifetime_index_state
           WHERE price_book_key=?`,
       )
@@ -605,9 +577,7 @@ export class LifetimeIndex {
                 cache_write_total, cache_write_known,
                 output_total, output_known,
                 token_total, token_total_known, incomplete_token_rows,
-                api_usd_total, api_usd_known,
-                subscription_usd_total, subscription_usd_known,
-                credits_total, credits_known
+                usd_total, usd_known
            FROM lifetime_index_state
           ORDER BY rowid DESC LIMIT 1`,
       )
@@ -703,7 +673,7 @@ export class LifetimeIndex {
     const select = this.db.query<IndexMetricRow, [string, string, string]>(
       `SELECT source_id, external_id, occurred_at,
               input, cache_read, cache_write, output,
-              api_usd, subscription_usd, credits
+              usd
          FROM lifetime_index_rows
         WHERE price_book_key=? AND source_id=? AND external_id=?`,
     );
@@ -749,8 +719,8 @@ export class LifetimeIndex {
         `INSERT INTO lifetime_index_rows (
            price_book_key, source_id, external_id, occurred_at,
            input, cache_read, cache_write, output,
-           api_usd, subscription_usd, credits
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           usd
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         this.options.priceBookKey,
@@ -761,9 +731,7 @@ export class LifetimeIndex {
         metric.cacheRead,
         metric.cacheWrite,
         metric.output,
-        metric.apiUsd,
-        metric.subscriptionUsd,
-        metric.credits,
+        metric.usd,
       );
   }
 
@@ -798,10 +766,8 @@ export class LifetimeIndex {
            cache_write_total, cache_write_known,
            output_total, output_known,
            token_total, token_total_known, incomplete_token_rows,
-           api_usd_total, api_usd_known,
-           subscription_usd_total, subscription_usd_known,
-           credits_total, credits_known
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           usd_total, usd_known
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(price_book_key) DO UPDATE SET
            source_identity=excluded.source_identity,
            source_stamp=excluded.source_stamp,
@@ -822,12 +788,8 @@ export class LifetimeIndex {
            token_total=excluded.token_total,
            token_total_known=excluded.token_total_known,
            incomplete_token_rows=excluded.incomplete_token_rows,
-           api_usd_total=excluded.api_usd_total,
-           api_usd_known=excluded.api_usd_known,
-           subscription_usd_total=excluded.subscription_usd_total,
-           subscription_usd_known=excluded.subscription_usd_known,
-           credits_total=excluded.credits_total,
-           credits_known=excluded.credits_known`,
+           usd_total=excluded.usd_total,
+           usd_known=excluded.usd_known`,
       )
       .run(
         this.options.priceBookKey,
@@ -850,12 +812,8 @@ export class LifetimeIndex {
         totals.tokenTotal.value,
         totals.tokenTotal.known,
         totals.incompleteTokenRows,
-        totals.apiUsd.value.toString(),
-        totals.apiUsd.known,
-        totals.subscriptionUsd.value.toString(),
-        totals.subscriptionUsd.known,
-        totals.credits.value.toString(),
-        totals.credits.known,
+        totals.usd.value.toString(),
+        totals.usd.known,
       );
   }
 

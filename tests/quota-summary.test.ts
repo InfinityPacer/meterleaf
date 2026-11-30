@@ -24,7 +24,6 @@ function window(overrides: Partial<AccountWindow> = {}): AccountWindow {
     sampledAt: "2026-11-17T08:00:00.000Z",
     state: "active",
     periodUsd: "120",
-    periodCredits: null,
     ...overrides,
   };
 }
@@ -53,7 +52,6 @@ test("summary lists visible subscription accounts with remaining value per windo
           percent: 12,
           estimate: {
             usd: null,
-            credits: null,
             deltaPercent: null,
             reason: "window-unknown",
           },
@@ -61,7 +59,6 @@ test("summary lists visible subscription accounts with remaining value per windo
         sevenDay: window({
           estimate: {
             usd: "300",
-            credits: null,
             deltaPercent: null,
             reason: "eligible",
           },
@@ -91,14 +88,14 @@ test("summary lists visible subscription accounts with remaining value per windo
           resetsAt: "2026-11-20T00:00:00.000Z",
           sampledAt: "2026-11-17T08:00:00.000Z",
           state: "active",
-          remaining: { usd: null, credits: null },
+          remaining: { usd: null },
         },
         sevenDay: {
           percent: 40,
           resetsAt: "2026-11-20T00:00:00.000Z",
           sampledAt: "2026-11-17T08:00:00.000Z",
           state: "active",
-          remaining: { usd: "180", credits: null },
+          remaining: { usd: "180" },
         },
       },
     },

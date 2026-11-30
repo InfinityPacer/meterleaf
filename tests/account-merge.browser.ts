@@ -57,8 +57,8 @@ store.saveAccounts(
 );
 const app = createApp({
   webRoot: resolve("dist/web"),
-  snapshot: (days, basis, dateRange) =>
-    liveSnapshot(store, null, days, new Date().toISOString(), basis, dateRange),
+  snapshot: (days, dateRange) =>
+    liveSnapshot(store, null, days, new Date().toISOString(), dateRange),
   accountMerge: {
     read: () => store.accountMergeState(),
     write: (id, target) => store.setAccountMerge(id, target),

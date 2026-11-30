@@ -7,11 +7,7 @@ import {
 } from "@playwright/test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createDemoLedger } from "../src/web/demo/ledger";
-import {
-  createLedgerView,
-  withUsdVariants,
-  type ViewQuery,
-} from "../src/shared/ledger-view";
+import { createLedgerView, type ViewQuery } from "../src/shared/ledger-view";
 import { aggregateReport } from "../src/web/lib/report";
 import { estimateAmount } from "../src/web/lib/quota-display";
 import type { SyncStatus } from "../src/server/sync";
@@ -108,8 +104,8 @@ const results: unknown[] = [];
 const views = ["overview", "reports", "ledger", "settings"] as const;
 let screens = 0;
 
-// 演示账本给出 7d 整周预估；Web 账户行按来源顺序为每个有额度窗口的账户显示订阅等价 USD 预估。
-const demoLedger = createDemoLedger("subscription");
+// 演示账本给出 7d 整周预估；Web 账户行按来源顺序为每个有额度窗口的账户显示标准 API USD 预估。
+const demoLedger = createDemoLedger();
 const expectedWeeklyEstimates = demoLedger.accounts
   .filter(
     (account) => account.fiveHour || account.sevenDay || account.sevenDayFable,
@@ -171,61 +167,49 @@ const viewRouteHandler = async (route: Route) => {
     sort: q.get("sort") ?? "occurredAt",
     desc: q.get("desc") !== "false",
   };
-  const variant = (basis: "subscription" | "api") => {
-    const snapshot = createDemoLedger(basis);
-    if (shrinkLedger && query.pageSize === 12)
-      snapshot.records = snapshot.records.slice(0, 1);
-    for (const account of snapshot.accounts) {
-      for (const [hours, window] of [
-        [5, account.fiveHour],
-        [168, account.sevenDay],
-      ] as const) {
-        if (!window) continue;
-        const records = snapshot.records.filter(
-          (row) =>
-            row.accountId === account.id &&
-            Date.parse(row.occurredAt) >=
-              Date.parse(snapshot.asOf) - hours * 3600000,
-        );
-        const total = aggregateReport(records, "account")[0];
-        window.periodUsd = total?.usd ?? null;
-        window.periodTokens = total?.tokens ?? null;
-        window.periodRequests = records.length;
-      }
+  const snapshot = createDemoLedger();
+  if (shrinkLedger && query.pageSize === 12)
+    snapshot.records = snapshot.records.slice(0, 1);
+  for (const account of snapshot.accounts) {
+    for (const [hours, window] of [
+      [5, account.fiveHour],
+      [168, account.sevenDay],
+    ] as const) {
+      if (!window) continue;
+      const records = snapshot.records.filter(
+        (row) =>
+          row.accountId === account.id &&
+          Date.parse(row.occurredAt) >=
+            Date.parse(snapshot.asOf) - hours * 3600000,
+      );
+      const total = aggregateReport(records, "account")[0];
+      window.periodUsd = total?.usd ?? null;
+      window.periodTokens = total?.tokens ?? null;
+      window.periodRequests = records.length;
     }
-    const view = createLedgerView(snapshot, query);
-    const total = aggregateReport(
-      snapshot.records.map((row) => ({ ...row, accountId: "total" })),
-      "account",
-    )[0]!;
-    view.lifetimeTotals = {
-      asOf: snapshot.asOf,
-      from: snapshot.records.map((row) => row.occurredAt).sort()[0]!,
-      to: snapshot.asOf,
-      count: snapshot.records.length,
-      tokens: {
-        input: total.input,
-        cacheRead: total.cacheRead,
-        cacheWrite: total.cacheWrite,
-        output: total.output,
-        total: total.tokens,
-        incomplete: total.incompleteTokens,
-      },
-      usd: total.usd,
-      apiUsd: total.apiUsd,
-      subscriptionUsd: total.subscriptionUsd,
-      credits: total.credits,
-      incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
-      usdBasis: basis,
-      priceVersion: "mobile-fixture",
-    };
-    return view;
+  }
+  const result = createLedgerView(snapshot, query);
+  const total = aggregateReport(
+    snapshot.records.map((row) => ({ ...row, accountId: "total" })),
+    "account",
+  )[0]!;
+  result.lifetimeTotals = {
+    asOf: snapshot.asOf,
+    from: snapshot.records.map((row) => row.occurredAt).sort()[0]!,
+    to: snapshot.asOf,
+    count: snapshot.records.length,
+    tokens: {
+      input: total.input,
+      cacheRead: total.cacheRead,
+      cacheWrite: total.cacheWrite,
+      output: total.output,
+      total: total.tokens,
+      incomplete: total.incompleteTokens,
+    },
+    usd: total.usd,
+    incomplete: { usd: 0 },
+    priceVersion: "mobile-fixture",
   };
-  const result = withUsdVariants(
-    variant("subscription"),
-    variant("api"),
-    "subscription",
-  );
   if (q.get("pageSize") === "1") {
     result.reportStatus = {
       refreshing: q.get("refresh") !== "false",
@@ -755,7 +739,7 @@ try {
     .getByRole("button", { name: "用量总览", exact: true })
     .click();
   await ready();
-  // 总览的筛选面板只放计价口径和时间粒度；模型与账户拆分交给统计报表。
+  // 总览的筛选面板只放时间粒度；模型与账户拆分交给统计报表。
   await page.getByRole("button", { name: "筛选与计价" }).click();
   const filterDialog = page.getByRole("dialog");
   await expect(filterDialog).toBeVisible();
@@ -773,26 +757,11 @@ try {
     "mobile filter sheet height",
   ).toBeLessThan(viewport.height);
   await expect(
-    filterDialog.getByRole("group", { name: "计价口径", exact: true }),
-  ).toBeVisible();
-  await expect(
     filterDialog.getByRole("group", { name: "时间粒度", exact: true }),
   ).toBeVisible();
   await expect(filterDialog.getByRole("combobox")).toHaveCount(0);
-  await filterDialog
-    .getByRole("button", { name: "标准 API", exact: true })
-    .click();
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await expect(page.locator(".mobile-filter-summary")).toHaveText(
-    "历史至今 · 标准 API",
-  );
   await expect(page.getByRole("button", { name: "筛选与计价" })).toBeFocused();
-  await expect(page.locator(".mobile-home-summary")).toContainText("标准 API");
-  await page.getByRole("button", { name: "筛选与计价" }).click();
-  await filterDialog
-    .getByRole("button", { name: "订阅等价", exact: true })
-    .click();
-  await page.getByRole("button", { name: "完成", exact: true }).click();
   await navigation
     .getByRole("button", { name: "统计报表", exact: true })
     .click();

@@ -130,30 +130,19 @@ describe("Command Code 月窗端到端", () => {
       (item) => item.platform === "commandcode",
     )!;
     const usageRows = store.usage("2026-11-01T00:00:00.000Z", now);
-    const indexed = indexedSnapshot(
-      store,
-      null,
-      now,
-      "subscription",
-      (_id, start, end) => {
-        const rows = usageRows.filter(
-          (row) => row.fact.occurredAt >= start && row.fact.occurredAt <= end,
-        );
-        return {
-          usd: rows
-            .reduce(
-              (sum, row) =>
-                sum + Number(row.valuation.subscriptionUsd.amount ?? 0),
-              0,
-            )
-            .toString(),
-          credits: null,
-          count: rows.length,
-          tokens: null,
-          cacheRate: null,
-        };
-      },
-    );
+    const indexed = indexedSnapshot(store, null, now, (_id, start, end) => {
+      const rows = usageRows.filter(
+        (row) => row.fact.occurredAt >= start && row.fact.occurredAt <= end,
+      );
+      return {
+        usd: rows
+          .reduce((sum, row) => sum + Number(row.valuation.usd.amount ?? 0), 0)
+          .toString(),
+        count: rows.length,
+        tokens: null,
+        cacheRate: null,
+      };
+    });
     const indexedAccount = indexed.accounts.find(
       (item) => item.platform === "commandcode",
     )!;
@@ -163,7 +152,7 @@ describe("Command Code 月窗端到端", () => {
         percent: 45.25,
         state: "active",
         startsAt: "2026-11-01T00:00:00.000Z",
-        estimate: { usd: null, credits: null, reason: "disabled" },
+        estimate: { usd: null, reason: "disabled" },
       });
       expect(account.monthly!.periodRequests).toBe(1);
       expect(Number(account.monthly!.periodUsd)).toBeGreaterThan(0);
@@ -270,7 +259,6 @@ function storeWith(
         gatewayCost: null,
         gatewayBilled: null,
         upstreamUsd: null,
-        upstreamCredits: null,
       })),
       quotas: [],
     },
@@ -363,7 +351,6 @@ describe("Command Code 月窗展示与估算语义", () => {
     const cc = accountOf("commandcode", readings, usageAt);
     expect(cc.monthly!.estimate).toEqual({
       usd: null,
-      credits: null,
       deltaPercent: null,
       reason: "disabled",
     });
@@ -403,7 +390,6 @@ describe("Command Code 月窗展示与估算语义", () => {
         gatewayCost: null,
         gatewayBilled: null,
         upstreamUsd: null,
-        upstreamCredits: null,
       };
       return { fact: item, valuation: valueUsage(item, defaultPriceBook) };
     });

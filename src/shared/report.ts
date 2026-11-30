@@ -31,7 +31,6 @@ export interface LedgerRecord {
   cacheWrite: number | null;
   output: number | null;
   usd: string | null;
-  credits: string | null;
   tier: "standard" | "priority" | "flex" | "unknown";
   quality: "estimated" | "unpriced";
   priceVersion: string;
@@ -53,7 +52,6 @@ export interface AccountWindow {
   state?: "active" | "expired" | "unknown";
   stale?: boolean;
   periodUsd?: string | null;
-  periodCredits?: string | null;
   /** 当前额度周期的用量，与页面时间筛选和全历史累计相互独立。 */
   periodRequests?: number | null;
   periodTokens?: number | null;
@@ -127,13 +125,9 @@ export interface LedgerSnapshot {
     lastSweep: string | null;
   };
   pricing?: { version: string; publishedAt: string; sources: string[] };
-  /** 默认展示口径；切换不会修改源事实或已保存的另一套估值。 */
-  usdBasis?: UsdBasis;
 }
 
-export type { UsdBasis } from "../domain/pricing";
-import type { UsdBasis } from "../domain/pricing";
-export type ReportUnit = "usd" | "credits" | "tokens";
+export type ReportUnit = "usd" | "tokens";
 export type Granularity = "hour" | "day" | "week";
 
 export interface ReportFilter {

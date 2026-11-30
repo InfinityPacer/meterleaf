@@ -49,7 +49,6 @@ const spends =
         : rows.length
           ? null
           : "0",
-      credits: null,
       count: rows.length,
     };
   };
@@ -68,7 +67,6 @@ test("go weekly estimate extrapolates the percent across mixed models", () => {
   expect(result.estimate.usd).toBe("45");
   expect(result.estimate.methods?.usd).toBe("rough");
   expect(result.estimate.reason).toBe("eligible");
-  expect(result.estimate.credits).toBeNull();
 });
 
 test("monthly estimate is the percent extrapolation of the observed spend", () => {

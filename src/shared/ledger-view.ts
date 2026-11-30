@@ -5,7 +5,6 @@ import type {
   LedgerSnapshot,
   ReportFilter,
   ReportUnit,
-  UsdBasis,
 } from "./report";
 import {
   aggregateReport,
@@ -65,22 +64,13 @@ export interface LifetimeTotals {
     incomplete: number;
   };
   usd: string | null;
-  apiUsd: string | null;
-  subscriptionUsd: string | null;
-  credits: string | null;
   incomplete: {
     usd: number;
-    apiUsd: number;
-    subscriptionUsd: number;
-    credits: number;
   };
-  usdBasis: UsdBasis;
   priceVersion: string;
 }
 
 export interface LedgerView extends Omit<LedgerSnapshot, "records"> {
-  /** 两套美元口径共享采样时刻；每套保留独立的金额、额度与排序后分页。 */
-  usdVariants?: Record<UsdBasis, UsdViewVariant>;
   /**
    * 计算该结果时的账本版本，与同步状态里的 ledger.revision 对应；只判断是否相等。
    * 演示数据和旧缓存结果没有此字段，应视为可能过时。
@@ -95,13 +85,12 @@ export interface LedgerView extends Omit<LedgerSnapshot, "records"> {
   };
   records: LedgerRecord[];
   view: {
-    /** 单位只决定展示；同一范围的三种聚合同时返回，切换不再查询账本。 */
+    /** 单位只决定展示；同一范围的两种聚合同时返回，切换不再查询账本。 */
     units: Record<ReportUnit, UnitView>;
     models: string[];
     count: number;
     totalSummary: MetricSummary;
     usdSummary: MetricSummary;
-    creditsSummary: MetricSummary;
     tokenSummary: MetricSummary;
     previousUsdSummary: MetricSummary;
     /** 上一个等长时段；旧缓存结果可能缺少，界面应显示为暂无对比。 */
@@ -125,36 +114,6 @@ export interface LedgerView extends Omit<LedgerSnapshot, "records"> {
   };
   /** worker 维护的全历史累计；演示或无索引来源可以暂不提供。 */
   lifetimeTotals?: LifetimeTotals;
-}
-
-export type UsdViewVariant = Pick<
-  LedgerView,
-  "accounts" | "records" | "view" | "lifetimeTotals"
->;
-
-/** 只封装有界展示结果，不递归复制 variants 或带入原始账单集合。 */
-export function withUsdVariants(
-  subscription: LedgerView,
-  api: LedgerView,
-  basis: UsdBasis,
-): LedgerView {
-  const pick = (value: LedgerView): UsdViewVariant => ({
-    accounts: value.accounts,
-    records: value.records,
-    view: value.view,
-    ...(value.lifetimeTotals ? { lifetimeTotals: value.lifetimeTotals } : {}),
-  });
-  return {
-    ...(basis === "api" ? api : subscription),
-    usdBasis: basis,
-    usdVariants: { subscription: pick(subscription), api: pick(api) },
-  };
-}
-
-/** 单位和美元口径均只选择已返回的展示结果；旧响应缺少分支时不伪造金额。 */
-export function selectUsdView(value: LedgerView, basis: UsdBasis): LedgerView {
-  const variant = value.usdVariants?.[basis];
-  return variant ? { ...value, ...variant, usdBasis: basis } : value;
 }
 
 export interface UnitView {
@@ -282,7 +241,7 @@ function unitViews(
   }
   const result = {} as Record<ReportUnit, UnitView>;
   const orderedBuckets = [...buckets].sort(([left], [right]) => left - right);
-  for (const unit of ["usd", "credits", "tokens"] as const) {
+  for (const unit of ["usd", "tokens"] as const) {
     const breakdown = models
       .map((model) => {
         const rows = grouped.get(model) ?? [];
@@ -377,7 +336,6 @@ export function createLedgerView(
     : [];
   const totals = {
     usd: summarize(current, "usd"),
-    credits: summarize(current, "credits"),
     tokens: summarize(current, "tokens"),
   };
   const units = unitViews(current, models, query.granularity, totals);
@@ -396,7 +354,6 @@ export function createLedgerView(
       count: current.length,
       totalSummary: totals[query.unit],
       usdSummary: totals.usd,
-      creditsSummary: totals.credits,
       tokenSummary: totals.tokens,
       previousUsdSummary: summarize(previous, "usd"),
       previousTokenSummary: summarize(previous, "tokens"),

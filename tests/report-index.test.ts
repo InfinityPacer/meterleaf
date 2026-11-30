@@ -1,7 +1,8 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { Charge, Valuation, UsdBasis } from "../src/domain/pricing";
+import type { Charge, Valuation } from "../src/domain/pricing";
 import type {
   LedgerRecord,
   LedgerSnapshot,
@@ -22,16 +23,20 @@ test("account lifetime uses cached hour aggregates and invalidates revisions, mo
   const index = new ReportIndex(":memory:");
   try {
     const a = row("a", "2026-08-01T00:00:00Z");
-    const b = row("b", "2026-09-01T00:00:00Z", { accountId: "account-b" });
+    const b = row("b", "2026-09-01T00:00:00Z", {
+      accountId: "account-b",
+      usd: "0.20",
+      valuation: { version: "test-v1", usd: charge("0.20") },
+    });
     index.replace([a, b]);
-    expect(index.accountLifetime("account-a", "subscription")).toMatchObject({
+    expect(index.accountLifetime("account-a")).toMatchObject({
       count: 1,
       tokens: 100,
       usd: "0.1",
     });
-    expect(index.accountLifetime("account-b", "api").usd).toBe("0.2");
+    expect(index.accountLifetime("account-b").usd).toBe("0.2");
     const queries = spyOn(index.db, "query");
-    index.accountLifetime("account-a", "api");
+    index.accountLifetime("account-a");
     expect(
       queries.mock.calls.some(
         ([sql]) =>
@@ -41,20 +46,20 @@ test("account lifetime uses cached hour aggregates and invalidates revisions, mo
     ).toBe(false);
     queries.mockRestore();
     index.apply([{ ...a, accountId: "account-b", input: 110 }], []);
-    expect(index.accountLifetime("account-a", "subscription")).toMatchObject({
+    expect(index.accountLifetime("account-a")).toMatchObject({
       count: 0,
       tokens: 0,
       usd: "0",
     });
-    expect(index.accountLifetime("account-b", "subscription")).toMatchObject({
+    expect(index.accountLifetime("account-b")).toMatchObject({
       count: 2,
       tokens: 300,
-      usd: "0.2",
+      usd: "0.3",
     });
     index.apply([], ["b"]);
-    expect(index.accountLifetime("account-b", "subscription").count).toBe(1);
+    expect(index.accountLifetime("account-b").count).toBe(1);
     index.replace([]);
-    expect(index.accountLifetime("account-b", "subscription").count).toBe(0);
+    expect(index.accountLifetime("account-b").count).toBe(0);
   } finally {
     index.close();
   }
@@ -76,7 +81,7 @@ test("full replacement restores every secondary index and rolls back on failure"
       row("b", "2026-09-01T00:00:00Z"),
     ]);
     expect(indexes()).toEqual(before);
-    expect(index.accountLifetime("account-a", "subscription").count).toBe(2);
+    expect(index.accountLifetime("account-a").count).toBe(2);
     expect(() =>
       index.replace(
         (function* () {
@@ -86,7 +91,7 @@ test("full replacement restores every secondary index and rolls back on failure"
       ),
     ).toThrow("source read failed");
     expect(indexes()).toEqual(before);
-    expect(index.accountLifetime("account-a", "subscription").count).toBe(2);
+    expect(index.accountLifetime("account-a").count).toBe(2);
   } finally {
     index.close();
   }
@@ -113,30 +118,26 @@ test("detail pages sort both directions from one ascending index without a tempo
     ).toEqual([]);
 
     const queries = spyOn(index.db, "query");
-    for (const basis of ["subscription", "api"] as const)
-      for (const filter of [
-        emptyFilter,
-        { ...emptyFilter, model: "model-b" },
-        { ...emptyFilter, search: "fixture" },
+    for (const filter of [
+      emptyFilter,
+      { ...emptyFilter, model: "model-b" },
+      { ...emptyFilter, search: "fixture" },
+    ])
+      for (const sort of [
+        "",
+        "occurredAt",
+        "model",
+        "accountId",
+        "input",
+        "cacheRead",
+        "cacheRate",
+        "output",
+        "firstTokenMs",
+        "durationMs",
+        "usd",
       ])
-        for (const sort of [
-          "",
-          "occurredAt",
-          "model",
-          "accountId",
-          "input",
-          "cacheRead",
-          "cacheRate",
-          "output",
-          "firstTokenMs",
-          "durationMs",
-          "usd",
-        ])
-          for (const desc of [false, true])
-            index.read(
-              metadata(basis),
-              query({ filter, sort, desc, pageSize: 2 }),
-            );
+        for (const desc of [false, true])
+          index.read(metadata(), query({ filter, sort, desc, pageSize: 2 }));
     const pages = [
       ...new Set(
         queries.mock.calls
@@ -173,7 +174,7 @@ test("account lifetime preserves unknown token and price boundaries", () => {
         valuation: undefined,
       }),
     ]);
-    expect(index.accountLifetime("account-a", "subscription")).toMatchObject({
+    expect(index.accountLifetime("account-a")).toMatchObject({
       count: 1,
       tokens: null,
       usd: null,
@@ -198,26 +199,22 @@ test("quota boundaries seek hours instead of scanning the account period", () =>
     ]);
     const queries = spyOn(index.db, "query");
     try {
-      for (const basis of ["subscription", "api"] as const) {
-        expect(
-          index.sumWindow(
-            "account-a",
-            "2026-09-02T01:15:00.000Z",
-            "2026-09-09T01:15:00.000Z",
-            basis,
-          ),
-        ).toEqual({
-          count: 3,
-          tokens: 300,
-          usd: basis === "api" ? "0.6" : "0.3",
-          credits: "3",
-          cacheRate: (1 / 3) * 100,
-        });
-      }
+      expect(
+        index.sumWindow(
+          "account-a",
+          "2026-09-02T01:15:00.000Z",
+          "2026-09-09T01:15:00.000Z",
+        ),
+      ).toEqual({
+        count: 3,
+        tokens: 300,
+        usd: "0.3",
+        cacheRate: (1 / 3) * 100,
+      });
       const boundaries = queries.mock.calls
         .map(([sql]) => sql)
         .filter((sql) => sql.includes("FROM report_records r"));
-      expect(boundaries).toHaveLength(2);
+      expect(boundaries).toHaveLength(1);
       for (const sql of boundaries)
         expect(sql).toContain("INDEXED BY report_records_hour");
     } finally {
@@ -317,20 +314,18 @@ test("search aggregates use a covering filter index with unchanged results", () 
         const current = query({
           filter: { ...emptyFilter, search, account: "account-a" },
         });
-        for (const basis of ["subscription", "api"] as const) {
-          const actual = index.read(metadata(basis), current);
-          const expected = createLedgerView(
-            {
-              ...metadata(basis),
-              records: records.map((record) => basisRecord(record, basis)),
-            },
-            current,
-          );
-          expect(actual.view).toEqual(expected.view);
-          expect(actual.records.map((record) => record.id)).toEqual(
-            expected.records.map((record) => record.id),
-          );
-        }
+        const actual = index.read(metadata(), current);
+        const expected = createLedgerView(
+          {
+            ...metadata(),
+            records,
+          },
+          current,
+        );
+        expect(actual.view).toEqual(expected.view);
+        expect(actual.records.map((record) => record.id)).toEqual(
+          expected.records.map((record) => record.id),
+        );
       }
       const scans = reads.mock.calls
         .map(([sql]) => sql)
@@ -360,8 +355,7 @@ test("empty searches and pages do not scan the detail sort index", () => {
       const prepared = index.prepare(metadata(), current);
       const reads = spyOn(index.db, "query");
       try {
-        for (const basis of ["subscription", "api"] as const)
-          expect(index.materialize(prepared, basis).records).toEqual([]);
+        expect(index.materialize(prepared).records).toEqual([]);
         expect(reads.mock.calls).toEqual([]);
       } finally {
         reads.mockRestore();
@@ -447,17 +441,19 @@ function row(
   occurredAt: string,
   overrides: Partial<LedgerRecord> = {},
 ): LedgerRecord {
-  const subscriptionUsd = overrides.valuation?.subscriptionUsd.amount ?? "0.10";
-  const apiUsd = overrides.valuation?.apiUsd.amount ?? "0.20";
-  const credits = overrides.valuation?.credits.amount ?? "1.00";
-  const valuation: Valuation = overrides.valuation ?? {
-    version: "test-v1",
-    usdBasis: "subscription",
-    usd: charge(subscriptionUsd),
-    apiUsd: charge(apiUsd),
-    subscriptionUsd: charge(subscriptionUsd),
-    credits: charge(credits),
-  };
+  const usd =
+    overrides.usd !== undefined
+      ? overrides.usd
+      : overrides.valuation !== undefined
+        ? overrides.valuation.usd.amount
+        : "0.10";
+  const valuation: Valuation | undefined =
+    "valuation" in overrides
+      ? overrides.valuation
+      : {
+          version: "test-v1",
+          usd: charge(usd),
+        };
   return {
     id,
     occurredAt,
@@ -467,26 +463,22 @@ function row(
     cacheRead: 20,
     cacheWrite: 30,
     output: 40,
-    usd: subscriptionUsd,
-    credits,
+    usd,
     tier: "standard",
-    quality:
-      subscriptionUsd === null || credits === null ? "unpriced" : "estimated",
+    quality: usd === null ? "unpriced" : "estimated",
     priceVersion: "test-v1",
-    valuation,
+    ...(valuation ? { valuation } : {}),
     ...overrides,
   };
 }
 
 function metadata(
-  usdBasis: UsdBasis = "subscription",
   accounts: LedgerSnapshot["accounts"] = [],
 ): Omit<LedgerSnapshot, "records"> {
   return {
     mode: "live",
     asOf,
     accounts,
-    usdBasis,
   };
 }
 
@@ -501,29 +493,6 @@ function query(overrides: Partial<ViewQuery> = {}): ViewQuery {
     sort: "",
     desc: false,
     ...overrides,
-  };
-}
-
-function basisRecord(record: LedgerRecord, basis: UsdBasis): LedgerRecord {
-  const usd =
-    basis === "api"
-      ? (record.valuation?.apiUsd.amount ?? null)
-      : (record.valuation?.subscriptionUsd.amount ?? record.usd);
-  const valuation = record.valuation
-    ? {
-        ...record.valuation,
-        usdBasis: basis,
-        usd:
-          basis === "api"
-            ? record.valuation.apiUsd
-            : record.valuation.subscriptionUsd,
-      }
-    : undefined;
-  return {
-    ...record,
-    usd,
-    ...(valuation ? { valuation } : {}),
-    quality: usd === null || record.credits === null ? "unpriced" : "estimated",
   };
 }
 
@@ -545,6 +514,7 @@ function fixtureRows(): LedgerRecord[] {
   ] as const;
   return values.map(([occurredAt, model, accountId], index) => {
     const missing = index % 6;
+    const usd = missing === 5 ? null : `${index + 1}.0000000000000000001`;
     return row(`fixture-${String(index).padStart(2, "0")}`, occurredAt, {
       model,
       accountId,
@@ -552,53 +522,34 @@ function fixtureRows(): LedgerRecord[] {
       cacheRead: missing === 2 || missing === 5 ? null : 20 + index,
       cacheWrite: missing === 3 || missing === 5 ? null : 30 + index,
       output: missing === 4 || missing === 5 ? null : 40 + index,
-      usd: missing === 5 ? null : `${index + 1}.0000000000000000001`,
-      credits: missing === 4 ? null : `${index + 2}.0000000000000000002`,
+      usd,
       tier: index % 4 === 0 ? "unknown" : "standard",
-      quality: missing === 5 || missing === 4 ? "unpriced" : "estimated",
+      quality: usd === null ? "unpriced" : "estimated",
       valuation: {
         version: "test-v1",
-        usdBasis: "subscription",
-        usd: charge(missing === 5 ? null : `${index + 1}.0000000000000000001`),
-        apiUsd: charge(
-          missing === 2 ? null : `${index + 2}.0000000000000000003`,
-        ),
-        subscriptionUsd: charge(
-          missing === 5 ? null : `${index + 1}.0000000000000000001`,
-        ),
-        credits: charge(
-          missing === 4 ? null : `${index + 2}.0000000000000000002`,
-        ),
+        usd: charge(usd),
       },
     });
   });
 }
 
 describe("ReportIndex", () => {
-  test("prepares shared contributions once and materializes independent USD pages", () => {
+  test("prepares contributions once and materializes sorted USD pages without accountLifetime reads", () => {
     const index = new ReportIndex(":memory:");
     try {
       index.replace([
-        row("subscription-first", "2026-09-09T01:00:00.000Z", {
+        row("lower-usd", "2026-09-09T01:00:00.000Z", {
           usd: "0.10",
           valuation: {
             version: "test-v1",
-            usdBasis: "subscription",
             usd: charge("0.10"),
-            apiUsd: charge("0.40"),
-            subscriptionUsd: charge("0.10"),
-            credits: charge("1"),
           },
         }),
-        row("api-first", "2026-09-09T02:00:00.000Z", {
+        row("higher-usd", "2026-09-09T02:00:00.000Z", {
           usd: "0.20",
           valuation: {
             version: "test-v1",
-            usdBasis: "subscription",
             usd: charge("0.20"),
-            apiUsd: charge("0.30"),
-            subscriptionUsd: charge("0.20"),
-            credits: charge("1"),
           },
         }),
       ]);
@@ -613,23 +564,18 @@ describe("ReportIndex", () => {
         metadata(),
         query({ sort: "usd", pageSize: 1 }),
       );
-      const subscription = index.materialize(prepared, "subscription");
-      const api = index.materialize(prepared, "api");
+      const view = index.materialize(prepared);
 
       expect(loadContributions).toHaveBeenCalledTimes(2);
-      expect(subscription.records.map((record) => record.id)).toEqual([
-        "subscription-first",
-      ]);
-      expect(api.records.map((record) => record.id)).toEqual(["api-first"]);
+      expect(view.records.map((record) => record.id)).toEqual(["lower-usd"]);
       expect(accountLifetime).not.toHaveBeenCalled();
-      expect(subscription.view.accountUsage?.["account-a"]?.usd).toBe("0.3");
-      expect(api.view.accountUsage?.["account-a"]?.usd).toBe("0.7");
+      expect(view.view.accountUsage?.["account-a"]?.usd).toBe("0.3");
     } finally {
       index.close();
     }
   });
 
-  test("account usage follows date filters, ignores pagination, and keeps USD variants", () => {
+  test("account usage follows date filters and ignores pagination", () => {
     const index = new ReportIndex(":memory:");
     const accounts = [
       {
@@ -667,11 +613,7 @@ describe("ReportIndex", () => {
         usd: "0.10",
         valuation: {
           version: "test-v1",
-          usdBasis: "subscription",
           usd: charge("0.10"),
-          apiUsd: charge("0.40"),
-          subscriptionUsd: charge("0.10"),
-          credits: charge("1"),
         },
       }),
       row("current-a-2", "2026-09-08T01:00:00.000Z", {
@@ -680,11 +622,7 @@ describe("ReportIndex", () => {
         usd: "0.20",
         valuation: {
           version: "test-v1",
-          usdBasis: "subscription",
           usd: charge("0.20"),
-          apiUsd: charge("0.50"),
-          subscriptionUsd: charge("0.20"),
-          credits: charge("1"),
         },
       }),
       row("current-b", "2026-09-08T02:00:00.000Z", {
@@ -693,11 +631,7 @@ describe("ReportIndex", () => {
         usd: "0.30",
         valuation: {
           version: "test-v1",
-          usdBasis: "subscription",
           usd: charge("0.30"),
-          apiUsd: charge("0.60"),
-          subscriptionUsd: charge("0.30"),
-          credits: charge("1"),
         },
       }),
       row("outside", "2026-09-07T12:00:00.000Z", {
@@ -711,25 +645,19 @@ describe("ReportIndex", () => {
     };
     try {
       index.replace(records);
-      const subscription = index.read(
-        metadata("subscription", accounts),
+      const firstPage = index.read(
+        metadata(accounts),
         query({ filter, page: 0, pageSize: 1 }),
       );
       const secondPage = index.read(
-        metadata("subscription", accounts),
+        metadata(accounts),
         query({ filter, page: 1, pageSize: 1 }),
       );
-      const api = index.read(
-        metadata("api", accounts),
-        query({ filter, page: 0, pageSize: 1 }),
-      );
 
-      expect(subscription.records).toHaveLength(1);
+      expect(firstPage.records).toHaveLength(1);
       expect(secondPage.records).toHaveLength(1);
-      expect(secondPage.view.accountUsage).toEqual(
-        subscription.view.accountUsage,
-      );
-      expect(subscription.view.accountUsage).toEqual({
+      expect(secondPage.view.accountUsage).toEqual(firstPage.view.accountUsage);
+      expect(firstPage.view.accountUsage).toEqual({
         "account-a": {
           count: 2,
           tokens: 200,
@@ -741,29 +669,6 @@ describe("ReportIndex", () => {
           count: 1,
           tokens: 100,
           usd: "0.3",
-          incompleteTokens: 0,
-          incompleteUsd: 0,
-        },
-        "account-c": {
-          count: 0,
-          tokens: 0,
-          usd: "0",
-          incompleteTokens: 0,
-          incompleteUsd: 0,
-        },
-      });
-      expect(api.view.accountUsage).toEqual({
-        "account-a": {
-          count: 2,
-          tokens: 200,
-          usd: "0.9",
-          incompleteTokens: 0,
-          incompleteUsd: 0,
-        },
-        "account-b": {
-          count: 1,
-          tokens: 100,
-          usd: "0.6",
           incompleteTokens: 0,
           incompleteUsd: 0,
         },
@@ -814,36 +719,26 @@ describe("ReportIndex", () => {
           [...first.records, ...second.records].map((record) => record.id),
         ).size,
       ).toBe(24);
-      expect(index.sumWindow("account-a", at, at, "subscription")).toEqual({
+      expect(index.sumWindow("account-a", at, at)).toEqual({
         count: 50_001,
         tokens: 5_000_100,
         usd: "5000.1",
-        credits: "50001",
-        cacheRate: (1 / 3) * 100,
-      });
-      expect(index.sumWindow("account-a", at, at, "api")).toEqual({
-        count: 50_001,
-        tokens: 5_000_100,
-        usd: "10000.2",
-        credits: "50001",
         cacheRate: (1 / 3) * 100,
       });
       const correction = row("scale-00000", at, { accountId: "account-b" });
       index.apply([correction], ["scale-00001"]);
       index.apply([correction], ["scale-00001"]);
       expect(index.read(metadata(), currentQuery).view.count).toBe(count - 1);
-      expect(index.sumWindow("account-a", at, at, "subscription")).toEqual({
+      expect(index.sumWindow("account-a", at, at)).toEqual({
         count: 49_999,
         tokens: 4_999_900,
         usd: "4999.9",
-        credits: "49999",
         cacheRate: (1 / 3) * 100,
       });
-      expect(index.sumWindow("account-b", at, at, "subscription")).toEqual({
+      expect(index.sumWindow("account-b", at, at)).toEqual({
         count: 1,
         tokens: 100,
         usd: "0.1",
-        credits: "1",
         cacheRate: (1 / 3) * 100,
       });
     } finally {
@@ -852,7 +747,7 @@ describe("ReportIndex", () => {
     }
   }, 30_000);
 
-  test("matches createLedgerView across filters, nulls, units, dimensions, bases and pages", async () => {
+  test("matches createLedgerView across filters, nulls, units, dimensions and pages", async () => {
     const directory = await mkdtemp(
       join(process.env.TMPDIR ?? "/tmp", "meterleaf-report-index-"),
     );
@@ -863,63 +758,59 @@ describe("ReportIndex", () => {
         for (const record of records) yield record;
       }
       index.replace(source());
-      for (const basis of ["subscription", "api"] as const) {
-        for (const filter of [
-          emptyFilter,
-          { ...emptyFilter, model: "model-b" },
-          { ...emptyFilter, account: "account-a" },
-          { ...emptyFilter, search: "FIXTURE-0" },
-          {
-            ...emptyFilter,
-            dateRange: { from: "2026-09-08", to: "2026-09-08" },
-          },
-        ]) {
-          for (const unit of ["usd", "credits", "tokens"] as const) {
-            for (const granularity of ["hour", "day", "week"] as const) {
-              for (const dimension of [
-                "hour",
-                "day",
-                "week",
+      for (const filter of [
+        emptyFilter,
+        { ...emptyFilter, model: "model-b" },
+        { ...emptyFilter, account: "account-a" },
+        { ...emptyFilter, search: "FIXTURE-0" },
+        {
+          ...emptyFilter,
+          dateRange: { from: "2026-09-08", to: "2026-09-08" },
+        },
+      ]) {
+        for (const unit of ["usd", "tokens"] as const) {
+          for (const granularity of ["hour", "day", "week"] as const) {
+            for (const dimension of [
+              "hour",
+              "day",
+              "week",
+              "model",
+              "account",
+            ] as const) {
+              for (const sort of [
+                "",
                 "model",
-                "account",
-              ] as const) {
-                for (const sort of [
-                  "",
-                  "model",
-                  "accountId",
-                  "input",
-                  "cacheRead",
-                  "cacheRate",
-                  "output",
-                  "firstTokenMs",
-                  "durationMs",
-                  "usd",
-                ]) {
-                  for (const desc of [false, true]) {
-                    const currentQuery = query({
-                      filter,
-                      unit,
-                      granularity,
-                      dimension,
-                      sort,
-                      desc,
-                      page: 1,
-                      pageSize: 2,
-                    });
-                    const expectedSnapshot = {
-                      ...metadata(basis),
-                      records: records.map((record) =>
-                        basisRecord(record, basis),
-                      ),
-                    };
-                    const expected = createLedgerView(
-                      expectedSnapshot,
-                      currentQuery,
-                    );
-                    const actual = index.read(metadata(basis), currentQuery);
-                    expect(actual.view).toEqual(expected.view);
-                    expect(actual.records).toEqual(expected.records);
-                  }
+                "accountId",
+                "input",
+                "cacheRead",
+                "cacheRate",
+                "output",
+                "firstTokenMs",
+                "durationMs",
+                "usd",
+              ]) {
+                for (const desc of [false, true]) {
+                  const currentQuery = query({
+                    filter,
+                    unit,
+                    granularity,
+                    dimension,
+                    sort,
+                    desc,
+                    page: 1,
+                    pageSize: 2,
+                  });
+                  const expectedSnapshot = {
+                    ...metadata(),
+                    records,
+                  };
+                  const expected = createLedgerView(
+                    expectedSnapshot,
+                    currentQuery,
+                  );
+                  const actual = index.read(metadata(), currentQuery);
+                  expect(actual.view).toEqual(expected.view);
+                  expect(actual.records).toEqual(expected.records);
                 }
               }
             }
@@ -981,11 +872,7 @@ describe("ReportIndex", () => {
       usd: "2.0000000000000000001",
       valuation: {
         version: "test-v1",
-        usdBasis: "subscription",
         usd: charge("2.0000000000000000001"),
-        apiUsd: charge("4.0000000000000000002"),
-        subscriptionUsd: charge("2.0000000000000000001"),
-        credits: charge("3.0000000000000000003"),
       },
     });
     try {
@@ -1027,43 +914,27 @@ describe("ReportIndex", () => {
       join(process.env.TMPDIR ?? "/tmp", "meterleaf-report-index-window-"),
     );
     const index = new ReportIndex(join(directory, "index.sqlite"));
-    const complete = (
-      id: string,
-      at: string,
-      sub: string,
-      api: string,
-      credits: string,
-    ) =>
+    const complete = (id: string, at: string, usd: string) =>
       row(id, at, {
         accountId: "quota-account",
-        usd: sub,
-        credits,
+        usd,
         valuation: {
           version: "test-v1",
-          usdBasis: "subscription",
-          usd: charge(sub),
-          apiUsd: charge(api),
-          subscriptionUsd: charge(sub),
-          credits: charge(credits),
+          usd: charge(usd),
         },
       });
     try {
       index.replace([
-        complete("start", "2026-09-08T00:00:00.000Z", "0.1", "0.2", "1.1"),
-        complete("middle", "2026-09-08T01:30:00.000Z", "0.2", "0.4", "2.2"),
-        complete("end", "2026-09-08T03:00:00.000Z", "0.3", "0.6", "3.3"),
+        complete("start", "2026-09-08T00:00:00.000Z", "0.2"),
+        complete("middle", "2026-09-08T01:30:00.000Z", "0.4"),
+        complete("end", "2026-09-08T03:00:00.000Z", "0.6"),
         row("missing", "2026-09-08T02:30:00.000Z", {
           accountId: "quota-account",
           input: null,
           usd: null,
-          credits: "4.4",
           valuation: {
             version: "test-v1",
-            usdBasis: "subscription",
             usd: charge(null),
-            apiUsd: charge("0.8"),
-            subscriptionUsd: charge(null),
-            credits: charge("4.4"),
           },
         }),
       ]);
@@ -1072,13 +943,11 @@ describe("ReportIndex", () => {
           "quota-account",
           "2026-09-08T00:00:00.000Z",
           "2026-09-08T03:00:00.000Z",
-          "subscription",
         ),
       ).toEqual({
         count: 4,
         tokens: 390,
-        usd: "0.6",
-        credits: "11",
+        usd: "1.2",
         cacheRate: (1 / 3) * 100,
       });
       expect(
@@ -1086,45 +955,27 @@ describe("ReportIndex", () => {
           "quota-account",
           "2026-09-08T02:30:00.000Z",
           "2026-09-08T02:30:00.000Z",
-          "subscription",
         ),
       ).toEqual({
         count: 1,
         tokens: 90,
         usd: null,
-        credits: "4.4",
         cacheRate: null,
-      });
-      expect(
-        index.sumWindow(
-          "quota-account",
-          "2026-09-08T00:00:00.000Z",
-          "2026-09-08T03:00:00.000Z",
-          "api",
-        ),
-      ).toEqual({
-        count: 4,
-        tokens: 390,
-        usd: "2",
-        credits: "11",
-        cacheRate: (1 / 3) * 100,
       });
       expect(
         index.sumWindow(
           "other-account",
           "2026-09-08T00:00:00.000Z",
           "2026-09-08T03:00:00.000Z",
-          "subscription",
         ),
       ).toEqual({
         count: 0,
         tokens: 0,
         usd: "0",
-        credits: "0",
         cacheRate: null,
       });
 
-      // 两个口径的快照共享读取器：结果与逐次读取一致，同一窗口只查询一次。
+      // 读取器缓存按窗口和模型范围复用：同一窗口只查询一次。
       const target = index as unknown as {
         loadContributions: (...args: unknown[]) => unknown;
       };
@@ -1136,29 +987,32 @@ describe("ReportIndex", () => {
       };
       const read = index.windowReader();
       const scope = (model: string) => model.startsWith("gpt-");
-      for (const basis of ["subscription", "api"] as const) {
-        for (const modelScope of [null, scope]) {
-          expect(
-            read(
-              "quota-account",
-              "2026-09-08T00:00:00.000Z",
-              "2026-09-08T03:00:00.000Z",
-              basis,
-              modelScope,
-            ),
-          ).toEqual(
-            index.sumWindow(
-              "quota-account",
-              "2026-09-08T00:00:00.000Z",
-              "2026-09-08T03:00:00.000Z",
-              basis,
-              modelScope,
-            ),
-          );
-        }
+      for (const modelScope of [null, scope]) {
+        const expected = index.sumWindow(
+          "quota-account",
+          "2026-09-08T00:00:00.000Z",
+          "2026-09-08T03:00:00.000Z",
+          modelScope,
+        );
+        expect(
+          read(
+            "quota-account",
+            "2026-09-08T00:00:00.000Z",
+            "2026-09-08T03:00:00.000Z",
+            modelScope,
+          ),
+        ).toEqual(expected);
+        expect(
+          read(
+            "quota-account",
+            "2026-09-08T00:00:00.000Z",
+            "2026-09-08T03:00:00.000Z",
+            modelScope,
+          ),
+        ).toEqual(expected);
       }
-      // 4 次逐次读取，加上读取器按模型范围各查一次。
-      expect(loads).toBe(6);
+      // 2 次逐次读取，加上读取器按模型范围各查一次（第二次命中缓存）。
+      expect(loads).toBe(4);
     } finally {
       index.close();
       await rm(directory, { recursive: true, force: true });
@@ -1177,14 +1031,9 @@ describe("ReportIndex", () => {
       row(id, at, {
         accountId: "quota-account",
         usd: "1",
-        credits: "1",
         valuation: {
           version: "test-v1",
-          usdBasis: "subscription",
           usd: charge("1"),
-          apiUsd: charge("1"),
-          subscriptionUsd: charge("1"),
-          credits: charge("1"),
         },
       });
     try {
@@ -1198,17 +1047,155 @@ describe("ReportIndex", () => {
           "quota-account",
           "2026-09-08T00:30:00.000Z",
           "2026-09-08T01:30:00.000Z",
-          "subscription",
         ),
       ).toEqual({
         count: 3,
         tokens: 300,
         usd: "3",
-        credits: "3",
         cacheRate: (1 / 3) * 100,
       });
     } finally {
       index.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("upgrades legacy multi-basis report_records and report_hours tables in place", async () => {
+    const directory = await mkdtemp(
+      join(
+        process.env.TMPDIR ?? "/tmp",
+        "meterleaf-report-index-legacy-upgrade-",
+      ),
+    );
+    const path = join(directory, "index.sqlite");
+    let index: ReportIndex | undefined;
+    try {
+      // 先初始化 schema_revisions，再把表替换成旧版多口径列结构模拟原地升级。
+      index = new ReportIndex(path);
+      index.setMeta("account-lifetime:account-a", { count: 99 });
+      index.close();
+      index = undefined;
+
+      const legacy = new Database(path, { strict: true });
+      try {
+        legacy.exec(`
+          DROP TABLE report_records;
+          DROP TABLE report_hours;
+          CREATE TABLE report_records (
+            id TEXT PRIMARY KEY,
+            occurred_at TEXT NOT NULL,
+            occurred_ms INTEGER NOT NULL,
+            hour_start INTEGER NOT NULL,
+            day_start INTEGER NOT NULL,
+            week_start INTEGER NOT NULL,
+            account_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            id_lc TEXT NOT NULL,
+            account_lc TEXT NOT NULL,
+            model_lc TEXT NOT NULL,
+            search_text TEXT NOT NULL,
+            input REAL,
+            cache_read REAL,
+            cache_write REAL,
+            output REAL,
+            input_total REAL,
+            cache_rate REAL,
+            api_usd TEXT,
+            subscription_usd TEXT,
+            credits TEXT,
+            api_sort TEXT,
+            subscription_sort TEXT,
+            tier TEXT NOT NULL,
+            duration_ms REAL,
+            first_token_ms REAL,
+            payload TEXT NOT NULL
+          ) STRICT;
+          CREATE TABLE report_hours (
+            hour_start INTEGER NOT NULL,
+            day_start INTEGER NOT NULL,
+            week_start INTEGER NOT NULL,
+            account_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            requests INTEGER NOT NULL,
+            api_usd_sum TEXT NOT NULL,
+            subscription_usd_sum TEXT NOT NULL,
+            credits_sum TEXT NOT NULL,
+            PRIMARY KEY (hour_start, account_id, model)
+          ) STRICT;
+          INSERT INTO projection_checkpoint (id, payload) VALUES (1, '{"format":4}');
+        `);
+      } finally {
+        legacy.close();
+      }
+
+      index = new ReportIndex(path);
+      const recordColumns = index.db
+        .query<{ name: string }, []>("PRAGMA table_info(report_records)")
+        .all()
+        .map((column) => column.name);
+      const hourColumns = index.db
+        .query<{ name: string }, []>("PRAGMA table_info(report_hours)")
+        .all()
+        .map((column) => column.name);
+      expect(recordColumns).toContain("usd");
+      expect(recordColumns).toContain("usd_sort");
+      for (const removed of [
+        "api_usd",
+        "subscription_usd",
+        "credits",
+        "api_sort",
+        "subscription_sort",
+      ]) {
+        expect(recordColumns).not.toContain(removed);
+      }
+      expect(hourColumns).toContain("usd_sum");
+      expect(hourColumns).toContain("usd_known");
+      expect(hourColumns).not.toContain("api_usd_sum");
+      expect(hourColumns).not.toContain("subscription_usd_sum");
+      expect(hourColumns).not.toContain("credits_sum");
+      expect(
+        index.db
+          .query<{ count: number }, []>(
+            "SELECT COUNT(*) AS count FROM projection_checkpoint",
+          )
+          .get()!.count,
+      ).toBe(0);
+      expect(index.getMeta("account-lifetime:account-a")).toBeNull();
+
+      index.replace([
+        row("upgraded-1", "2026-09-08T12:00:00.000Z", {
+          accountId: "account-a",
+          usd: "1.25",
+          valuation: { version: "test-v1", usd: charge("1.25") },
+        }),
+      ]);
+      const result = index.read(
+        metadata(),
+        query({
+          filter: {
+            ...emptyFilter,
+            dateRange: { from: "2026-09-08", to: "2026-09-08" },
+          },
+          sort: "usd",
+          desc: true,
+        }),
+      );
+      expect(result.view.count).toBe(1);
+      expect(result.records[0]?.id).toBe("upgraded-1");
+      expect(result.records[0]?.usd).toBe("1.25");
+      expect(
+        index.sumWindow(
+          "account-a",
+          "2026-09-08T00:00:00.000Z",
+          "2026-09-08T23:59:59.999Z",
+        ).usd,
+      ).toBe("1.25");
+      expect(index.accountLifetime("account-a")).toMatchObject({
+        count: 1,
+        usd: "1.25",
+      });
+    } finally {
+      index?.close();
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -1231,13 +1218,11 @@ test("model-scoped quota windows sum only the scoped models across full hours an
       "quota-account",
       "2026-09-08T00:30:00.000Z",
       "2026-09-08T02:00:00.000Z",
-      "subscription",
     ] as const;
     expect(index.sumWindow(...window, fable)).toEqual({
       count: 2,
       tokens: 200,
       usd: "0.2",
-      credits: "2",
       cacheRate: (1 / 3) * 100,
     });
     expect(index.sumWindow(...window).count).toBe(4);

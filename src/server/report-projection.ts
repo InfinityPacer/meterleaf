@@ -111,9 +111,8 @@ export class ReportProjection {
     // 更早则说明中间那段变更已经不可读，只能全量重建。
     const changeFloor = this.store.reportUsageChangeFloor();
     const checkpoint: ProjectionCheckpoint = {
-      // 格式 4 为明细表补充单次请求的缓存命中率列及排序索引；旧格式文件整份重建一次，
-      // 回滚到旧版本时旧版本也会因格式不符重建出它需要的结构。
-      format: 4,
+      // 格式 5 合并为单一标准 API USD 估值并移除历史 Credits 计价列；旧格式文件整份重建一次。
+      format: 5,
       schemaRevision: currentSchemaRevision(this.index.db, "report"),
       ...file,
       book: this.book,
@@ -176,7 +175,7 @@ export class ReportProjection {
           this.index.replace(
             (function* () {
               for (const usage of store.reportUsages())
-                yield toLedgerRecord(usage, root, "subscription");
+                yield toLedgerRecord(usage, root);
             })(),
           );
         } else if (state.lastSequence > previous!.sequence) {
@@ -188,7 +187,7 @@ export class ReportProjection {
                 yield {
                   id: ref(change.sourceId, change.externalId),
                   record: change.usage
-                    ? toLedgerRecord(change.usage, root, "subscription")
+                    ? toLedgerRecord(change.usage, root)
                     : null,
                 };
               }

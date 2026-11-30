@@ -5,13 +5,11 @@ import {
   migrateSchema,
 } from "./schema";
 import type { LedgerView, ViewQuery } from "../shared/ledger-view";
-import type { UsdBasis } from "../shared/report";
 
 /** 最近成功的完整展示结果；lastUsed 由服务提供，缓存不自行决定过期时间。 */
 export interface CachedReport {
   key: string;
   query: ViewQuery;
-  basis: UsdBasis;
   value: LedgerView;
   lastUsed: number;
 }
@@ -47,14 +45,13 @@ function validateVariant(value: unknown) {
   for (const field of [
     "totalSummary",
     "usdSummary",
-    "creditsSummary",
     "tokenSummary",
     "previousUsdSummary",
     "cacheSummary",
   ])
     requireShape(object(view[field]));
   requireShape(object(view.units));
-  for (const unit of ["usd", "credits", "tokens"]) {
+  for (const unit of ["usd", "tokens"]) {
     const item = view.units[unit];
     requireShape(object(item) && object(item.totalSummary));
     requireShape(Array.isArray(item.breakdown) && Array.isArray(item.points));
@@ -66,7 +63,6 @@ function validateVariant(value: unknown) {
 function validate(entry: unknown): asserts entry is CachedReport {
   requireShape(object(entry));
   requireShape(typeof entry.key === "string" && finite(entry.lastUsed));
-  requireShape(entry.basis === "api" || entry.basis === "subscription");
   const query = entry.query;
   requireShape(object(query) && object(query.filter));
   requireShape(finite(query.filter.days));
@@ -102,11 +98,6 @@ function validate(entry: unknown): asserts entry is CachedReport {
     );
   }
   if (value.sync !== undefined) requireShape(object(value.sync));
-  if (value.usdVariants !== undefined) {
-    requireShape(object(value.usdVariants));
-    validateVariant(value.usdVariants.api);
-    validateVariant(value.usdVariants.subscription);
-  }
   if (value.reportStatus !== undefined) {
     requireShape(object(value.reportStatus));
     requireShape(

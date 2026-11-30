@@ -18,8 +18,6 @@ export interface UsageSummaryData {
   /** 部分请求缺少 token 桶时，平均值仅反映已知部分。 */
   tokensIncomplete?: boolean;
   usd: number | null;
-  /** 订阅 Credits 与美元是不同依据；没有 Credits 用量时为 null 且不展示。 */
-  credits: number | null;
   requests: number | null;
   cacheRate: number | null;
   composition: TokenComposition;

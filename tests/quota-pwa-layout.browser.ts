@@ -38,12 +38,10 @@ function window(percent: number | null): AccountWindow {
     resetsAt: new Date(Date.parse(now) + 86_400_000).toISOString(),
     sampledAt: now,
     periodUsd: "844.5",
-    periodCredits: "2000",
     periodTokens: 767520000,
     periodRequests: 5698,
     estimate: {
       usd: "1481.58",
-      credits: "37039.57",
       deltaPercent: null,
       reason: "eligible",
     },
@@ -109,11 +107,7 @@ await page.route("**/api/**", async (route) => {
         incomplete: 0,
       },
       usd: "17085.17",
-      apiUsd: "17085.17",
-      subscriptionUsd: "17085.17",
-      credits: "420000",
-      incomplete: { usd: 0, apiUsd: 0, subscriptionUsd: 0, credits: 0 },
-      usdBasis: "subscription",
+      incomplete: { usd: 0 },
       priceVersion: "fixture",
     };
     await route.fulfill({ json: result });

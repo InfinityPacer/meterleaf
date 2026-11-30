@@ -52,7 +52,7 @@ const read: QuotaChargeReader = (start, end) => {
         ([at]) => Date.parse(at) >= Date.parse(start) && Date.parse(at) <= t,
       )
       .at(-1)?.[1] ?? 0;
-  return { usd: String(value), credits: String(value * 10) };
+  return { usd: String(value) };
 };
 
 test("legacy and unknown plans never borrow previous-period estimates", () => {
@@ -154,7 +154,7 @@ test("missing baseline pricing and saturated new-plan samples never fabricate an
   expect(
     quotaView(
       normal,
-      (_, end) => ({ usd: end === iso(8, 1) ? null : "72", credits: null }),
+      (_, end) => ({ usd: end === iso(8, 1) ? null : "72" }),
       iso(8, 4),
     )!.estimate.usd,
   ).toBeNull();
@@ -167,7 +167,7 @@ test("stale lower readings within one cycle neither rebase estimates nor lower t
   const linear: QuotaChargeReader = (_, end) => {
     const hour = new Date(end).getUTCHours();
     const highest = Math.max(...percents.slice(0, hour + 1));
-    return { usd: String(highest * 10), credits: null };
+    return { usd: String(highest * 10) };
   };
   const result = quotaView(current, linear, iso(8, 7))!;
   expect(result.percent).toBe(40);
@@ -185,7 +185,6 @@ test("millisecond reset jitter stays in the same cycle", () => {
   jittered.fact.resetsAt = new Date(Date.parse(iso(15)) - 30).toISOString();
   const linear: QuotaChargeReader = (_, end) => ({
     usd: String(new Date(end).getUTCHours() * 100),
-    credits: null,
   });
   expect(
     quotaView([...current, jittered], linear, iso(8, 4))!.estimate,
@@ -200,7 +199,7 @@ test("estimates add the remaining share to actual spend and converge to it when 
   const current = percents.map((percent, hour) => sample(8, hour, percent));
   const reader: QuotaChargeReader = (_, end) => {
     const hour = Math.min(new Date(end).getUTCHours(), percents.length - 1);
-    return { usd: String(spentAt(percents[hour]!)), credits: null };
+    return { usd: String(spentAt(percents[hour]!)) };
   };
   const late = quotaView(current, reader, iso(8, 9))!;
   expect(late.periodUsd).toBe("1150");
@@ -222,7 +221,6 @@ test("plan upgrade reported after the upstream reset starts from the zero readin
   const spend = [900, 900, 900, 920, 960];
   const reader: QuotaChargeReader = (_, end) => ({
     usd: String(spend[Math.min(new Date(end).getUTCHours(), 4)]),
-    credits: null,
   });
   const readings = [sample(8, 0, 90), sample(8, 1, 0), sample(8, 3, 1)].map(
     (s) => ({ ...s, planHistory: plans }),
@@ -243,7 +241,6 @@ test("a reset before the previous plan observation is not the new plan's start",
   const spend = [900, 900, 900, 920, 960, 1000];
   const reader: QuotaChargeReader = (_, end) => ({
     usd: String(spend[Math.min(new Date(end).getUTCHours(), 5)]),
-    credits: null,
   });
   const readings = [
     sample(8, 0, 90),
@@ -272,7 +269,7 @@ test("early zero-rebound spikes use the final stable crossing without lowering d
   );
   const spendReader: QuotaChargeReader = (_, end) => {
     const hour = Math.min(new Date(end).getUTCHours(), trajectory.length - 1);
-    return { usd: String(trajectory[hour]![1]), credits: null };
+    return { usd: String(trajectory[hour]![1]) };
   };
   const result = quotaView(readings, spendReader, iso(8, 6))!;
   expect(result.percent).toBe(1);
@@ -300,7 +297,7 @@ test("plateau lower bound rescues rough estimates even when intermediate zero di
   );
   const spendReader: QuotaChargeReader = (_, end) => {
     const hour = Math.min(new Date(end).getUTCHours(), trajectory.length - 1);
-    return { usd: String(trajectory[hour]![1]), credits: null };
+    return { usd: String(trajectory[hour]![1]) };
   };
   const result = quotaView(readings, spendReader, iso(8, 2))!;
   expect(result.percent).toBe(1);
@@ -323,7 +320,7 @@ test("rebound before 2% converges smoothly to the true quota across the 2% cross
   );
   const spendReader: QuotaChargeReader = (_, end) => {
     const hour = Math.min(new Date(end).getUTCHours(), trajectory.length - 1);
-    return { usd: String(trajectory[hour]![1]), credits: null };
+    return { usd: String(trajectory[hour]![1]) };
   };
   const result = quotaView(readings, spendReader, iso(8, 4))!;
   expect(result.percent).toBe(2);
@@ -344,7 +341,7 @@ test("steady non-rebounding growth keeps a stable rough estimate across repeated
   );
   const spendReader: QuotaChargeReader = (_, end) => {
     const hour = Math.min(new Date(end).getUTCHours(), trajectory.length - 1);
-    return { usd: String(trajectory[hour]![1]), credits: null };
+    return { usd: String(trajectory[hour]![1]) };
   };
   const first = quotaView(readings.slice(0, 2), spendReader, iso(8, 1))!;
   const second = quotaView(readings, spendReader, iso(8, 2))!;
@@ -370,7 +367,7 @@ test("small high-percent stale dips with slight spend growth do not shift crossi
   );
   const spendReader: QuotaChargeReader = (_, end) => {
     const hour = Math.min(new Date(end).getUTCHours(), trajectory.length - 1);
-    return { usd: String(trajectory[hour]![1]), credits: null };
+    return { usd: String(trajectory[hour]![1]) };
   };
   const result = quotaView(readings, spendReader, iso(8, 8))!;
   expect(result.percent).toBe(40);
@@ -398,7 +395,7 @@ test("low-tier dip after a mid-cycle plan change keeps the plan baseline and mis
       3: "25",
       4: "35",
     };
-    return { usd: amounts[hour] ?? null, credits: null };
+    return { usd: amounts[hour] ?? null };
   };
   expect(
     quotaView(readings, missingBaselineReader, iso(8, 4))!.estimate.usd,
@@ -413,7 +410,7 @@ test("low-tier dip after a mid-cycle plan change keeps the plan baseline and mis
       3: "25",
       4: "35",
     };
-    return { usd: amounts[hour] ?? "0", credits: null };
+    return { usd: amounts[hour] ?? "0" };
   };
   const priced = quotaView(readings, pricedBaselineReader, iso(8, 4))!;
   expect(priced.percent).toBe(2);
@@ -437,7 +434,7 @@ test("low-tier dip after a mid-cycle plan change keeps the plan baseline and mis
       3: "902",
       4: "912",
     };
-    return { usd: amounts[hour] ?? "900", credits: null };
+    return { usd: amounts[hour] ?? "900" };
   };
   const rebounded = quotaView(resetRebound, resetReader, iso(8, 4))!;
   expect(rebounded.percent).toBe(1);
@@ -460,7 +457,7 @@ test("low-tier dip after a mid-cycle plan change keeps the plan baseline and mis
       4: "14",
       5: "35",
     };
-    return { usd: amounts[hour] ?? "0", credits: null };
+    return { usd: amounts[hour] ?? "0" };
   };
   const recovered = quotaView(postAnchorSpike, spikeReader, iso(8, 5))!;
   expect(recovered.percent).toBe(2);
@@ -470,9 +467,7 @@ test("low-tier dip after a mid-cycle plan change keeps the plan baseline and mis
   // 同一轨迹下若锚点缺价，仍保持基准缺价保护，返回 null。
   const missingSpikeReader: QuotaChargeReader = (_, end) => {
     const hour = new Date(end).getUTCHours();
-    return hour === 1
-      ? { usd: null, credits: null }
-      : spikeReader(_, end, null);
+    return hour === 1 ? { usd: null } : spikeReader(_, end, null);
   };
   expect(
     quotaView(postAnchorSpike, missingSpikeReader, iso(8, 5))!.estimate.usd,

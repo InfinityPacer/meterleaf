@@ -15,7 +15,7 @@ import {
 } from "../src/server/snapshot";
 import { SyncRunner } from "../src/server/sync";
 
-test("live snapshot preserves full quota periods across report ranges and USD branches", async () => {
+test("live snapshot preserves full quota periods across report ranges", async () => {
   const now = "2026-09-14T01:00:00.000Z";
   const fact: UsageFact = {
     sourceId: "test",
@@ -37,7 +37,6 @@ test("live snapshot preserves full quota periods across report ranges and USD br
     gatewayCost: "999",
     gatewayBilled: "888",
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
   let quota: QuotaFact = {
@@ -75,22 +74,18 @@ test("live snapshot preserves full quota periods across report ranges and USD br
   const sync = new SyncRunner(connector, store);
   try {
     await sync.poll(now);
-    const subscription = liveSnapshot(store, sync, 1, now);
-    const api = liveSnapshot(store, sync, 1, now, "api");
-    expect(subscription.records).toHaveLength(0);
-    expect(subscription.accounts).toHaveLength(1);
-    expect(subscription.accounts[0]!.sevenDay!.periodUsd).toBe("3.05");
-    expect(subscription.accounts[0]!.sevenDay!.periodRequests).toBe(1);
-    expect(subscription.accounts[0]!.sevenDay!.periodTokens).toBe(
+    const snapshot = liveSnapshot(store, sync, 1, now);
+    expect(snapshot.records).toHaveLength(0);
+    expect(snapshot.accounts).toHaveLength(1);
+    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("6.075");
+    expect(snapshot.accounts[0]!.sevenDay!.periodRequests).toBe(1);
+    expect(snapshot.accounts[0]!.sevenDay!.periodTokens).toBe(
       fact.tokens.input! +
         fact.tokens.cacheRead! +
         fact.tokens.cacheWrite! +
         fact.tokens.output!,
     );
-    expect(subscription.accounts[0]!.sevenDay!.periodCacheRate).toBe(0);
-    expect(api.accounts[0]!.sevenDay!.periodUsd).toBe("6.075");
-    expect(api.accounts[0]!.sevenDay!.periodCredits).toBeNull();
-    expect(subscription.accounts[0]!.sevenDay!.periodCredits).toBeNull();
+    expect(snapshot.accounts[0]!.sevenDay!.periodCacheRate).toBe(0);
     const rows = liveSnapshot(store, sync, 7, now).records;
     expect(rows[0]!.tier).toBe("standard");
     expect(rows[0]!.quality).toBe("estimated");
@@ -144,7 +139,6 @@ test("custom ranges include early current and comparison requests without trunca
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   });
   const currentPeriodFact = fact("current-period", "2026-09-08T00:00:00.000Z");
@@ -191,7 +185,7 @@ test("custom ranges include early current and comparison requests without trunca
   const sync = new SyncRunner(connector, store);
   try {
     await sync.poll(now);
-    const snapshot = liveSnapshot(store, sync, 1, now, "subscription", {
+    const snapshot = liveSnapshot(store, sync, 1, now, {
       from: "2026-07-01",
       to: "2026-07-02",
     });
@@ -203,7 +197,7 @@ test("custom ranges include early current and comparison requests without trunca
     expect(snapshot.records.some((row) => row.id === "test:current-end")).toBe(
       false,
     );
-    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("3.05");
+    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("6.075");
   } finally {
     await sync.stop();
     store.close();
@@ -232,7 +226,6 @@ test("live snapshot projects bounded request details without changing pricing fi
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   });
   const rich = base("rich", "2026-09-14T00:03:00.000Z");
@@ -359,7 +352,6 @@ test("ReportIndex windowSum keeps known period tokens when a request misses one 
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   });
   const store = new LedgerStore(":memory:", defaultPriceBook);
@@ -412,7 +404,6 @@ test("ReportIndex windowSum keeps known period tokens when a request misses one 
       "test:agy-alice",
       "2026-11-18T02:22:00.000Z",
       now,
-      "subscription",
     );
     expect(mixed.count).toBe(2);
     expect(mixed.tokens).toBe(2_305 + 218_014 + 4_703 + 45_479 + 202_732);
@@ -444,7 +435,6 @@ test("ReportIndex windowSum keeps known period tokens when a request misses one 
       "test:agy-alice",
       "2026-11-19T00:00:00.000Z",
       now,
-      "subscription",
     );
     expect(allNull.count).toBe(1);
     expect(allNull.tokens).toBeNull();
@@ -543,8 +533,7 @@ test("live and indexed snapshots expose latest account credits across merges and
       },
       null,
       now,
-      "subscription",
-      () => ({ usd: "0", credits: null, count: 0, tokens: 0, cacheRate: null }),
+      () => ({ usd: "0", count: 0, tokens: 0, cacheRate: null }),
     );
     const expected = {
       hasCredits: true,
@@ -585,10 +574,8 @@ test("live and indexed snapshots expose latest account credits across merges and
         },
         null,
         now,
-        "subscription",
         () => ({
           usd: "0",
-          credits: null,
           count: 0,
           tokens: 0,
           cacheRate: null,

@@ -71,7 +71,6 @@ function usage(
     gatewayCost: null,
     gatewayBilled: null,
     upstreamUsd: null,
-    upstreamCredits: null,
     metadata: {},
   };
 }
@@ -217,9 +216,7 @@ test("projection rebuilds on merge and undo, with parent usage, unknown and expi
       store,
       null,
       now,
-      "subscription",
-      (id, from, to, basis, scope) =>
-        projection.index.sumWindow(id, from, to, basis, scope),
+      (id, from, to, scope) => projection.index.sumWindow(id, from, to, scope),
       projection.accountIds(),
     );
     const view = projection.index.read(meta, {
@@ -334,7 +331,7 @@ test("cached and background reports never mix old usage grouping with merged quo
   const read = async () => {
     for (let i = 0; i < 100; i++) {
       try {
-        return await service.read(query, "subscription");
+        return await service.read(query);
       } catch (error) {
         if (!(error instanceof ReportBuildingError)) throw error;
         await Bun.sleep(20);

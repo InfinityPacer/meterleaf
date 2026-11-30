@@ -8,7 +8,7 @@ const page = browser
   .find((page) => page.url().startsWith(base));
 if (!page) throw new Error("Existing task page required");
 
-// 每个页面的筛选分别保存在 meterleaf-report-filter-<视图>，总览使用 home 视图；计价口径全局共享。
+// 每个页面的筛选分别保存在 meterleaf-report-filter-<视图>，总览使用 home 视图。
 const filterKey = (scope: "home" | "reports" | "ledger") =>
   `meterleaf-report-filter-${scope}`;
 const readJson = (key: string) =>
@@ -64,16 +64,10 @@ try {
       })
       .not.toBe("all");
   }
-  await page.getByRole("button", { name: "标准 API", exact: true }).click();
   const saved = await readJson(filterKey("reports"));
   expect(saved.dateRange).toEqual({ from: "2026-08-20", to: "2026-08-27" });
   expect(saved.model).not.toBe("all");
   expect(saved.account).not.toBe("all");
-  await expect
-    .poll(() =>
-      page.evaluate(() => localStorage.getItem("meterleaf-usd-basis")),
-    )
-    .toBe("api");
 
   // 统计报表重新载入后按保存的范围、模型和账户查询。
   const reportParams = await reloadAndCaptureView("reports");
@@ -81,27 +75,18 @@ try {
   expect(reportParams.get("to")).toBe(saved.dateRange.to);
   expect(reportParams.get("model")).toBe(saved.model);
   expect(reportParams.get("account")).toBe(saved.account);
-  await expect(
-    page.getByRole("button", { name: "标准 API", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
 
-  // 请求明细与总览不继承统计报表的筛选，只共享计价口径。
+  // 请求明细与总览不继承统计报表的筛选。
   const ledgerParams = await reloadAndCaptureView("ledger");
   expect(ledgerParams.get("from")).toBeNull();
   expect(ledgerParams.get("days")).toBe("7");
   expect(ledgerParams.get("model")).toBe("all");
   expect(ledgerParams.get("account")).toBe("all");
-  await expect(
-    page.getByRole("button", { name: "标准 API", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
   await page.goto(base + "#overview");
   await page.reload();
   await expect(
     page.getByRole("button", { name: "日期范围", exact: true }),
   ).toContainText("历史至今");
-  await expect(
-    page.getByRole("button", { name: "标准 API", exact: true }),
-  ).toHaveAttribute("aria-pressed", "true");
   expect(await readJson(filterKey("home"))).toBeNull();
 
   // 请求明细自己的筛选同样持久化；搜索词与页码不保存；清除只重置当前页面。
@@ -192,7 +177,6 @@ try {
       model: true,
       account: true,
       perViewFilters: true,
-      usdBasis: true,
       chart: true,
       unit: true,
       granularity: true,

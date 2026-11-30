@@ -163,13 +163,8 @@ test("an Antigravity account shows both pools on one account and keeps the histo
     );
     index.replace(store.usage().map((row) => toLedgerRecord(row, resolver)));
     const rows = liveSnapshot(store, null, 7, now);
-    const indexed = indexedSnapshot(
-      store,
-      null,
-      now,
-      "subscription",
-      (id, start, end, basis, scope) =>
-        index.sumWindow(id, start, end, basis, scope),
+    const indexed = indexedSnapshot(store, null, now, (id, start, end, scope) =>
+      index.sumWindow(id, start, end, scope),
     );
 
     for (const snapshot of [rows, indexed]) {

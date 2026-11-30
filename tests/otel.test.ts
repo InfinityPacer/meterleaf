@@ -411,7 +411,7 @@ test("usage written before the OTEL event moves to the request account and appea
     expect(response.statusCode).toBe(200);
     expect(store.usage()[0]!.fact.accountExternalId).toBe("otel-account");
     // 覆盖账户不改变计价，估值仍按原事实计算。
-    expect(store.usage()[0]!.valuation.apiUsd.amount).not.toBeNull();
+    expect(store.usage()[0]!.valuation.usd.amount).not.toBeNull();
     const account = store
       .accounts()
       .find((row) => row.externalId === "otel-account");
@@ -609,7 +609,6 @@ test("an existing ledger upgrades in place and keeps its facts", () => {
           gatewayCost: null,
           gatewayBilled: null,
           upstreamUsd: null,
-          upstreamCredits: null,
           metadata: {},
         },
       ],
@@ -1038,7 +1037,6 @@ test("api_error 账户经服务端落库并精确归属同一请求的用量", (
             gatewayCost: null,
             gatewayBilled: null,
             upstreamUsd: null,
-            upstreamCredits: null,
             metadata: { attribution: "timeline", session_id: "sess-error" },
           },
         ],
