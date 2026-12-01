@@ -6,11 +6,10 @@ import { parseArgs } from "node:util";
 import {
   agyAllowedQuotaLabels,
   agyInstanceAccounts,
-  hasAgyExpiredQuota,
+  hasPendingAgyRefresh,
   inspectExplicitAgyOutOfScope,
   isAgyExplicitScope,
   maybeRefreshAgyQuota,
-  maybeRefreshAgyTiers,
   maybeRefreshOmpAgyQuota,
   readAgy,
   type AgyReaderReport,
@@ -170,11 +169,11 @@ const help = `Meterleaf Collector ${COLLECTOR_VERSION}
     ~/.local/share/opencode/opencode.db、Antigravity 默认与额外实例会话库
     ~/.gemini/antigravity-cli*/conversations/*.db 以及 omp 会话记录
     ~/.omp/agent/sessions 与账号库 ~/.omp/agent/agent.db。不修改这些原文件。
-  - Antigravity 额度刷新与套餐探测默认关闭，采集器只读取本地会话库与状态栏额度缓存。
+  - Antigravity 后台额度刷新默认关闭，采集器只读取本地会话库与状态栏额度缓存。
     在 config.json 设 "agy": { "quotaRefresh": true } 后，sync 才会在发现新的
-    Antigravity 用量、缺少本地额度缓存、窗口过期或 omp 出现 429 时，按冷却间隔按需运行
-    本机 agy -p /usage、agy acp 或 omp usage --json（429 时先清理 omp 缓存）刷新
-    ~/.cache/agy-statusline（由 agy/omp 自己联网读取额度与套餐）。
+    Antigravity 用量（或 omp 出现 429）时按需运行本机 agy -p /usage 或 omp usage --json
+    刷新 ~/.cache/agy-statusline（单账号按 50–75 分钟随机冷却、单轮最多刷 1 个账号、
+    交互式 CLI 活跃时自动跳过，不探测闲置账号的缺失缓存或过期窗口，也不顺带运行 agy acp）。
     除下文的 Command Code 额度外，采集器本身不调用任何上游接口，scan 绝不触发。
   - 只上传计量数字、模型、推理档位、时间与套餐；会话标识、消息内容、路径与
     凭据不读取、不上传。
@@ -1112,11 +1111,11 @@ export async function readNewSources(
     const agyExplicit = isAgyExplicitScope(agy);
     const ompMissing = (ompReport?.agyMissingAccount ?? 0) > 0;
     const exhausted = (ompReport?.agyExhausted ?? 0) > 0;
-    // omp 一次读回它登录的所有 Google 账号，omp 的用量只靠它刷新。agy 只能刷新自己登录的
-    // 账号，用于 agy 自己的用量，以及默认模式下 omp 请求找不到账号时补上 current-account。
+    // omp 一次读回它登录的所有 Google 账号，omp 的用量只靠它刷新。agy 仅在自身产生新用量
+    // （或顺延待刷队列非空，以及默认模式下 omp 请求找不到账号补记 current-account）时单账号刷新，
+    // 不探测闲置账号的缺失缓存或过期窗口，也不顺带跑 agy acp 套餐探测。
     const agyMissing = (agyReport?.skipped["(缺失账户)"] ?? 0) > 0;
-    const agyMissingQuota = (agyReport?.missingQuotaProfiles ?? 0) > 0;
-    const agyExpiredQuota = hasAgyExpiredQuota(state);
+    const hasPendingAgy = hasPendingAgyRefresh(state);
     if (ompMissing && !agyExplicit) {
       let dirty: (string | null)[] = [];
       try {
@@ -1139,8 +1138,7 @@ export async function readNewSources(
     const agyRefresh =
       (agyReport?.recorded ?? 0) > 0 ||
       agyMissing ||
-      agyMissingQuota ||
-      agyExpiredQuota ||
+      hasPendingAgy ||
       (ompMissing && !agyExplicit)
         ? await maybeRefreshAgyQuota(state, agy)
         : null;
@@ -1158,19 +1156,7 @@ export async function readNewSources(
             allowedLabels ? { allowedLabels } : {},
           )
         : null;
-    const shouldProbeTier =
-      (agyReport?.recorded ?? 0) > 0 ||
-      agyMissing ||
-      agyMissingQuota ||
-      agyExplicit;
-    const tierRefresh = shouldProbeTier
-      ? await maybeRefreshAgyTiers(state, agy)
-      : null;
-    if (
-      agyRefresh?.refreshed ||
-      ompRefresh?.refreshed ||
-      tierRefresh?.refreshed
-    ) {
+    if (agyRefresh?.refreshed || ompRefresh?.refreshed) {
       const again = readAgy(state, agy);
       const ompAgain = omp ? await readOmp(state, omp) : null;
       agyReport = settleAgy(agyReport!, again);
@@ -2467,7 +2453,7 @@ function runStatus(paths: CollectorPaths, json = false) {
     if (agy) {
       console.log(
         agy.quotaRefresh
-          ? "Antigravity 额度刷新: 已启用（sync 按需运行 agy -p /usage 或 omp usage）"
+          ? "Antigravity 额度刷新: 已启用（sync 仅在产生新用量时按 50–75 分钟随机冷却单账号运行 agy -p /usage）"
           : "Antigravity 额度刷新: 已关闭（仅读取本地状态栏缓存，可在 config.json 设 agy.quotaRefresh 为 true 启用）",
       );
     }

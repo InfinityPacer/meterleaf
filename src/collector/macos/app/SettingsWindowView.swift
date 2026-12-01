@@ -624,8 +624,8 @@ private struct SourcesSettingsTab: View {
         Divider().overlay(colors.lineSoft)
 
         SettingsRow(
-          title: "按需后台刷新额度与套餐（quotaRefresh）",
-          subtitle: "开启后在无界面产生新用量或窗口过期时调用本机 agy / omp 刷新",
+          title: "按需后台刷新额度（quotaRefresh）",
+          subtitle: "开启后仅在产生新用量时按 50–75 分钟随机冷却单账号刷新，CLI 活跃时跳过，不探测套餐",
           colors: colors
         ) {
           Toggle("", isOn: Binding(

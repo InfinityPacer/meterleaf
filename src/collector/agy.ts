@@ -1604,6 +1604,28 @@ function hasExpiredQuotaNeedingRefresh(cache: AgyQuotaCache): boolean {
   );
 }
 
+/** 读取因单轮仅刷 1 个账号上限而顺延到下一轮的待刷新 Antigravity 实例列表。 */
+function readProfileIdList(
+  state: CollectorState,
+  key: string,
+): (string | null)[] {
+  try {
+    const parsed = JSON.parse(state.getMeta(key) ?? "[]") as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is string | null =>
+        item === null || typeof item === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** 读取本轮是否存在因单轮配额上限顺延待刷新的 Antigravity 实例。 */
+export function hasPendingAgyRefresh(state: CollectorState): boolean {
+  return readProfileIdList(state, "agy_pending_refresh_profiles").length > 0;
+}
+
 /** 读取本轮是否存在已过期等待补刷的 Antigravity 实例。 */
 export function hasAgyExpiredQuota(state: CollectorState): boolean {
   try {
@@ -2402,11 +2424,16 @@ function pruneStaleAgyRefreshMeta(
   state.write(() => {
     if (!hasDefault) {
       state.deleteMeta("agy_quota_refresh_at");
+      state.deleteMeta("agy_quota_refresh_next_at");
       state.deleteMeta("agy_quota_refresh_status");
       state.deleteMeta("agy_tier_probe_at");
     }
     for (const row of state.metaByPrefix("agy_quota_refresh_at:")) {
       const id = row.key.slice("agy_quota_refresh_at:".length);
+      if (!activeIds.has(id)) state.deleteMeta(row.key);
+    }
+    for (const row of state.metaByPrefix("agy_quota_refresh_next_at:")) {
+      const id = row.key.slice("agy_quota_refresh_next_at:".length);
       if (!activeIds.has(id)) state.deleteMeta(row.key);
     }
     for (const row of state.metaByPrefix("agy_quota_refresh_status:")) {
@@ -2416,6 +2443,15 @@ function pruneStaleAgyRefreshMeta(
     for (const row of state.metaByPrefix("agy_tier_probe_at:")) {
       const id = row.key.slice("agy_tier_probe_at:".length);
       if (!activeIds.has(id)) state.deleteMeta(row.key);
+    }
+    const pending = readProfileIdList(state, "agy_pending_refresh_profiles");
+    if (pending.length > 0) {
+      const filtered = pending.filter((id) =>
+        id === null ? hasDefault : activeIds.has(id),
+      );
+      if (filtered.length !== pending.length) {
+        state.setMeta("agy_pending_refresh_profiles", JSON.stringify(filtered));
+      }
     }
   });
 }
@@ -2805,20 +2841,17 @@ export function readAgy(
       );
       state.upsertAccount(accounts.account);
       for (const legacy of accounts.legacy) state.upsertAccount(legacy);
-      // 已登录的额外实例尚无本地额度缓存（且账号池 quota-cache.json 也未提供）时，纳入本轮待刷新列表。
+      // 统计缺失缓存与窗口过期的额外实例（仅作状态观测，不再驱动闲置账号后台探测）。
       if (
         instance.profileName !== null &&
         !existsSync(join(sources.statuslineDir, agyQuotaFileName(label))) &&
         !poolQuotaByLabel.has(label)
       ) {
-        dirtyProfiles.add(instance.id);
         report.missingQuotaProfiles += 1;
       } else if (
         instance.profileName !== null &&
         expiredQuotaLabels.has(label)
       ) {
-        // 已登录额外/池实例的快照存在已过重置时间的窗口时，补刷一次最新读数（默认实例留给自身新用量或 omp）。
-        dirtyProfiles.add(instance.id);
         expiredProfiles.add(instance.id);
       }
     }
@@ -3269,8 +3302,24 @@ export function readAgy(
 }
 // ---- 额度按需刷新 ----
 
-const refreshIntervalMs = 5 * 60_000;
+/** 单账号后台 /usage 刷新的随机冷却区间（围绕 60 分钟：50 至 75 分钟），减少机械周期特征。 */
+export const AGY_QUOTA_REFRESH_MIN_MS = 50 * 60_000;
+export const AGY_QUOTA_REFRESH_MAX_MS = 75 * 60_000;
+/** 交互式 CLI 日志活跃判别窗口（20 分钟内有更新且不早于 ACP 日志时跳过后台探测）。 */
+export const AGY_CLI_ACTIVE_WINDOW_MS = 20 * 60_000;
 const probeTimeoutMs = 35_000;
+
+export function computeAgyRefreshCooldownMs(
+  randomValue: number = Math.random(),
+): number {
+  const r = Number.isFinite(randomValue)
+    ? Math.min(1, Math.max(0, randomValue))
+    : 0.5;
+  return Math.round(
+    AGY_QUOTA_REFRESH_MIN_MS +
+      r * (AGY_QUOTA_REFRESH_MAX_MS - AGY_QUOTA_REFRESH_MIN_MS),
+  );
+}
 const quotaBuckets: Record<string, AgyWindowKey> = {
   "gemini-5h": "gemini_5h",
   "gemini-weekly": "gemini_weekly",
@@ -3300,10 +3349,12 @@ export interface AgyRefreshOptions {
   /** 覆盖 agy 可执行文件位置，默认读 AGY_BIN 再按固定目录查找。 */
   agyBin?: string;
   timeoutMs?: number;
-  /** 指定需要刷新的实例身份键或短名（null 为默认实例）；省略时按 agy_dirty_profiles 刷新。 */
+  /** 指定需要刷新的实例身份键或短名（null 为默认实例）；省略时按待刷新列表刷新。 */
   profiles?: readonly (string | null)[];
-  /** 多实例刷新时的最大并发度，默认 3。 */
-  concurrency?: number;
+  /** 单轮 sync 最多实际探测的实例数，默认 1（串行，不做并发齐发）；超出的实例顺延到下一轮。 */
+  maxPerRound?: number;
+  /** 可选随机源（0..1），用于生成 20–35 分钟抖动冷却，测试可注入固定值。 */
+  random?: () => number;
   /** 内部传递：刷新指定额外实例时使用其 profileName、accountKey、geminiDir 与 appDataDir。 */
   profileName?: string | null;
   /** 状态栏 current-account-<accountKey> 隔离键；省略时回退到 profileName。 */
@@ -3710,6 +3761,49 @@ export async function refreshAgyQuota(
   }
 }
 
+/**
+ * 判断该 Antigravity 实例当前是否正在交互式 CLI（而非 ACP 无界面）中活跃运行：
+ * 交互式 CLI 写 `log/cli-*.log` 且由终端状态栏实时更新额度缓存；ACP 写 `log/acp-server-*.log`。
+ * 仅当存在最近 20 分钟内写入的 `cli-*.log` 且不早于最新 `acp-server-*.log` 时判定为 CLI 活跃，跳过后台 /usage 探测。
+ */
+export function isAgyInstanceActiveInCli(
+  appDataDir: string,
+  nowMs: number,
+): boolean {
+  const logDir = join(appDataDir, "log");
+  let entries: string[];
+  try {
+    entries = readdirSync(logDir);
+  } catch {
+    return false;
+  }
+  let latestCliMs: number | null = null;
+  let latestAcpMs: number | null = null;
+  for (const name of entries) {
+    if (!name.endsWith(".log")) continue;
+    const isCli = name.startsWith("cli-");
+    const isAcp = !isCli && name.startsWith("acp-server-");
+    if (!isCli && !isAcp) continue;
+    let mtimeMs: number;
+    try {
+      const stat = statSync(join(logDir, name));
+      if (!stat.isFile()) continue;
+      mtimeMs = stat.mtimeMs;
+    } catch {
+      continue;
+    }
+    if (isCli) {
+      if (latestCliMs === null || mtimeMs > latestCliMs) latestCliMs = mtimeMs;
+    } else if (latestAcpMs === null || mtimeMs > latestAcpMs) {
+      latestAcpMs = mtimeMs;
+    }
+  }
+  if (latestCliMs === null) return false;
+  const cliAge = nowMs - latestCliMs;
+  if (cliAge < 0 || cliAge >= AGY_CLI_ACTIVE_WINDOW_MS) return false;
+  return latestAcpMs === null || latestCliMs >= latestAcpMs;
+}
+
 async function maybeRefreshInstanceQuota(
   state: CollectorState,
   sources: AgyReaderSources,
@@ -3732,6 +3826,9 @@ async function maybeRefreshInstanceQuota(
   const refreshAtKey = instanceKey
     ? `agy_quota_refresh_at:${instanceKey}`
     : "agy_quota_refresh_at";
+  const nextAtKey = instanceKey
+    ? `agy_quota_refresh_next_at:${instanceKey}`
+    : "agy_quota_refresh_next_at";
   const statusKey = instanceKey
     ? `agy_quota_refresh_status:${instanceKey}`
     : "agy_quota_refresh_status";
@@ -3739,38 +3836,51 @@ async function maybeRefreshInstanceQuota(
     ? `Antigravity (@${instanceKey})`
     : "Antigravity";
 
+  const nowMs = now.getTime();
   const lastAttemptAt = state.getMeta(refreshAtKey);
   if (lastAttemptAt) {
-    const elapsed = now.getTime() - Date.parse(lastAttemptAt);
-    if (elapsed >= 0 && elapsed < refreshIntervalMs) return skipped;
+    const lastMs = Date.parse(lastAttemptAt);
+    if (Number.isFinite(lastMs)) {
+      const rawNext = state.getMeta(nextAtKey);
+      const parsedNext = rawNext ? Date.parse(rawNext) : Number.NaN;
+      const effectiveNextMs =
+        Number.isFinite(parsedNext) &&
+        parsedNext >= lastMs + AGY_QUOTA_REFRESH_MIN_MS &&
+        parsedNext <= lastMs + AGY_QUOTA_REFRESH_MAX_MS
+          ? parsedNext
+          : lastMs + AGY_QUOTA_REFRESH_MIN_MS;
+      if (nowMs >= lastMs && nowMs < effectiveNextMs) return skipped;
+    }
   }
   const label = resolveInstanceLabel(instance, sources.statuslineDir);
   if (label) {
-    // 账号池同目录 quota-cache.json 5 分钟内刚采样过且没有待补刷的过期窗口时，直接复用，不重复启动 agy。
+    // 账号池同目录 quota-cache.json 或终端状态栏在最小冷却窗口（50 分钟）内刚写过有效缓存时直接复用，不重复启动 agy。
     if (poolQuotaRaw) {
-      const poolAge = now.getTime() - poolQuotaRaw.sampledAtMs;
+      const poolAge = nowMs - poolQuotaRaw.sampledAtMs;
       const poolCache = buildPoolQuotaCacheForLabel(label, poolQuotaRaw, now);
-      if (
-        poolCache &&
-        poolAge >= 0 &&
-        poolAge < refreshIntervalMs &&
-        !hasExpiredQuotaNeedingRefresh(poolCache)
-      ) {
+      if (poolCache && poolAge >= 0 && poolAge < AGY_QUOTA_REFRESH_MIN_MS) {
         return skipped;
       }
     }
     try {
       const quotaPath = join(sources.statuslineDir, agyQuotaFileName(label));
-      const cacheAge = now.getTime() - statSync(quotaPath).mtimeMs;
-      if (cacheAge < refreshIntervalMs) {
-        const parsed = readAgyQuotaFile(quotaPath, label, now);
-        if (!parsed || !hasExpiredQuotaNeedingRefresh(parsed)) return skipped;
+      const cacheAge = nowMs - statSync(quotaPath).mtimeMs;
+      if (cacheAge >= 0 && cacheAge < AGY_QUOTA_REFRESH_MIN_MS) {
+        return skipped;
       }
     } catch {
       // 还没有额度缓存，需要刷新。
     }
   }
+  // 交互式 CLI 活跃时终端状态栏会实时写入额度，不需要后台再跑一次 agy -p /usage。
+  if (isAgyInstanceActiveInCli(instance.appDataDir, nowMs)) {
+    return skipped;
+  }
+  const cooldownMs = computeAgyRefreshCooldownMs(
+    options.random ? options.random() : Math.random(),
+  );
   state.setMeta(refreshAtKey, now.toISOString());
+  state.setMeta(nextAtKey, new Date(nowMs + cooldownMs).toISOString());
   const result = await refreshAgyQuota(sources, {
     ...options,
     profileName,
@@ -3790,9 +3900,9 @@ async function maybeRefreshInstanceQuota(
 }
 
 /**
- * 发现新的 Antigravity 用量、缺失缓存或窗口过期后调用。距上次尝试不足 5 分钟，或状态栏/账号池
- * 刚写过有效额度缓存时直接跳过。尝试时间在启动 agy 之前写入，失败也按 5 分钟退避。
- * 多实例按有界并发（默认 3）执行，避免单轮 sync 被串行探测阻塞。
+ * 仅在发现新的 Antigravity 用量后调用。每个实例按 50–75 分钟随机抖动冷却退避，
+ * 若状态栏或账号池最近 50 分钟内刚写过缓存，或实例正在交互式 CLI 中活跃运行则跳过；
+ * 单轮串行最多探测 1 个实例，同轮多账号产生新用量时其余实例顺延到下一轮。
  */
 export async function maybeRefreshAgyQuota(
   state: CollectorState,
@@ -3801,24 +3911,28 @@ export async function maybeRefreshAgyQuota(
   options: AgyRefreshOptions = {},
 ): Promise<AgyQuotaRefreshResult> {
   const instances = discoverAgyInstances(sources);
-  let targets: readonly (string | null)[] = [];
-  if (options.profiles && options.profiles.length > 0) {
-    targets = options.profiles;
+  const explicitProfiles = Boolean(
+    options.profiles && options.profiles.length > 0,
+  );
+  let rawDirty: string | null = null;
+  let targets: (string | null)[] = [];
+  if (explicitProfiles) {
+    targets = [...options.profiles!];
   } else {
-    try {
-      const raw = JSON.parse(
-        state.getMeta("agy_dirty_profiles") ?? "[]",
-      ) as unknown;
-      if (Array.isArray(raw) && raw.length > 0) {
-        targets = raw.filter(
-          (item): item is string | null =>
-            item === null || typeof item === "string",
-        );
-      }
-    } catch {
-      // 忽略损坏的元信息。
+    rawDirty = state.getMeta("agy_dirty_profiles");
+    const pending = readProfileIdList(state, "agy_pending_refresh_profiles");
+    const dirty = readProfileIdList(state, "agy_dirty_profiles");
+    const seen = new Set<string | null>();
+    for (const id of [...pending, ...dirty]) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      targets.push(id);
     }
-    if (targets.length === 0 && instances.some((item) => item.id === null)) {
+    if (
+      targets.length === 0 &&
+      rawDirty === null &&
+      instances.some((item) => item.id === null)
+    ) {
       targets = [null];
     }
   }
@@ -3842,12 +3956,7 @@ export async function maybeRefreshAgyQuota(
   const seenInstanceDirs = new Set<string>();
   for (const target of targets) {
     let instance = instances.find((item) => item.id === target) ?? null;
-    if (
-      !instance &&
-      target !== null &&
-      options.profiles &&
-      options.profiles.length > 0
-    ) {
+    if (!instance && target !== null && explicitProfiles) {
       const byProfile = instances.filter((item) => item.profileName === target);
       if (byProfile.length === 1) instance = byProfile[0]!;
     }
@@ -3857,27 +3966,32 @@ export async function maybeRefreshAgyQuota(
     seenInstanceDirs.add(realDir);
     targetInstances.push(instance);
   }
-  const results = await runWithConcurrency(
-    targetInstances,
-    options.concurrency ?? 3,
-    (instance) =>
-      maybeRefreshInstanceQuota(
-        state,
-        sources,
-        instance,
-        now,
-        options,
-        poolQuotas.get(canonicalDir(instance.appDataDir)) ?? null,
-      ),
-  );
+  const maxPerRound = Math.max(1, options.maxPerRound ?? 1);
   const finalResult: AgyQuotaRefreshResult = {
     attempted: false,
     refreshed: false,
     label: null,
     error: null,
   };
-  for (const res of results) {
-    if (res.attempted) finalResult.attempted = true;
+  let attemptedCount = 0;
+  const deferred: (string | null)[] = [];
+  for (const instance of targetInstances) {
+    if (attemptedCount >= maxPerRound) {
+      deferred.push(instance.id);
+      continue;
+    }
+    const res = await maybeRefreshInstanceQuota(
+      state,
+      sources,
+      instance,
+      now,
+      options,
+      poolQuotas.get(canonicalDir(instance.appDataDir)) ?? null,
+    );
+    if (res.attempted) {
+      attemptedCount += 1;
+      finalResult.attempted = true;
+    }
     if (res.refreshed) {
       finalResult.refreshed = true;
       finalResult.label = res.label;
@@ -3885,6 +3999,10 @@ export async function maybeRefreshAgyQuota(
     if (res.error && !finalResult.error) {
       finalResult.error = res.error;
     }
+  }
+  if (!explicitProfiles) {
+    state.setMeta("agy_pending_refresh_profiles", JSON.stringify(deferred));
+    if (rawDirty !== null) state.setMeta("agy_dirty_profiles", "[]");
   }
   return finalResult;
 }
@@ -4429,6 +4547,7 @@ export async function maybeRefreshAgyTiers(
 // ---- 经 omp 刷新所有已登录 Google 账号的额度 ----
 
 /** 额度已用完时 omp 会收到 429，此后不再产生用量，所以单独用较短的间隔去读一次实时额度。 */
+const ompRefreshIntervalMs = 5 * 60_000;
 const exhaustedRefreshIntervalMs = 60_000;
 /** 本机未安装 omp 时按较长间隔退避，避免存在历史未归属 omp 请求时每 5 分钟反复报错。 */
 const ompMissingBinBackoffMs = 30 * 60_000;
@@ -4600,7 +4719,7 @@ export async function maybeRefreshOmpAgyQuota(
       ? ompMissingBinBackoffMs
       : trigger.exhausted
         ? exhaustedRefreshIntervalMs
-        : refreshIntervalMs;
+        : ompRefreshIntervalMs;
     if (elapsed >= 0 && elapsed < interval)
       return { attempted: false, refreshed: false, labels: [], error: null };
   }

@@ -11,13 +11,20 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AGY_QUOTA_REFRESH_MAX_MS,
+  AGY_QUOTA_REFRESH_MIN_MS,
+  computeAgyRefreshCooldownMs,
   hasAgyExpiredQuota,
+  hasPendingAgyRefresh,
+  isAgyInstanceActiveInCli,
   maybeRefreshAgyQuota,
   maybeRefreshAgyTiers,
   maybeRefreshOmpAgyQuota,
   readAgy,
   refreshAgyQuota,
 } from "../src/collector/agy";
+import { readNewSources } from "../src/collector/main";
+import type { CollectorConfig } from "../src/collector/config";
 import {
   COMMAND_CODE_MIN_INTERVAL_MS,
   COMMAND_CODE_REJECTED_COOLDOWN_MS,
@@ -255,25 +262,29 @@ describe("Antigravity 池额度缓存复用与刷新优化", () => {
     expect(agy.calls()).toHaveLength(0);
   });
 
-  test("本地 TSV 窗口过期后自动标记待补刷，并在刷新后解除过期状态", async () => {
+  test("闲置账号窗口过期与缺失缓存不再触发后台探测；仅新用量触发、单轮最多刷 1 个且不顺带跑 agy acp", async () => {
     const root = tempDir();
     const geminiDir = join(root, ".gemini");
     const statuslineDir = join(root, "statusline");
-    const poolDir = join(geminiDir, "antigravity-cli-pool-p-1");
+    const poolDir1 = join(geminiDir, "antigravity-cli-pool-p-1");
+    const poolDir2 = join(geminiDir, "antigravity-cli-pool-p-2");
     mkdirSync(join(geminiDir, "antigravity-cli", "conversations"), {
       recursive: true,
     });
-    mkdirSync(join(poolDir, "conversations"), { recursive: true });
+    mkdirSync(join(poolDir1, "conversations"), { recursive: true });
+    mkdirSync(join(poolDir2, "conversations"), { recursive: true });
     mkdirSync(statuslineDir, { recursive: true });
     writeFileSync(
-      join(poolDir, "antigravity-oauth-token"),
+      join(poolDir1, "antigravity-oauth-token"),
       JSON.stringify({ id_token_email: "alice@example.com" }),
     );
+    writeFileSync(
+      join(poolDir2, "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "bob@example.com" }),
+    );
     const quotaPath = join(statuslineDir, "quota-alice.tsv");
-    // 窗口重置时间为 1795680000（早于 now），且文件 mtime 也在重置前。
     writeFileSync(quotaPath, "gemini_5h\t100\t1795680000\n");
     const beforeReset = new Date(1_795_679_900_000);
-    // 模拟 TSV 在重置前 100 秒写入，now 在重置后 60 秒（仍小于 5 分钟 cacheAge，但窗口已过期）。
     const afterReset = new Date(1_795_680_060_000);
     const { utimesSync } = await import("node:fs");
     utimesSync(quotaPath, beforeReset, beforeReset);
@@ -284,21 +295,149 @@ describe("Antigravity 池额度缓存复用与刷新优化", () => {
       statuslineDir,
       start: SOURCE_START,
       defaultGeminiDir: geminiDir,
-      appDataDirs: [poolDir],
+      appDataDirs: [poolDir1, poolDir2],
+      quotaRefresh: true,
     };
-    readAgy(state, sources, afterReset);
+    const idleReport = readAgy(state, sources, afterReset);
+    // 诊断状态仍能识别过期窗口与缺失缓存，但不触发后台 /usage 刷新。
     expect(hasAgyExpiredQuota(state)).toBe(true);
+    expect(idleReport.missingQuotaProfiles).toBe(1);
 
     const agy = fakeUsageAgy(root, { resetIso: "2026-12-05T00:00:00Z" });
-    const res = await maybeRefreshAgyQuota(state, sources, afterReset, {
+    const prevAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = agy.scriptPath;
+    try {
+      const config = {
+        server: "https://meterleaf.example.com",
+        sourceId: "test-mac",
+        key: "mlk_test",
+        createdAt: "2026-11-26T00:00:00Z",
+        codex: { enabled: false },
+        opencode: { enabled: false },
+        omp: { enabled: false },
+        agy: {
+          enabled: true,
+          quotaRefresh: true,
+          conversationsDir: sources.conversationsDir,
+          statuslineDir,
+          appDataDirs: [poolDir1, poolDir2],
+        },
+      } as CollectorConfig;
+      await readNewSources(state, config, { allowQuotaRefresh: true });
+      expect(agy.calls()).toHaveLength(0);
+
+      // 两个实例同时记为有新用量：单轮最多串行刷新 1 个，第 2 个顺延到下一轮，且绝不调用 acp。
+      state.setMeta(
+        "agy_dirty_profiles",
+        JSON.stringify(["pool-p-1", "pool-p-2"]),
+      );
+      const t1 = new Date(afterReset.getTime() + 60 * 60_000);
+      const first = await maybeRefreshAgyQuota(state, sources, t1, {
+        agyBin: agy.scriptPath,
+        random: () => 0,
+      });
+      expect(first.attempted).toBe(true);
+      expect(agy.calls()).toHaveLength(1);
+      expect(agy.calls()[0]!.args).not.toContain("acp");
+      expect(hasPendingAgyRefresh(state)).toBe(true);
+
+      const t2 = new Date(t1.getTime() + 60_000);
+      const second = await maybeRefreshAgyQuota(state, sources, t2, {
+        agyBin: agy.scriptPath,
+        random: () => 1,
+      });
+      expect(second.attempted).toBe(true);
+      expect(agy.calls()).toHaveLength(2);
+      expect(hasPendingAgyRefresh(state)).toBe(false);
+
+      expect(computeAgyRefreshCooldownMs(0)).toBe(AGY_QUOTA_REFRESH_MIN_MS);
+      expect(computeAgyRefreshCooldownMs(1)).toBe(AGY_QUOTA_REFRESH_MAX_MS);
+    } finally {
+      if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = prevAgyBin;
+    }
+  });
+
+  test("交互式 CLI 活跃实例跳过后台 /usage 探测，ACP 活跃实例正常按需刷新", async () => {
+    const root = tempDir();
+    const geminiDir = join(root, ".gemini");
+    const statuslineDir = join(root, "statusline");
+    const cliDir = join(geminiDir, "antigravity-cli-dove");
+    const acpDir = join(geminiDir, "antigravity-cli-yearl");
+    mkdirSync(join(geminiDir, "antigravity-cli", "conversations"), {
+      recursive: true,
+    });
+    mkdirSync(join(cliDir, "conversations"), { recursive: true });
+    mkdirSync(join(cliDir, "log"), { recursive: true });
+    mkdirSync(join(acpDir, "conversations"), { recursive: true });
+    mkdirSync(join(acpDir, "log"), { recursive: true });
+    mkdirSync(statuslineDir, { recursive: true });
+    writeFileSync(
+      join(cliDir, "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "dove@example.com" }),
+    );
+    writeFileSync(
+      join(acpDir, "antigravity-oauth-token"),
+      JSON.stringify({ id_token_email: "yearl@example.com" }),
+    );
+
+    const now = new Date("2026-12-01T07:30:00.000Z");
+    const { utimesSync } = await import("node:fs");
+    // dove：cli 日志 2 分钟前写入，acp 日志 5 小时前 -> 判定 CLI 活跃。
+    const doveCliLog = join(cliDir, "log", "cli-20261201_070000.log");
+    const doveAcpLog = join(cliDir, "log", "acp-server-20261201_020000-1.log");
+    writeFileSync(doveCliLog, "cli active\n");
+    writeFileSync(doveAcpLog, "old acp\n");
+    utimesSync(
+      doveCliLog,
+      new Date(now.getTime() - 2 * 60_000),
+      new Date(now.getTime() - 2 * 60_000),
+    );
+    utimesSync(
+      doveAcpLog,
+      new Date(now.getTime() - 5 * 3600_000),
+      new Date(now.getTime() - 5 * 3600_000),
+    );
+
+    // yearl：acp 日志 1 分钟前写入，cli 日志 10 小时前 -> 判定 ACP 活跃。
+    const yearlCliLog = join(acpDir, "log", "cli-20261130_210000.log");
+    const yearlAcpLog = join(acpDir, "log", "acp-server-20261201_072900-2.log");
+    writeFileSync(yearlCliLog, "old cli\n");
+    writeFileSync(yearlAcpLog, "acp active\n");
+    utimesSync(
+      yearlCliLog,
+      new Date(now.getTime() - 10 * 3600_000),
+      new Date(now.getTime() - 10 * 3600_000),
+    );
+    utimesSync(
+      yearlAcpLog,
+      new Date(now.getTime() - 60_000),
+      new Date(now.getTime() - 60_000),
+    );
+
+    expect(isAgyInstanceActiveInCli(cliDir, now.getTime())).toBe(true);
+    expect(isAgyInstanceActiveInCli(acpDir, now.getTime())).toBe(false);
+
+    const state = openState();
+    const sources = {
+      conversationsDir: join(geminiDir, "antigravity-cli", "conversations"),
+      statuslineDir,
+      start: SOURCE_START,
+      defaultGeminiDir: geminiDir,
+      appDataDirs: [cliDir, acpDir],
+    };
+    const agy = fakeUsageAgy(root);
+    // 即使 dove 排在前面，因为 CLI 活跃被直接跳过且不占单轮配额，本轮顺滑刷出 yearl。
+    state.setMeta("agy_dirty_profiles", JSON.stringify(["dove", "yearl"]));
+    const res = await maybeRefreshAgyQuota(state, sources, now, {
       agyBin: agy.scriptPath,
+      random: () => 0.5,
     });
     expect(res.attempted).toBe(true);
     expect(res.refreshed).toBe(true);
     expect(agy.calls()).toHaveLength(1);
-
-    readAgy(state, sources, afterReset);
-    expect(hasAgyExpiredQuota(state)).toBe(false);
+    expect(agy.calls()[0]!.args).toContain("antigravity-cli-yearl");
+    expect(hasPendingAgyRefresh(state)).toBe(false);
   });
 
   test("refreshAgyQuota 与 probeAgyTier 统一清除宿主 XDG/GEMINI_CLI_HOME/ANTIGRAVITY 覆盖变量", async () => {
