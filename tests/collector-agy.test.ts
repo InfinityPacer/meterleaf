@@ -1023,6 +1023,7 @@ test("maybeRefreshAgyQuota runs agy, keeps the plan row, and replaces only refre
     process.env.TMPDIR = w.scratch;
     const result = await maybeRefreshAgyQuota(state, w.sources, now, {
       agyBin: agy.script,
+      random: () => 0.5,
     });
     expect(result).toMatchObject({
       attempted: true,
@@ -1047,21 +1048,27 @@ test("maybeRefreshAgyQuota runs agy, keeps the plan row, and replaces only refre
     ]);
     expect(readdirSync(w.scratch)).toEqual([]);
     expect(state.getMeta("agy_quota_refresh_at")).toBe(now.toISOString());
+    // random=0.5 落在 50–75 分钟中点（62.5 分钟）。
+    expect(state.getMeta("agy_quota_refresh_next_at")).toBe(
+      new Date(now.getTime() + 62.5 * 60_000).toISOString(),
+    );
 
-    // 5 分钟内即使仍有新用量也不再启动 agy。
-    const soon = new Date(now.getTime() + 4 * 60_000);
+    // 冷却期内（62 分钟）即使仍有新用量也不再启动 agy。
+    const soon = new Date(now.getTime() + 62 * 60_000);
     utimesSync(w.quota, longAgo, longAgo);
     expect(
       await maybeRefreshAgyQuota(state, w.sources, soon, {
         agyBin: agy.script,
+        random: () => 0,
       }),
     ).toMatchObject({ attempted: false, refreshed: false });
     expect(agy.calls()).toBe(1);
-    const later = new Date(now.getTime() + 5 * 60_000);
+    const later = new Date(now.getTime() + 63 * 60_000);
     expect(
       (
         await maybeRefreshAgyQuota(state, w.sources, later, {
           agyBin: agy.script,
+          random: () => 0,
         })
       ).refreshed,
     ).toBe(true);
@@ -1089,9 +1096,16 @@ test("maybeRefreshAgyQuota skips when the status line just wrote the cache", asy
       }),
     ).toMatchObject({ attempted: false });
     expect(agy.calls()).toBe(0);
-    // 跳过不算一次尝试，之后缓存变旧就能刷新。
+    // 跳过不算一次尝试，50 分钟后缓存变旧就能刷新。
     expect(state.getMeta("agy_quota_refresh_at")).toBeNull();
-    const stale = new Date(now.getTime() + 4 * 60_000);
+    const stillFresh = new Date(now.getTime() + 47 * 60_000);
+    expect(
+      await maybeRefreshAgyQuota(state, w.sources, stillFresh, {
+        agyBin: agy.script,
+      }),
+    ).toMatchObject({ attempted: false });
+    expect(agy.calls()).toBe(0);
+    const stale = new Date(now.getTime() + 49 * 60_000);
     expect(
       (
         await maybeRefreshAgyQuota(state, w.sources, stale, {
@@ -3275,11 +3289,20 @@ test("config validation rejects invalid appDataDirs basenames and valid antigrav
     );
     expect(report.missingQuotaProfiles).toBe(1);
 
-    const refreshed = await maybeRefreshAgyQuota(
+    // 闲置实例仅缺失缓存不再自动进入待刷列表；显式指定 profiles 时仍可端到端探测。
+    const idleRefresh = await maybeRefreshAgyQuota(
       state,
       sources,
       new Date("2026-11-24T10:05:00.000Z"),
       { agyBin: fakeAgy },
+    );
+    expect(idleRefresh.attempted).toBe(false);
+
+    const refreshed = await maybeRefreshAgyQuota(
+      state,
+      sources,
+      new Date("2026-11-24T10:05:00.000Z"),
+      { agyBin: fakeAgy, profiles: ["work"] },
     );
     expect(refreshed.attempted).toBe(true);
     expect(refreshed.refreshed).toBe(true);
@@ -3357,27 +3380,39 @@ test("same-basename instances in different parent directories isolate refresh me
     );
     chmodSync(fakeAgy, 0o755);
 
-    const refreshRes = await maybeRefreshAgyQuota(
+    // 单轮默认最多刷新 1 个实例；依次验证两个同名目录的刷新元信息与 current-account 文件严格隔离。
+    const refreshA = await maybeRefreshAgyQuota(
       state,
       bothSources,
       new Date("2026-11-24T10:05:00.000Z"),
       { agyBin: fakeAgy, profiles: [keyA, keyB] },
     );
-    expect(refreshRes.refreshed).toBe(true);
+    expect(refreshA.refreshed).toBe(true);
     expect(readAgyCurrentAccount(statusDir, keyA)).toBe("worka");
+    expect(readAgyCurrentAccount(statusDir, keyB)).toBeNull();
+
+    const refreshB = await maybeRefreshAgyQuota(
+      state,
+      bothSources,
+      new Date("2026-11-24T10:05:30.000Z"),
+      { agyBin: fakeAgy, profiles: [keyA, keyB] },
+    );
+    expect(refreshB.refreshed).toBe(true);
     expect(readAgyCurrentAccount(statusDir, keyB)).toBe("workb");
     expect(state.getMeta(`agy_quota_refresh_status:${keyA}`)).toBe("ok:worka");
     expect(state.getMeta(`agy_quota_refresh_status:${keyB}`)).toBe("ok:workb");
 
-    // 移除 parent-a 后重扫：清理 keyA 元信息，保留 keyB 元信息，且 parent-b 仍准确解析为 workb。
+    // 移除 parent-a 后重扫：清理 keyA 元信息（含下次冷却时间），保留 keyB 元信息，且 parent-b 仍准确解析为 workb。
     const onlyBSources = {
       ...bothSources,
       appDataDirs: [dirB],
     };
     readAgy(state, onlyBSources, new Date("2026-11-24T10:06:00.000Z"));
     expect(state.getMeta(`agy_quota_refresh_at:${keyA}`)).toBeNull();
+    expect(state.getMeta(`agy_quota_refresh_next_at:${keyA}`)).toBeNull();
     expect(state.getMeta(`agy_quota_refresh_status:${keyA}`)).toBeNull();
     expect(state.getMeta(`agy_quota_refresh_at:${keyB}`)).not.toBeNull();
+    expect(state.getMeta(`agy_quota_refresh_next_at:${keyB}`)).not.toBeNull();
     expect(state.getMeta(`agy_quota_refresh_status:${keyB}`)).toBe("ok:workb");
     expect(agyInstanceAccounts(onlyBSources)).toEqual([
       {
