@@ -115,7 +115,12 @@ struct QuotaSummaryWindow: Codable, Equatable, Sendable {
     let usd: String?
     let deltaPercent: Double?
     let reason: String?
-    let methods: [String: String]?
+    let methods: Methods?
+
+    /// 对应服务端 `estimate.methods`（`{ usd: QuotaEstimateMethod | null }`），允许字段值为 null 并忽略未知键。
+    struct Methods: Codable, Equatable, Sendable {
+      let usd: String?
+    }
   }
 
   struct QuotaForecast: Codable, Equatable, Sendable {
@@ -885,7 +890,7 @@ enum MeterleafFormat {
         ? "共享账户含未采集的外部消费，不推算整周期金额"
         : "该窗口不按比例外推整周期金额"
     }
-    switch window.estimate?.methods?["usd"] {
+    switch window.estimate?.methods?.usd {
     case "rough":
       return "粗估值，按本周期已观测消费与比例加权推算，早期波动较大"
     case "previous-period":

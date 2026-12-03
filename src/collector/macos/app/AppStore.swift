@@ -61,6 +61,7 @@ final class AppStore {
 
   // 本地读入的状态
   var quotaSummary: LocalQuotaSummary?
+  var quotaSummaryLoadError: String? = nil
   var syncStatus: SyncStatusSnapshot?
   var collectorStatus: CollectorStatusJSON?
   var recentLogs: [(line: String, isError: Bool)] = []
@@ -206,15 +207,24 @@ final class AppStore {
 
   func loadLocalFiles() {
     self.clockNow = Date()
-    let loaded = bridge.readLocalQuotaSummary()
-    self.quotaSummary = loaded
-    if let summary = loaded?.summary, !savingAccountDisplay {
-      if let serverOrder = summary.order {
-        self.accountOrder = serverOrder
+    switch bridge.loadLocalQuotaSummary() {
+    case .loaded(let loaded):
+      self.quotaSummary = loaded
+      self.quotaSummaryLoadError = nil
+      if !savingAccountDisplay {
+        if let serverOrder = loaded.summary.order {
+          self.accountOrder = serverOrder
+        }
+        if let serverGrouping = loaded.summary.grouping {
+          self.accountGrouping = serverGrouping
+        }
       }
-      if let serverGrouping = summary.grouping {
-        self.accountGrouping = serverGrouping
-      }
+    case .missing:
+      self.quotaSummary = nil
+      self.quotaSummaryLoadError = nil
+    case .failed(let message):
+      // 保留上一次成功加载的摘要快照，避免单次解析或读取异常将界面静默清空。
+      self.quotaSummaryLoadError = message
     }
     self.syncStatus = bridge.readLocalSyncStatus() ?? collectorStatus?.syncStatus
     self.recentLogs = bridge.readRecentLogs(maxLines: 80)
@@ -925,6 +935,9 @@ final class AppStore {
       if let issue = st.quotaSummaryIssue {
         lines.append("QuotaSummaryIssue: \(issue)")
       }
+    }
+    if let loadError = quotaSummaryLoadError {
+      lines.append("QuotaSummaryLoadError: \(loadError)")
     }
     copyToPasteboard(lines.joined(separator: "\n"), feedback: "已复制脱敏诊断摘要（不含密钥与私密路径）")
   }

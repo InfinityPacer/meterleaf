@@ -6,6 +6,13 @@ struct CollectorCommandOutput: Sendable {
   let stderr: String
 }
 
+/// 区分摘要文件尚未生成与读取/解码失败，避免解析异常静默清空已有界面状态。
+enum LocalQuotaSummaryLoadResult: Equatable, Sendable {
+  case loaded(LocalQuotaSummary)
+  case missing
+  case failed(String)
+}
+
 /// 与同目录 `meterleaf-collector` 通信的隔离桥接层。
 /// 界面进程绝不读取明文 key、绝不打开 state.sqlite，所有状态写操作与网络探测均委托给 CLI。
 final class CollectorBridge: Sendable {
@@ -13,6 +20,14 @@ final class CollectorBridge: Sendable {
   let dataDir: URL
   let isDevBundle: Bool
   let previewDir: URL?
+
+  init(dataDir: URL, collectorURL: URL? = nil, isDevBundle: Bool = true) {
+    self.dataDir = dataDir
+    self.collectorURL = collectorURL
+      ?? URL(fileURLWithPath: "/Applications/Meterleaf.app/Contents/MacOS/meterleaf-collector")
+    self.isDevBundle = isDevBundle
+    self.previewDir = isDevBundle ? dataDir : nil
+  }
 
   init(previewDir: URL? = nil) {
     let bundle = Bundle.main
@@ -151,9 +166,83 @@ final class CollectorBridge: Sendable {
     )
   }
 
+  func loadLocalQuotaSummary() -> LocalQuotaSummaryLoadResult {
+    Self.loadLocalQuotaSummary(from: quotaSummaryURL)
+  }
+
+  static func loadLocalQuotaSummary(from url: URL) -> LocalQuotaSummaryLoadResult {
+    let data: Data
+    do {
+      data = try Data(contentsOf: url)
+    } catch {
+      if isMissingFileError(error) {
+        return .missing
+      }
+      return .failed("无法读取本地摘要文件（\(error.localizedDescription)）")
+    }
+    do {
+      let decoded = try JSONDecoder().decode(LocalQuotaSummary.self, from: data)
+      return .loaded(decoded)
+    } catch {
+      return .failed(formatSummaryDecodeError(error))
+    }
+  }
+
   func readLocalQuotaSummary() -> LocalQuotaSummary? {
-    guard let data = try? Data(contentsOf: quotaSummaryURL) else { return nil }
-    return try? JSONDecoder().decode(LocalQuotaSummary.self, from: data)
+    if case .loaded(let summary) = loadLocalQuotaSummary() {
+      return summary
+    }
+    return nil
+  }
+
+  private static func isMissingFileError(_ error: Error) -> Bool {
+    let ns = error as NSError
+    if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadNoSuchFile.rawValue {
+      return true
+    }
+    if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) {
+      return true
+    }
+    if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+      return isMissingFileError(underlying)
+    }
+    return false
+  }
+
+  /// 生成不含私密正文的结构化解析报错，便于在诊断页与脱敏报告中直接定位字段差异。
+  private static func formatSummaryDecodeError(_ error: Error) -> String {
+    func formatPath(_ path: [CodingKey]) -> String {
+      var result = ""
+      for key in path {
+        if let idx = key.intValue {
+          result += "[\(idx)]"
+        } else {
+          if !result.isEmpty { result += "." }
+          result += key.stringValue
+        }
+      }
+      return result
+    }
+
+    guard let decoding = error as? DecodingError else {
+      return "本地摘要解析失败（\(error.localizedDescription)）"
+    }
+    switch decoding {
+    case .keyNotFound(let key, let ctx):
+      let path = formatPath(ctx.codingPath + [key])
+      return "本地摘要缺少必需字段：\(path)"
+    case .valueNotFound(_, let ctx):
+      let path = formatPath(ctx.codingPath)
+      return path.isEmpty ? "本地摘要包含意外空值" : "本地摘要字段为空：\(path)"
+    case .typeMismatch(_, let ctx):
+      let path = formatPath(ctx.codingPath)
+      return path.isEmpty ? "本地摘要格式不匹配" : "本地摘要字段类型不匹配：\(path)"
+    case .dataCorrupted(let ctx):
+      let path = formatPath(ctx.codingPath)
+      return path.isEmpty ? "本地摘要 JSON 格式损坏" : "本地摘要字段数据无效：\(path)"
+    @unknown default:
+      return "本地摘要解析失败"
+    }
   }
 
   func readLocalSyncStatus() -> SyncStatusSnapshot? {

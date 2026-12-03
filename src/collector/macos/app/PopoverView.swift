@@ -322,6 +322,7 @@ struct PopoverView: View {
     guard let today else {
       if store.isUninitialized { return "尚未初始化采集器配置" }
       if store.hasConfigError { return "配置文件校验失败，请打开设置排查" }
+      if store.quotaSummaryLoadError != nil { return "本地摘要解析失败，请打开状态与日志排查" }
       if store.quotaSummary != nil { return "服务端升级后显示今日估值与明细" }
       return "等待首次取回服务端摘要"
     }
@@ -719,8 +720,17 @@ struct PopoverView: View {
   }
 
   private var emptyAccountsCard: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text(store.isUninitialized ? "尚未连接到 Meterleaf 服务端" : store.hasConfigError ? "配置文件存在错误" : "暂无可展示的额度账户")
+    let summaryLoadError = (!store.isUninitialized && !store.hasConfigError) ? store.quotaSummaryLoadError : nil
+    return VStack(alignment: .leading, spacing: 8) {
+      Text(
+        store.isUninitialized
+          ? "尚未连接到 Meterleaf 服务端"
+          : store.hasConfigError
+            ? "配置文件存在错误"
+            : summaryLoadError != nil
+              ? "本地摘要解析失败"
+              : "暂无可展示的额度账户"
+      )
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(colors.ink)
 
@@ -729,7 +739,8 @@ struct PopoverView: View {
           ? "请在终端运行 meterleaf-collector init，或打开设置查看连接状态。"
           : store.hasConfigError
             ? (store.collectorStatus?.configError ?? "请打开「规则与任务」查看详细字段报错。")
-            : "点击右上角刷新按钮触发一次同步，或等待下一次后台推送取回摘要。"
+            : summaryLoadError
+              ?? "点击右上角刷新按钮触发一次同步，或等待下一次后台推送取回摘要。"
       )
       .font(.system(size: 11.5))
       .foregroundStyle(colors.muted)
@@ -742,6 +753,17 @@ struct PopoverView: View {
           }
           .buttonStyle(.bordered)
           .controlSize(.small)
+        } else if summaryLoadError != nil {
+          Button("立即同步") {
+            store.triggerManualSync()
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          Button("查看状态与日志") {
+            store.openSettings(tab: .diagnostics)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
         } else {
           Button("立即同步") {
             store.triggerManualSync()
@@ -749,11 +771,13 @@ struct PopoverView: View {
           .buttonStyle(.bordered)
           .controlSize(.small)
         }
-        Button("打开设置") {
-          store.openSettings(tab: .general)
+        if summaryLoadError == nil {
+          Button("打开设置") {
+            store.openSettings(tab: .general)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
       }
       .padding(.top, 2)
     }
@@ -840,6 +864,9 @@ struct PopoverView: View {
     case .busy:
       return (colors.warn, colors.forecastUrgent, "后台同步正在运行，稍后自动更新", true)
     case .justNow:
+      if store.quotaSummaryLoadError != nil {
+        return (colors.warn, colors.forecastUrgent, "摘要解析失败 · 点击排查", true)
+      }
       let otelOk = store.collectorStatus?.services.otelRelay.status == "enabled"
         || store.collectorStatus?.services.otelRelay.status == "legacy-installed"
       return (colors.accent, colors.muted, otelOk ? "刚刚已同步 · OTEL 就绪" : "刚刚已同步", false)
@@ -856,6 +883,9 @@ struct PopoverView: View {
     if store.hasSyncFailure {
       let pendingNote = store.pendingTotal > 0 ? " · 待发送 \(store.pendingTotal) 条" : ""
       return (colors.danger, colors.danger, "最近推送失败\(pendingNote) · 点击排查", true)
+    }
+    if store.quotaSummaryLoadError != nil {
+      return (colors.warn, colors.forecastUrgent, "摘要解析失败 · 点击排查", true)
     }
     let rel = MeterleafFormat.relativeTimeText(
       from: store.effectiveSyncStatus?.lastSuccessAt ?? store.quotaSummary?.fetchedAt,
