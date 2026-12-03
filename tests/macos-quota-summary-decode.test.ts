@@ -1,0 +1,306 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { quotaView } from "../src/domain/quota";
+import { buildQuotaSummary } from "../src/shared/quota-summary";
+import type { LedgerAccount } from "../src/shared/report";
+
+const root = resolve(import.meta.dir, "..");
+const appDir = join(root, "src/collector/macos/app");
+
+test.skipIf(process.platform !== "darwin")(
+  "macOS Swift decoder accepts null estimate.methods.usd and preserves cached summary on decode failure",
+  () => {
+    const workDir = mkdtempSync(join(tmpdir(), "meterleaf-swift-decode-"));
+    try {
+      // 通过真实领域函数构造会输出 methods: { usd: null } 的活跃窗口（例如刚重置到 0% 且无上一周期）。
+      const view = quotaView(
+        [
+          {
+            fact: {
+              externalId: "q-3p-1",
+              sourceId: "mac",
+              accountExternalId: "agy-tern",
+              window: "seven-day-3p",
+              windowMinutes: 10_080,
+              percent: 0,
+              resetsAt: "2026-12-10T02:51:21.000Z",
+              sampledAt: "2026-12-03T09:20:00.000Z",
+            },
+            collectedAt: "2026-12-03T09:20:01.000Z",
+          },
+        ],
+        [],
+        "2026-12-03T09:21:00.000Z",
+        true,
+      );
+      expect(view?.estimate.methods).toEqual({ usd: null });
+
+      const roughView = quotaView(
+        [
+          {
+            fact: {
+              externalId: "q-7d-1",
+              sourceId: "mac",
+              accountExternalId: "agy-tern",
+              window: "seven-day",
+              windowMinutes: 10_080,
+              percent: 10,
+              resetsAt: "2026-12-08T11:10:36.000Z",
+              sampledAt: "2026-12-03T09:20:00.000Z",
+            },
+            collectedAt: "2026-12-03T09:20:01.000Z",
+          },
+        ],
+        () => ({ usd: "20", count: 5, tokens: 100_000, cacheRate: 80 }),
+        "2026-12-03T09:21:00.000Z",
+        true,
+      );
+      expect(roughView?.estimate.methods).toEqual({ usd: "rough" });
+
+      const accounts: LedgerAccount[] = [
+        {
+          id: "mac:agy-tern",
+          name: "Google Tern",
+          plan: "ultra-20x",
+          platform: "google",
+          kind: "subscription",
+          sampledAt: "2026-12-03T09:20:00.000Z",
+          fiveHour: null,
+          sevenDay: roughView,
+          sevenDayThirdParty: view,
+        },
+      ];
+
+      const summary = buildQuotaSummary(
+        "2026-12-03T09:21:00.000Z",
+        accounts,
+        { archived: [], hidden: [], aliases: {} },
+        { "mac:agy-tern": ["mac:agy-tern"] },
+        {
+          reportAsOf: "2026-12-03T09:20:55.000Z",
+          reportStatus: {
+            refreshing: false,
+            rebuilding: false,
+            lastError: null,
+          },
+          today: {
+            date: "2026-12-03",
+            usd: "12.34",
+            incompleteUsd: 0,
+            tokens: 1_200_000,
+            incompleteTokens: 0,
+            requests: 42,
+            cacheRate: 88.5,
+          },
+          order: ["mac:agy-tern"],
+          grouping: false,
+        },
+      );
+
+      const validPayload = {
+        schemaVersion: 1,
+        fetchedAt: "2026-12-03T09:21:01.000Z",
+        logins: {
+          claude: [],
+          agy: [
+            {
+              appDataDir: "/tmp/agy",
+              profile: null,
+              account: "mac:agy-tern",
+            },
+          ],
+          codex: [],
+        },
+        summary,
+      };
+
+      const fixtureDir = join(workDir, "data");
+      const validFile = join(workDir, "valid.json");
+      const extraKeyPayload = structuredClone(validPayload) as {
+        summary: {
+          accounts: {
+            windows: {
+              sevenDay?: { estimate?: { methods?: Record<string, unknown> } };
+            };
+          }[];
+        };
+      };
+      // 模拟服务端在 methods 中新增未知字段，确认解码仍向前兼容。
+      extraKeyPayload.summary.accounts[0]!.windows.sevenDay!.estimate!.methods!.extra = 123;
+      const extraFile = join(workDir, "extra.json");
+      const brokenFile = join(workDir, "broken.json");
+
+      writeFileSync(validFile, JSON.stringify(validPayload));
+      writeFileSync(extraFile, JSON.stringify(extraKeyPayload));
+      writeFileSync(
+        brokenFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          fetchedAt: "2026-12-03T09:21:01.000Z",
+          logins: { claude: [], agy: [], codex: [] },
+          summary: { schemaVersion: 1, asOf: "2026-12-03T09:21:00.000Z" },
+        }),
+      );
+
+      const driverSource = join(workDir, "driver.swift");
+      const driverBinary = join(workDir, "driver");
+      writeFileSync(
+        driverSource,
+        `import Foundation
+
+@main
+struct DecodeRegressionDriver {
+  @MainActor
+  static func main() throws {
+    let args = CommandLine.arguments
+    let fixtureDir = URL(fileURLWithPath: args[1], isDirectory: true)
+    let validURL = URL(fileURLWithPath: args[2])
+    let extraURL = URL(fileURLWithPath: args[3])
+    let brokenURL = URL(fileURLWithPath: args[4])
+
+    try FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
+
+    // 1. 缺失文件返回 .missing
+    let missing = CollectorBridge.loadLocalQuotaSummary(from: fixtureDir.appendingPathComponent("quota-summary.json"))
+    guard case .missing = missing else {
+      fputs("expected .missing, got \\(missing)\\n", stderr)
+      exit(1)
+    }
+
+    // 2. methods.usd == null 与 methods.usd == "rough" 均可正常解码
+    let validRes = CollectorBridge.loadLocalQuotaSummary(from: validURL)
+    guard case .loaded(let decoded) = validRes else {
+      fputs("expected .loaded for valid.json, got \\(validRes)\\n", stderr)
+      exit(1)
+    }
+    guard decoded.summary.accounts.count == 1 else {
+      fputs("expected 1 account\\n", stderr)
+      exit(1)
+    }
+    let acc = decoded.summary.accounts[0]
+    guard let w3p = acc.windows["sevenDayThirdParty"], w3p.estimate?.methods?.usd == nil else {
+      fputs("expected sevenDayThirdParty methods.usd == nil\\n", stderr)
+      exit(1)
+    }
+    guard let w7 = acc.windows["sevenDay"], w7.estimate?.methods?.usd == "rough" else {
+      fputs("expected sevenDay methods.usd == rough\\n", stderr)
+      exit(1)
+    }
+    let desc = MeterleafFormat.estimateDescription(window: w7, shared: false)
+    guard desc.contains("粗估值") else {
+      fputs("unexpected estimateDescription: \\(desc)\\n", stderr)
+      exit(1)
+    }
+
+    // 3. methods 包含未来新增的非字符串字段时保持兼容
+    let extraRes = CollectorBridge.loadLocalQuotaSummary(from: extraURL)
+    guard case .loaded = extraRes else {
+      fputs("expected .loaded for extra.json, got \\(extraRes)\\n", stderr)
+      exit(1)
+    }
+
+    // 4. 缺少必需字段返回带脱敏路径的 .failed
+    let brokenRes = CollectorBridge.loadLocalQuotaSummary(from: brokenURL)
+    guard case .failed(let brokenMsg) = brokenRes, brokenMsg.contains("summary.accounts") else {
+      fputs("expected .failed with summary.accounts path, got \\(brokenRes)\\n", stderr)
+      exit(1)
+    }
+
+    // 5. AppStore 在单次读取失败时保留上一次成功加载的摘要并记录错误，恢复后自动清除错误
+    let targetURL = fixtureDir.appendingPathComponent("quota-summary.json")
+    try Data(contentsOf: validURL).write(to: targetURL)
+    let bridge = CollectorBridge(dataDir: fixtureDir, isDevBundle: true)
+    let store = AppStore(bridge: bridge)
+    guard store.quotaSummary?.summary.accounts.count == 1, store.quotaSummaryLoadError == nil else {
+      fputs("expected initial load to succeed\\n", stderr)
+      exit(1)
+    }
+
+    try Data(contentsOf: brokenURL).write(to: targetURL)
+    store.loadLocalFiles()
+    guard store.quotaSummary?.summary.accounts.count == 1 else {
+      fputs("expected cached quotaSummary to be preserved on decode failure\\n", stderr)
+      exit(1)
+    }
+    guard let err = store.quotaSummaryLoadError, err.contains("summary.accounts") else {
+      fputs("expected quotaSummaryLoadError to record path, got \\(String(describing: store.quotaSummaryLoadError))\\n", stderr)
+      exit(1)
+    }
+
+    try Data(contentsOf: validURL).write(to: targetURL)
+    store.loadLocalFiles()
+    guard store.quotaSummary?.summary.accounts.count == 1, store.quotaSummaryLoadError == nil else {
+      fputs("expected recovery to clear quotaSummaryLoadError\\n", stderr)
+      exit(1)
+    }
+
+    try FileManager.default.removeItem(at: targetURL)
+    store.loadLocalFiles()
+    guard store.quotaSummary == nil, store.quotaSummaryLoadError == nil else {
+      fputs("expected missing file to clear both quotaSummary and loadError\\n", stderr)
+      exit(1)
+    }
+
+    print("SWIFT_REGRESSION_OK")
+  }
+}
+`,
+      );
+
+      const sdk = Bun.spawnSync(
+        ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(sdk.exitCode).toBe(0);
+      const sdkPath = sdk.stdout.toString().trim();
+      const arch = process.arch === "arm64" ? "arm64" : "x86_64";
+
+      const compile = Bun.spawnSync(
+        [
+          "/usr/bin/xcrun",
+          "swiftc",
+          "-parse-as-library",
+          "-target",
+          `${arch}-apple-macos26.0`,
+          "-sdk",
+          sdkPath,
+          "-framework",
+          "AppKit",
+          "-framework",
+          "SwiftUI",
+          "-framework",
+          "ServiceManagement",
+          join(appDir, "Models.swift"),
+          join(appDir, "Theme.swift"),
+          join(appDir, "CollectorBridge.swift"),
+          join(appDir, "AppStore.swift"),
+          driverSource,
+          "-o",
+          driverBinary,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      if (compile.exitCode !== 0) {
+        throw new Error(
+          `swiftc failed: ${compile.stderr.toString()}\n${compile.stdout.toString()}`,
+        );
+      }
+
+      const run = Bun.spawnSync(
+        [driverBinary, fixtureDir, validFile, extraFile, brokenFile],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      if (run.exitCode !== 0) {
+        throw new Error(
+          `driver failed (${run.exitCode}): ${run.stderr.toString()}\n${run.stdout.toString()}`,
+        );
+      }
+      expect(run.stdout.toString().trim()).toBe("SWIFT_REGRESSION_OK");
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);

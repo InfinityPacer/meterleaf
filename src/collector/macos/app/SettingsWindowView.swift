@@ -1182,7 +1182,7 @@ private struct DiagnosticsSettingsTab: View {
       let refreshParts: [String] = [
         sync?.agyRefreshLines.first,
         sync?.commandCodeStatus.map { "Command Code：\($0)" },
-        sync?.quotaSummaryIssue ?? summaryTime.map { "额度摘要取回于 \($0)" },
+        store.quotaSummaryLoadError ?? sync?.quotaSummaryIssue ?? summaryTime.map { "额度摘要取回于 \($0)" },
       ].compactMap { $0 }
 
       SettingsRow(
