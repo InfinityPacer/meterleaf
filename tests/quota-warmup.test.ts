@@ -178,7 +178,7 @@ describe("quota-warmup task script", () => {
     const calls: { argv: string[]; env: Record<string, string> }[] = [];
     const runner: CommandRunner = async (argv, opts) => {
       calls.push({ argv, env: opts.env });
-      if (argv.includes("/usage")) {
+      if (argv.includes("usage")) {
         const isWork = argv.includes("antigravity-cli-work");
         const nextWeek = new Date((nowSec + 604800) * 1000).toISOString();
         const next5h = new Date((nowSec + 18000) * 1000).toISOString();
@@ -251,18 +251,28 @@ describe("quota-warmup task script", () => {
     ]);
 
     // 检查命令参数与最廉价模型选择
-    // 1. alice 3p prompt + /usage
+    // 1. alice 3p prompt + usage --json
     expect(calls[0]!.argv).toContain("--model");
     expect(calls[0]!.argv).toContain(AGY_POOL_MODELS["3p"][0]!); // gpt-oss-120b-medium
     expect(calls[0]!.argv).not.toContain("--app_data_dir");
-    expect(calls[1]!.argv).toContain("/usage");
+    expect(calls[1]!.argv.slice(-2)).toEqual(["usage", "--json"]);
+    expect(calls[1]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
+    expect(calls[1]!.argv.indexOf("--log-file")).toBeLessThan(
+      calls[1]!.argv.indexOf("usage"),
+    );
+    expect(calls[1]!.argv).not.toContain("-p");
 
-    // 2. bob (@work) gemini prompt + /usage，必须带 WSL_INTEROP=1 与 --app_data_dir antigravity-cli-work
+    // 2. bob (@work) gemini prompt + usage --json，必须带 WSL_INTEROP=1 与 --app_data_dir antigravity-cli-work
     expect(calls[2]!.env.WSL_INTEROP).toBe("1");
     expect(calls[2]!.argv).toContain("--app_data_dir");
     expect(calls[2]!.argv).toContain("antigravity-cli-work");
     expect(calls[2]!.argv).toContain(AGY_POOL_MODELS.gemini[0]!); // gemini-3.8-flash-low
-    expect(calls[3]!.argv).toContain("/usage");
+    expect(calls[3]!.argv.slice(-2)).toEqual(["usage", "--json"]);
+    expect(calls[3]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
+    expect(calls[3]!.argv.indexOf("--log-file")).toBeLessThan(
+      calls[3]!.argv.indexOf("usage"),
+    );
+    expect(calls[3]!.argv).not.toContain("-p");
 
     // 3. codex exec，必须指定 openai 通道、gpt-6-luna 与 low effort，且不带 --ephemeral 以便采集器读取新额度
     expect(calls[4]!.argv[0]).toBe(sb.codexBin);
@@ -372,7 +382,7 @@ describe("quota-warmup task script", () => {
     let shouldFail = true;
     let runCount = 0;
     const runner: CommandRunner = async (argv) => {
-      if (!argv.includes("/usage")) runCount += 1;
+      if (!argv.includes("usage")) runCount += 1;
       return { exitCode: shouldFail ? 1 : 0, stdout: "", logText: "" };
     };
 
@@ -610,7 +620,7 @@ describe("quota-warmup task script", () => {
     utimesSync(bobQuota, freshMtime, freshMtime);
 
     const runner: CommandRunner = async (argv) => {
-      if (argv.includes("/usage")) {
+      if (argv.includes("usage")) {
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -689,7 +699,7 @@ describe("quota-warmup task script", () => {
 
     let warmupRuns = 0;
     const runner: CommandRunner = async (argv) => {
-      if (argv.includes("/usage")) {
+      if (argv.includes("usage")) {
         // 上游持续返回未开窗的 0\t0
         return {
           exitCode: 0,
@@ -803,7 +813,7 @@ describe("quota-warmup task script", () => {
     const runner: CommandRunner = async (argv) => {
       calls.push(argv);
       const isWork = argv.includes("antigravity-cli-work");
-      if (argv.includes("/usage")) {
+      if (argv.includes("usage")) {
         if (isWork) {
           return {
             exitCode: 0,
@@ -965,7 +975,7 @@ describe("quota-warmup task script", () => {
 
     let warmed = false;
     const runner: CommandRunner = async (argv) => {
-      if (!argv.includes("/usage")) {
+      if (!argv.includes("usage")) {
         warmed = true;
         return { exitCode: 0, stdout: "ok\n", logText: "" };
       }
@@ -1357,7 +1367,7 @@ describe("quota-warmup task script", () => {
     const runner: CommandRunner = async (argv) => {
       calls.push(argv);
       // 模拟在 work 预热 prompt 执行期间，令牌文件被移除。
-      if (argv.includes("antigravity-cli-work") && !argv.includes("/usage")) {
+      if (argv.includes("antigravity-cli-work") && !argv.includes("usage")) {
         rmSync(join(sb.workAppData, "antigravity-oauth-token"), {
           force: true,
         });
@@ -1384,7 +1394,7 @@ describe("quota-warmup task script", () => {
       argv.includes("antigravity-cli-work"),
     );
     expect(workCalls).toHaveLength(1);
-    expect(workCalls[0]!.includes("/usage")).toBe(false);
+    expect(workCalls[0]!.includes("usage")).toBe(false);
     const bobAction = report.actions.find((a) => a.key === "agy:bob:gemini");
     expect(bobAction?.succeeded).toBe(true);
     expect(bobAction?.refreshedQuota).toBe(false);

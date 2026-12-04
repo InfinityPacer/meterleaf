@@ -1,7 +1,7 @@
 /**
  * TEMP(quota-drift): 独立可拆除的 Google 周期额度漂移推算模块。
  *
- * 背景：后台无头刷新 `agy -p /usage` 默认关闭后，通过 ACP 运行的 Antigravity 账号在
+ * 背景：后台无头刷新 `agy usage --json` 默认关闭后，通过 ACP 运行的 Antigravity 账号在
  * `sampledAt` 之后会产生新的真实计价消费，但上游百分比保持冻结。本模块在快照输出阶段
  * 做纯内存后处理（绝不写回 `quota_snapshots`），把 `sampledAt` 之后新增消费折算进周窗口
  * 百分比并标为 `estimated: true`，一旦收到新采样即自动回到权威读数。

@@ -56,7 +56,7 @@ const opencodeSourceSchema = z
 const agySourceSchema = z
   .object({
     enabled: z.boolean().default(true),
-    /** 是否允许 sync 按需运行 agy -p /usage（或 omp usage）刷新 Antigravity 额度缓存；省略或为 false 时关闭。 */
+    /** 是否允许 sync 按需运行 agy usage --json（或 omp usage）刷新 Antigravity 额度缓存；省略或为 false 时关闭。 */
     quotaRefresh: z.boolean().optional(),
     conversationsDir: z.string().startsWith("/").optional(),
     statuslineDir: z.string().startsWith("/").optional(),

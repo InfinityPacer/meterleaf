@@ -8,7 +8,7 @@
  * 本脚本作为采集器的额外任务运行（每 5 分钟一次，睡眠唤醒后随下一轮 sync 自动补跑）。
  * 平时依靠本地额度缓存与会话文件判断窗口是否到期或处于未开窗状态（`0\t0`）；
  * 当某已启用 Antigravity 账号的额度缓存缺失或陈旧时，按带随机抖动的间隔（默认 50–80 分钟）
- * 发一次只读 `agy -p /usage` 刷新缓存（不调用模型、不消耗额度），以便及时发现上游中途重置。
+ * 发一次只读 `agy usage --json` 刷新缓存（不调用模型、不消耗额度），以便及时发现上游中途重置。
  * 未开窗目标（`resetEpoch === 0`）按 30 分钟冷却重试，避免上游持续返回未开窗时每 5 分钟刷屏。
  *
  * 窗口与账号开关可在状态目录的 `config.json`（或环境变量 `METERLEAF_WARMUP_CONFIG` 指定路径）
@@ -820,13 +820,13 @@ export function parseUsageBuckets(
   try {
     parsed = JSON.parse(output);
   } catch {
-    return "agy /usage 返回的不是有效 JSON";
+    return "agy usage 返回的不是有效 JSON";
   }
   const root = parsed as {
     status?: unknown;
     command?: { data?: { groups?: { buckets?: unknown }[] } };
   } | null;
-  if (root?.status !== "SUCCESS") return "agy /usage 没有返回 SUCCESS";
+  if (root?.status !== "SUCCESS") return "agy usage 没有返回 SUCCESS";
   const rows = new Map<string, string>();
   for (const group of root.command?.data?.groups ?? []) {
     if (!Array.isArray(group?.buckets)) continue;
@@ -859,7 +859,7 @@ export function parseUsageBuckets(
       rows.set(key, `${key}\t${usedPercent(remaining)}\t${resetEpoch}`);
     }
   }
-  return rows.size > 0 ? rows : "agy /usage 没有可用的额度桶";
+  return rows.size > 0 ? rows : "agy usage 没有可用的额度桶";
 }
 
 function mergeQuotaFile(path: string, fresh: Map<string, string>) {
@@ -1335,17 +1335,7 @@ async function runAgyUsageRefresh(
   unopenedCheckAtSec?: number,
 ): Promise<boolean> {
   const usageLog = join(tempDir, "usage.log");
-  const usageArgv = [
-    ...prefixArgs,
-    "-p",
-    "/usage",
-    "--output-format",
-    "json",
-    "--print-timeout",
-    "30s",
-    "--log-file",
-    usageLog,
-  ];
+  const usageArgv = [...prefixArgs, "--log-file", usageLog, "usage", "--json"];
   const usageRes = await runner(usageArgv, {
     cwd: tempDir,
     env: execEnv,

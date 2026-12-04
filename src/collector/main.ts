@@ -171,7 +171,7 @@ const help = `Meterleaf Collector ${COLLECTOR_VERSION}
     ~/.omp/agent/sessions 与账号库 ~/.omp/agent/agent.db。不修改这些原文件。
   - Antigravity 后台额度刷新默认关闭，采集器只读取本地会话库与状态栏额度缓存。
     在 config.json 设 "agy": { "quotaRefresh": true } 后，sync 才会在发现新的
-    Antigravity 用量（或 omp 出现 429）时按需运行本机 agy -p /usage 或 omp usage --json
+    Antigravity 用量（或 omp 出现 429）时按需运行本机 agy usage --json 或 omp usage --json
     刷新 ~/.cache/agy-statusline（单账号按 50–75 分钟随机冷却、单轮最多刷 1 个账号、
     交互式 CLI 活跃时自动跳过，不探测闲置账号的缺失缓存或过期窗口，也不顺带运行 agy acp）。
     除下文的 Command Code 额度外，采集器本身不调用任何上游接口，scan 绝不触发。
@@ -2453,7 +2453,7 @@ function runStatus(paths: CollectorPaths, json = false) {
     if (agy) {
       console.log(
         agy.quotaRefresh
-          ? "Antigravity 额度刷新: 已启用（sync 仅在产生新用量时按 50–75 分钟随机冷却单账号运行 agy -p /usage）"
+          ? "Antigravity 额度刷新: 已启用（sync 仅在产生新用量时按 50–75 分钟随机冷却单账号运行 agy usage --json）"
           : "Antigravity 额度刷新: 已关闭（仅读取本地状态栏缓存，可在 config.json 设 agy.quotaRefresh 为 true 启用）",
       );
     }
