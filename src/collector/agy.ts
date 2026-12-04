@@ -927,7 +927,7 @@ export interface AgyReaderSources {
   conversationsDir: string;
   statuslineDir: string;
   start: string;
-  /** 可选：是否允许 sync 按需运行 agy -p /usage（或 omp usage）刷新额度缓存；默认 false。 */
+  /** 可选：是否允许 sync 按需运行 agy usage --json（或 omp usage）刷新额度缓存；默认 false。 */
   quotaRefresh?: boolean;
   /** 可选：显式指定要采集的 Antigravity 实例 appDataDir 绝对路径列表；设置后不再自动发现默认目录或同级目录。 */
   appDataDirs?: readonly string[];
@@ -950,7 +950,7 @@ export interface AgyReaderReport extends SourceReaderReport {
   missingQuotaProfiles: number;
   /** 显式/池模式下因可被范围外实例访问而整库跳过的共享会话库数量。 */
   skippedOutOfScopeShared: number;
-  /** 本轮是否按需运行了 agy -p /usage 并写出新的额度缓存。 */
+  /** 本轮是否按需运行了 agy usage --json 并写出新的额度缓存。 */
   quotaRefreshed: boolean;
   /** 本轮按需刷新失败的原因；未尝试或成功时为 null。 */
   quotaRefreshError: string | null;
@@ -3404,7 +3404,7 @@ function labelFromAgyLog(log: string): string | null {
 }
 
 /**
- * 解析 agy /usage 桶的 reset_time 为 Unix 秒。
+ * 解析 agy usage 桶的 reset_time 为 Unix 秒。
  * 窗口未开窗或刚被上游重置时，remaining_fraction 为 1 且 reset_time 缺失、为 null 或 0，
  * 统一记为 0（写入 TSV 的 `0\t0`），让预热任务和采集器都能识别未开窗状态。
  */
@@ -3428,7 +3428,7 @@ function parseAgyUsageResetEpoch(
   return sec > 0 ? sec : remaining === 1 ? 0 : null;
 }
 
-/** agy -p /usage 返回的四个额度桶，换算成状态栏缓存的行：窗口名、已用百分比整数、重置 Unix 秒。 */
+/** agy usage --json 返回的四个额度桶，换算成状态栏缓存的行：窗口名、已用百分比整数、重置 Unix 秒。 */
 function parseUsageBuckets(output: string): Map<string, string> | string {
   let parsed: unknown;
   try {
@@ -3440,7 +3440,7 @@ function parseUsageBuckets(output: string): Map<string, string> | string {
     status?: unknown;
     command?: { data?: { groups?: { buckets?: unknown }[] } };
   } | null;
-  if (root?.status !== "SUCCESS") return "agy /usage 没有返回 SUCCESS";
+  if (root?.status !== "SUCCESS") return "agy usage 没有返回 SUCCESS";
   const rows = new Map<string, string>();
   for (const group of root.command?.data?.groups ?? []) {
     if (!Array.isArray(group?.buckets)) continue;
@@ -3461,7 +3461,7 @@ function parseUsageBuckets(output: string): Map<string, string> | string {
       rows.set(key, `${key}\t${usedPercent(remaining)}\t${resetEpoch}`);
     }
   }
-  return rows.size > 0 ? rows : "agy /usage 没有可用的额度桶";
+  return rows.size > 0 ? rows : "agy usage 没有可用的额度桶";
 }
 
 /** 同目录写满临时文件再改名，状态栏脚本同时写同一文件时也不会留下半截内容。 */
@@ -3477,7 +3477,7 @@ function replaceFile(path: string, content: string) {
 }
 
 /**
- * 把刷出的窗口合并进 quota-<label>.tsv。agy -p /usage 不返回套餐，原文件里的 plan 行
+ * 把刷出的窗口合并进 quota-<label>.tsv。agy usage --json 不返回套餐，原文件里的 plan 行
  * 和这次没刷到的窗口行原样保留，同名窗口用新值覆盖。
  */
 function mergeQuotaFile(path: string, fresh: Map<string, string>) {
@@ -3569,10 +3569,10 @@ async function runProbe(
 }
 
 /**
- * 为 `agy -p /usage` 与 `agy acp` 统一构造隔离后的子进程环境变量：
+ * 为 `agy usage --json` 与 `agy acp` 统一构造隔离后的子进程环境变量：
  * - 先清除 XDG_*、GEMINI_CLI_HOME、ANTIGRAVITY_*、SSH_* 与 WSL_INTEROP，避免宿主目录或会话环境串扰；
  * - 非默认实例强制设 WSL_INTEROP=1；ACP 探测额外设 SSH_CONNECTION，防止 agy >= 1.5.17 漂移到 macOS Keychain
- *   （`agy -p /usage` 在 SSH_CONNECTION 下会挂起，因此 usage 探测保持清除 SSH_CONNECTION）。
+ *   （`agy usage --json` 在 SSH_CONNECTION 下会挂起，因此 usage 探测保持清除 SSH_CONNECTION）。
  */
 function buildAgyProbeEnv(
   profileName: string | null,
@@ -3617,7 +3617,7 @@ async function runWithConcurrency<T, R>(
 }
 
 /**
- * 运行一次 agy -p /usage 并把结果写回状态栏额度缓存。失败只体现在返回值里，
+ * 运行一次 agy usage --json 并把结果写回状态栏额度缓存。失败只体现在返回值里，
  * 已有的 quota-<label>.tsv 与 current-account 保持原样。
  */
 export async function refreshAgyQuota(
@@ -3683,16 +3683,7 @@ export async function refreshAgyQuota(
       if (effectiveGeminiDir) argv.push("--gemini_dir", effectiveGeminiDir);
       argv.push("--app_data_dir", `antigravity-cli-${profileName}`);
     }
-    argv.push(
-      "-p",
-      "/usage",
-      "--output-format",
-      "json",
-      "--print-timeout",
-      "30s",
-      "--log-file",
-      logFile,
-    );
+    argv.push("--log-file", logFile, "usage", "--json");
 
     const outcome = await runProbe(argv, {
       cwd: tempDir,
@@ -3872,7 +3863,7 @@ async function maybeRefreshInstanceQuota(
       // 还没有额度缓存，需要刷新。
     }
   }
-  // 交互式 CLI 活跃时终端状态栏会实时写入额度，不需要后台再跑一次 agy -p /usage。
+  // 交互式 CLI 活跃时终端状态栏会实时写入额度，不需要后台再跑一次 agy usage --json。
   if (isAgyInstanceActiveInCli(instance.appDataDir, nowMs)) {
     return skipped;
   }
@@ -4554,7 +4545,7 @@ const ompMissingBinBackoffMs = 30 * 60_000;
 const ompMissingBinError = "找不到 omp 可执行文件";
 
 /**
- * omp usage --json 每个已登录账号一份报告，额度标识末段与 agy /usage 的桶名相同，
+ * omp usage --json 每个已登录账号一份报告，额度标识末段与 agy usage 的桶名相同，
  * 例如 google-antigravity:google:default:gemini-5h。返回 标签 → 缓存行，完整邮箱不出现在返回值里。
  */
 function parseOmpUsageReports(

@@ -170,7 +170,7 @@ for await (const chunk of Bun.stdin.stream()) {
 }
 
 describe("Antigravity 池额度缓存复用与刷新优化", () => {
-  test("poolAccountsFile 模式下直接复用同目录 quota-cache.json 并跳过重复 agy /usage 探测", async () => {
+  test("poolAccountsFile 模式下直接复用同目录 quota-cache.json 并跳过重复 agy usage 探测", async () => {
     const root = tempDir();
     const geminiDir = join(root, ".gemini");
     const statuslineDir = join(root, "statusline");
@@ -436,7 +436,14 @@ describe("Antigravity 池额度缓存复用与刷新优化", () => {
     expect(res.attempted).toBe(true);
     expect(res.refreshed).toBe(true);
     expect(agy.calls()).toHaveLength(1);
-    expect(agy.calls()[0]!.args).toContain("antigravity-cli-yearl");
+    const callArgs = agy.calls()[0]!.args;
+    expect(callArgs).toContain("antigravity-cli-yearl");
+    expect(callArgs.slice(-2)).toEqual(["usage", "--json"]);
+    expect(callArgs.indexOf("--log-file")).toBeGreaterThan(-1);
+    expect(callArgs.indexOf("--log-file")).toBeLessThan(
+      callArgs.indexOf("usage"),
+    );
+    expect(callArgs).not.toContain("-p");
     expect(hasPendingAgyRefresh(state)).toBe(false);
   });
 
