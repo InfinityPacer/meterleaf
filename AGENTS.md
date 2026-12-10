@@ -8,8 +8,6 @@ Meterleaf 是独立 AI 用量账本，只读采集上游与本机用量并在本
 - 账务与使用：[使用与报表](docs/reporting.md) · [计价说明](docs/pricing.md)
 - 采集与部署：[本机采集器](docs/collector.md) · [采集器辅助脚本](docs/collector-tasks.md) · [接入 CPA](docs/cpa.md) · [部署指南](docs/deployment.md) · [版本与发布](docs/releasing.md)
 
-恢复工作时，读取当前任务实际引用的记录及必要设计、证据；没有记录时依据当前上下文继续。新的恢复记录可保存到 `.workbench/tasks/`。
-
 ## 目录地图与领域不变量
 
 - `src/connectors`：Sub2API 只读连接器；`src/collector`：macOS 本机采集器（Claude Code、Codex、OpenCode、Antigravity、omp、本机 OTEL 中继、额度摘要与额外任务调度）；`collectors/cpa`：独立可选 Python CPA 同步容器。
@@ -34,19 +32,10 @@ Meterleaf 是独立 AI 用量账本，只读采集上游与本机用量并在本
 - `bun run build:collector`：构建采集器命令行与 macOS 验证用的 `dist/Meterleaf Dev.app`，应用标识与正式应用不同，不会接管本机已安装 Meterleaf 的后台任务。
 - `bun run build:app`：构建用于安装的 `dist/Meterleaf.app`，只在替换「应用程序」中的 Meterleaf 时使用，装好后删掉 `dist` 里的这份，避免系统把后台任务解析到它。
 
-## 代码风格与注释
+## 代码风格与文档约定
 
-- 使用 TypeScript、两空格缩进、双引号和分号；沿用附近代码结构。React 组件使用 PascalCase，函数与变量使用 camelCase。
-- 使用 Prettier 检查或格式化所改文件，例如 `bunx prettier --check src/web/components/LedgerTable.tsx`；不顺带重排无关文件。
-- 注释解释业务含义、边界条件、兼容策略及异步顺序，不复述语法。跨模块契约和非显然规则应有简短说明；自解释的局部代码不强加注释。
-- 禁止“本次新增”“之前改为”等修改过程叙述；修改代码时同步清理失效注释。项目文档使用中文，标识符与第三方许可证原文不翻译。
-
-## 文档规范
-
-- 用自然、直接的中文回答“这是什么、怎么用、出问题怎么办”。少用术语、抽象名词和生硬缩写；必要术语第一次出现时解释。不要把代码实现翻译成说明书，也不要用空话凑篇幅。
-- 按读者任务组织内容，描述当前用法，不按开发时间逐条追加功能、修复经过或验证记录。
-- README 只保留产品定位、核心能力、截图、快速开始和文档入口；使用指南解释操作及结果；部署指南聚焦配置、安装、升级、备份与排障；系统结构与线程/存储机制留在 [整体架构](docs/architecture.md)。
-- 改动时重写或合并相关段落，删除重复和过时内容；每条信息保持一个主要出处，用链接引用，不复制多份费率表或配置说明。
+- 使用 TypeScript、两空格缩进、双引号和分号；使用 Prettier 检查或格式化所改文件（例如 `bunx prettier --check src/web/components/LedgerTable.tsx`），不顺带重排无关文件。
+- 项目文档使用中文（标识符与第三方许可证原文不翻译）：README 只保留产品定位、核心能力、截图、快速开始和文档入口；使用指南解释操作及结果；部署指南聚焦配置、安装、升级、备份与排障；系统结构与线程/存储机制留在 [整体架构](docs/architecture.md)，不复制多份费率表或配置说明。
 - 文档完成后检查命令、默认值、相对链接与截图；截图不包含域名、地址栏、凭据或未经授权的数据。
 
 ## 测试要求
@@ -58,7 +47,6 @@ Meterleaf 是独立 AI 用量账本，只读采集上游与本机用量并在本
   - 需连接外部服务的脚本，先用 `METERLEAF_DEMO=true bun --no-env-file src/server/main.ts` 起演示后端，再用 `bun run dev` 起页面，`METERLEAF_TEST_URL` 指向该页面的任务标签。
   - `quota-estimate.browser.ts` 与 `collector-live-updates.browser.ts` 自带临时真实服务，只需要 `METERLEAF_CDP_URL`；`account-merge.browser.ts` 自带临时服务和无头浏览器，不需要外部 URL。这三者都从 `dist/web` 提供前端，运行前需先 `bun run build`。
 - 浏览器测试使用独立任务标签；修改 `localStorage` 时与维护者预览页隔离 origin。CDP 连接放在有 `finally` 清理的脚本内，结束时撤销模拟并断开连接，不在长期 REPL 中遗留 Playwright 客户端；系统主题须在清理后再次刷新验证。
-- 高保真参考与维护者已认可版本是视觉依据，修复前保留其可恢复位置和已知缺陷。代理预审按当前任务要求校对参考、导航和受影响状态，明确偏差先处理；预审通过与维护者最终接受分别记录。维护者接管验收时交出可访问版本和已知限制。
 - 纯文档改动核对对应事实、相对链接、所改 Markdown 的 Prettier 检查与 `git diff --check`，不触发产品完整测试。
 
 ## 提交与 Pull Request
