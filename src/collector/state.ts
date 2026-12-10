@@ -559,19 +559,6 @@ export class CollectorState {
       .all();
   }
 
-  /**
-   * 登记已触发过实时刷新的 Antigravity 429 事件键（仅写 source_usage 幂等表，不进 outbox）。
-   * 返回 true 表示首次见到该事件；规则补录或重读遇到同一事件时返回 false。
-   */
-  recordOmpAgyExhausted(externalId: string): boolean {
-    const result = this.db
-      .query(
-        "INSERT OR IGNORE INTO source_usage (external_id, source) VALUES (?, ?)",
-      )
-      .run(externalId, "omp-agy-429");
-    return result.changes > 0;
-  }
-
   ompFilePaths(): string[] {
     return this.db
       .query<{ path: string }, []>("SELECT path FROM omp_files")

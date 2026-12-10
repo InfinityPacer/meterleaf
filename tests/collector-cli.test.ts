@@ -468,7 +468,7 @@ describe("采集器命令行", () => {
     expect(statSync(`${log}.1`).size).toBe(1024 * 1024 + 1);
   });
 
-  test("status 默认显示 Antigravity 额度刷新已关闭，开启后展示默认与额外实例及 omp 刷新状态", () => {
+  test("status 默认显示 Antigravity 额度刷新已关闭，开启后展示默认与额外实例刷新状态", () => {
     const { env, dataDir } = setup();
     const server = fakeServer();
     expect(run(env, "init", "--server", server.url).code).toBe(0);
@@ -478,8 +478,6 @@ describe("采集器命令行", () => {
       state.setMeta("agy_quota_refresh_status", "ok");
       state.setMeta("agy_quota_refresh_at:work", "2026-11-24T05:01:00.000Z");
       state.setMeta("agy_quota_refresh_status:work", "error:timed out");
-      state.setMeta("omp_agy_quota_refresh_at", "2026-11-24T05:02:00.000Z");
-      state.setMeta("omp_agy_quota_refresh_status", "ok");
     } finally {
       state.close();
     }
@@ -489,7 +487,6 @@ describe("采集器命令行", () => {
     expect(defaultStatus.stdout).not.toContain(
       "最近尝试 2026-11-24T05:00:00.000Z",
     );
-    expect(defaultStatus.stdout).not.toContain("omp Antigravity 额度刷新");
 
     const configPath = join(dataDir, "config.json");
     const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -504,9 +501,6 @@ describe("采集器命令行", () => {
     );
     expect(status.stdout).toContain(
       "Antigravity 额度刷新 (work): 最近尝试 2026-11-24T05:01:00.000Z（失败，timed out）",
-    );
-    expect(status.stdout).toContain(
-      "omp Antigravity 额度刷新: 最近尝试 2026-11-24T05:02:00.000Z（成功）",
     );
   });
 });

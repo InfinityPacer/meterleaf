@@ -123,11 +123,10 @@ test("loadConfig defaults agy.quotaRefresh to false and preserves explicit true"
   }
 });
 
-test("omp reads its session directory by default, follows config.json, and shares the Antigravity cache directory", () => {
+test("omp reads its session directory by default and follows config.json", () => {
   const omp = ompReaderConfig(null)!;
   expect(omp.sessionsDir.endsWith(".omp/agent/sessions")).toBe(true);
   expect(omp.start).toBe("2026-09-20T00:00:00.000Z");
-  expect(omp.statuslineDir).toBe(agyReaderConfig(null)!.statuslineDir);
   expect(
     omp.channelAccounts.some(
       (rule) => rule.source === "omp" && rule.channel === "opencode-go",
@@ -138,13 +137,7 @@ test("omp reads its session directory by default, follows config.json, and share
   const moved = ompReaderConfig(
     config({
       omp: { enabled: true, sessionsDir: "/tmp/omp-sessions" },
-      agy: {
-        enabled: true,
-        quotaRefresh: false,
-        statuslineDir: "/tmp/agy-statusline",
-      },
     }),
   )!;
   expect(moved.sessionsDir).toBe("/tmp/omp-sessions");
-  expect(moved.statuslineDir).toBe("/tmp/agy-statusline");
 });

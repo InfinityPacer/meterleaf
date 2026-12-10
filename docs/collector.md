@@ -15,7 +15,7 @@
 - 当前登录账户的套餐字段。新版 Claude Code 只把订阅类型和速率档位保存在登录凭据里，macOS 上是钥匙串中的「Claude Code-credentials」，其他系统是 Claude 配置目录下的 `.credentials.json`。采集器用系统自带的 `security` 命令或直接读文件取出整条凭据，只保留这两个字段，访问令牌和刷新令牌不解析、不保存、不记录、不上传。
 - 如果登记了额外 Claude 账户，还会读取每个目录下的 `.claude.json` 和该目录对应的登录凭据，读取方式与默认账户相同，见[多个 Claude 账户](#多个-claude-账户)。
 
-它不会在 Claude Code 的目录里写入、改名、加锁或改权限，不改设置、hooks 或状态栏，不运行 Claude Code 命令，也不调用任何 Anthropic 接口，读取凭据不会产生网络请求。对 Codex、OpenCode、Antigravity 与 omp 的读取边界见下方各节。上传内容只有计量数字、模型、时间、耗时、账户标识和套餐，不包含对话、工具输出、文件路径、工作目录、邮箱、显示名或令牌。
+它不会在 Claude Code 的目录里写入、改名、加锁或改权限，不改设置、hooks 或状态栏，不运行 Claude Code 命令，也不调用任何 Anthropic 接口，读取凭据不会产生网络请求。对 Codex、OpenCode、Antigravity 与 omp 的读取边界见下方各节。上传内容只有计量数字、模型、时间、耗时、账户标识和套餐（Claude Code 另带会话 ID），不包含对话、工具输出、文件路径、工作目录、完整邮箱或令牌。账户标识来自登录信息：Claude Code 用账户 UUID，Antigravity 与 omp 的 Google 账号用邮箱前缀；默认来源名 `claude-code-<主机名>` 含这台电脑的名字。
 
 这些保证只针对采集器本身。你自己登记的[额外任务](collector-tasks.md#额外任务可选)由采集器按时运行，它们读写什么由任务决定。
 
@@ -79,7 +79,7 @@ Claude Code 也可以通过兼容接口使用别家的模型，例如经 OpenCod
 | omp                  | `opencode-go` | `opencode-go`（平台 opencode-go，Go）                 |
 | omp、OpenCode、Codex | `commandcode` | `commandcode`（平台 commandcode，套餐由额度接口读取） |
 
-Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并计数，既不入账也不用来更新额度。OpenCode 里免费通道（例如 `opencode`）同样跳过。若升级前已在 `modelAccounts` 中把 `id: "commandcode"` 指向其他平台且未配置 `channelAccounts`，内置的 `commandcode` 默认渠道会跳过以免跨平台混账，如需接入 Command Code 请在 `channelAccounts` 指定独立账户 id。omp 的 `google-antigravity` 通道在未配置自定义规则时走 Antigravity 专属归属：先按凭据编号查 `~/.omp/agent/agent.db` 归入对应 Google 账号，查不到时再回退到当前 Antigravity 账户，见 [omp 来源](#omp-来源)。
+Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并计数，既不入账也不用来更新额度。OpenCode 里免费通道（例如 `opencode`）同样跳过。若升级前已在 `modelAccounts` 中把 `id: "commandcode"` 指向其他平台且未配置 `channelAccounts`，内置的 `commandcode` 默认渠道会跳过以免跨平台混账，如需接入 Command Code 请在 `channelAccounts` 指定独立账户 id。omp 的 `google-ai-ultra` 通道默认按登录账号归入各自独立的 Google Ultra 账户（不与 Antigravity 混账），见 [omp 来源](#omp-来源)。
 
 想自己指定对应关系，在采集器配置文件里加 `channelAccounts`（最多 50 条）。每条规则形如：
 
@@ -99,7 +99,7 @@ Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并�
 }
 ```
 
-- `source` 是 `codex`、`opencode` 或 `omp`，`channel` 是 Codex 会话的 `model_provider`、OpenCode 消息的 `providerID`，或 omp 助手消息的 `provider`。配置了 `omp` + `google-antigravity` 规则时可覆盖内置 Antigravity 归属。
+- `source` 是 `codex`、`opencode` 或 `omp`，`channel` 是 Codex 会话的 `model_provider`、OpenCode 消息的 `providerID`，或 omp 助手消息的 `provider`。配置了 `omp` + `google-ai-ultra` 规则时可覆盖内置归属。
 - 账户字段与 `modelAccounts` 相同：`id` 是账户在本来源内的标识，其余与[其他供应商的模型](#其他供应商的模型)里的 `name`、`platform`、`kind`、`plan` 用法一致。
 - 配置了 `channelAccounts` 后内置默认规则完全被替代，不合并。没有匹配规则的通道跳过，按「来源加通道」计数。以后 Codex、OpenCode 或 omp 接了新的供应商，只改这一份配置。
 - 同一个账户 `id` 若出现多条定义（包括在 `modelAccounts` 与 `channelAccounts` 之间），`name`、`platform`、`kind`、`plan` 必须一致，不一致时配置无效，采集器启动即报错。
@@ -115,18 +115,17 @@ Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并�
 
 采集器默认读取本机 Antigravity CLI（`agy`）的额度缓存与本地会话数据库，目录不存在时本轮为空，不报错。需要停用、修改目录或开启后台额度刷新时，在采集器 `config.json` 中配置 `agy` 的 `enabled`、`quotaRefresh`、`conversationsDir` 和 `statuslineDir`（默认使用 `$XDG_CACHE_HOME/agy-statusline` 或 `~/.cache/agy-statusline`）。
 
-- 额度缓存来自 `~/.cache/agy-statusline/quota-<label>.tsv`，由交互式状态栏脚本写出，采样时间取文件修改时间。每行用制表符分隔窗口名、已用百分比整数和重置时间的 Unix 秒（上游在剩余不足 1% 时就会拒绝请求，这时记为 100；重置时间为 `0` 且百分比为 `0` 表示未开窗），窗口名为 `gemini_5h`、`gemini_weekly`、`3p_5h` 或 `3p_weekly`，另可带一行 `plan\t<套餐名>\t-`。`<label>` 是 Google 账号邮箱本地部分转小写并把非 `[a-z0-9_-]` 字符替换为 `-` 后的标签，采集器不读取也不还原完整邮箱。同目录下的 `current-account` 保存默认实例的活跃账号标签，额外实例 `<name>` 使用 `current-account-<name>`。
+- 额度缓存来自 `~/.cache/agy-statusline/quota-<label>.tsv`，由交互式状态栏脚本写出，采样时间取文件修改时间。每行用制表符分隔窗口名、已用百分比整数和重置时间的 Unix 秒（上游在剩余不足 1% 时就会拒绝请求，这时记为 100；重置时间为 `0` 且百分比为 `0` 表示未开窗），窗口名为 `gemini_5h`、`gemini_weekly`、`3p_5h` 或 `3p_weekly`，另可带一行 `plan\t<套餐名>\t-`。`<label>` 是 Google 账号邮箱本地部分转小写并把非 `[a-z0-9_-]` 字符替换为 `-` 后的标签。采集器从状态栏缓存、实例的 `antigravity-oauth-token` 或登录日志识别账号，读到的完整邮箱只在内存里用来生成标签，不保存也不上传；令牌文件里的令牌不使用。同目录下的 `current-account` 保存默认实例的活跃账号标签，额外实例 `<name>` 使用 `current-account-<name>`。
 - 每个 Google 账号在 Antigravity 中有两套独立额度池，采集器为每个 `<label>` 建立一个订阅账户 `Antigravity (<label>)`（标识 `agy-<label>`）。`gemini_5h` 与 `gemini_weekly` 上报为 `five-hour` 与 `seven-day` 窗口，`3p_5h` 与 `3p_weekly` 上报为 `five-hour-3p` 与 `seven-day-3p` 窗口，服务端按窗口计算各池的本期花费，Gemini 窗口只计 `gemini-` 开头的模型，另两个窗口只计其他模型。旧版采集器按池分别建立的 `agy-<label>-gemini` 与 `agy-<label>-3p` 两个账户仍随每轮同步上报，并指向新账户，它们名下的历史用量与额度在报表里归入新账户。原来在旧账户上手动设置的套餐不会自动带过来，需要在新账户上再选一次。当某个窗口的重置时间不晚于采样时间或当前时间时，该窗口按已过期处理，旧百分比不会带入新周期。百分比或重置时间为 `-` 时保留未知，不补零。
-- **按需额度刷新（默认关闭）**：采集器默认只读本地会话库与已有状态栏额度缓存，不会在后台拉起 `agy usage --json` 或 `omp usage`。无界面运行（例如经 Paseo 调用）时状态栏脚本不会执行，如果希望 `sync` 在产生实际消费后偶尔补刷额度，需在 `config.json` 中显式设置 `"agy": { "quotaRefresh": true }`。开启后，新额度会随同一批用量一起上传，刷新只合并这次读到的窗口，原有的 `plan` 行和没读到的窗口行原样保留：
+- **按需额度刷新（默认关闭）**：采集器默认只读本地会话库与已有状态栏额度缓存，不会在后台拉起 `agy usage --json`。无界面运行（例如经 Paseo 调用）时状态栏脚本不会执行，如果希望 `sync` 在产生实际消费后偶尔补刷额度，需在 `config.json` 中显式设置 `"agy": { "quotaRefresh": true }`。开启后，新额度会随同一批用量一起上传，刷新只合并这次读到的窗口，原有的 `plan` 行和没读到的窗口行原样保留：
   - **仅新用量触发、单轮串行最多 1 个账号**：只有某个 `agy` 实例在本轮记录到新的实际用量（或存在尚未识别账号的待归账用量）时才进入待刷新队列，不会因为闲置账号缺少缓存或窗口过重置时间而主动唤醒探测，也不会顺带运行 `agy acp` 套餐探测（套餐优先读取状态栏 `plan` 行、账号池 `routing-state.json`、`agy.defaultPlan` 或网页手动设置）。单轮 `sync` 最多串行探测 1 个实例，同轮有多个账号产生新用量时，其余账号顺延到下一轮 `sync` 错峰刷新。
-  - **50 至 75 分钟随机抖动冷却与 CLI 自动避让**：每次尝试刷新（无论成功或失败）都会为该账号写入 50 至 75 分钟（围绕 60 分钟）之间的随机下次允许时间，冷却期内不再重复启动 `agy`；若终端状态栏或账号池同目录 `quota-cache.json` 在最近 50 分钟内刚写过有效缓存，或该实例日志显示当前正运行在交互式 CLI（`log/cli-*.log` 最近 20 分钟活跃且不早于 `log/acp-server-*.log`）而非 ACP，同样直接跳过。调用 `agy usage --json` 时会统一清除 `XDG_*`、`GEMINI_CLI_HOME`、`ANTIGRAVITY_*`、`SSH_*` 等覆盖变量并禁用浏览器弹出与自动更新（额外实例传入 `--app_data_dir antigravity-cli-<name>`、`--gemini_dir` 与 `WSL_INTEROP=1`，缺失非空普通文件 `antigravity-oauth-token` 的目录直接跳过），单次限时 35 秒，超时会连同子进程一起终止。
-  - omp 里有新入账的 Antigravity 请求或出现额度用完（429）响应时，仍按需运行 `omp usage --json`（429 时先 `omp usage invalidate`，冷却 1 分钟，常规冷却 5 分钟；未安装 `omp` 时按 30 分钟退避）。刷新失败不影响本轮已读到的用量和已有额度的上传，原因只在与上次不同时写入日志，`status` 会按默认实例、额外实例与 omp 分别显示最近一次尝试结果。`scan` 只读本地文件，不会触发刷新。联网的是 `agy` 与 `omp` 本身，采集器不直接访问 Google 接口。
+  - **50 至 75 分钟随机抖动冷却与 CLI 自动避让**：每次尝试刷新（无论成功或失败）都会为该账号写入 50 至 75 分钟（围绕 60 分钟）之间的随机下次允许时间，冷却期内不再重复启动 `agy`；若终端状态栏或账号池同目录 `quota-cache.json` 在最近 50 分钟内刚写过有效缓存，或该实例日志显示当前正运行在交互式 CLI（`log/cli-*.log` 最近 20 分钟活跃且不早于 `log/acp-server-*.log`）而非 ACP，同样直接跳过。调用 `agy usage --json` 时会统一清除 `XDG_*`、`GEMINI_CLI_HOME`、`ANTIGRAVITY_*`、`SSH_*` 等覆盖变量并禁用浏览器弹出与自动更新（额外实例传入 `--app_data_dir antigravity-cli-<name>`、`--gemini_dir` 与 `WSL_INTEROP=1`，缺失非空普通文件 `antigravity-oauth-token` 的目录直接跳过），单次限时 35 秒，超时会连同子进程一起终止。刷新失败不影响本轮已读到的用量和已有额度的上传，原因只在与上次不同时写入日志，`status` 会按默认实例与额外实例分别显示最近一次尝试结果。`scan` 只读本地文件，不会触发刷新。联网的是 `agy` 本身，采集器不直接访问 Google 接口。
 - Token 用量来自 `~/.gemini/antigravity-cli/conversations/*.db` 以及同级 `~/.gemini/antigravity-cli-<name>/conversations/*.db`。额外实例仅在默认 `conversationsDir` 下、跳过含 `backup`/`bak` 段名的目录且存在非空普通文件 `antigravity-oauth-token` 时自动发现，每个实例优先从自身的令牌或日志识别所属账号。若多实例通过软链接共享同一 `conversations/` 目录，采集器按真实路径去重扫描，并增量缓存各实例日志中的发送记录，将跨账号切换的会话按轮次归属到实际调用账号（以单会话顺序写入为前提，两账号同时向同一会话并发写入时无法仅凭日志拆账）。`agy` 运行中会锁住会话库，采集器对无 WAL 的库以只读不可变模式打开，对存在 `.db-wal` 的库先把 `.db` 与 `.db-wal` 复制到系统临时目录再只读打开，不在 `~/.gemini` 下写入、加锁或创建附属文件。
 - 需要显式限定采集范围时，可在 `config.json` 的 `agy` 下配置可选字段 `appDataDirs` 或 `poolAccountsFile`（两者均未配置时保持上述默认自动发现行为）：
   - `appDataDirs`：显式指定要采集的实例 `appDataDir` 绝对路径数组（最多 50 项；每个目录名必须为 `antigravity-cli-<名称>` 且仅含字母、数字、`_` 或 `-`，设为 `[]` 表示显式不采集任何实例）。
   - `poolAccountsFile`：指向账号池清单文件（`accounts.json`，支持顶层数组或 `{ "accounts": [...] }`）的绝对路径，动态筛选其中 `kind !== "default"`、`enabled === true`、`status === "ready"` 且未标记 `removedAt` 的非默认 `antigravity-cli-<名称>` 实例目录（相对路径按默认目录所在的 `.gemini` 目录解析）。每次成功完整解析池清单后，采集器会自动上报当前在池与暂停/移出成员，Meterleaf 服务端据此自动归档暂停或移出的池账号（保留历史账单），并在账号重新启用或重新入池时自动解除归档或隐藏；清单缺失、损坏或存在未识别标签时保守跳过，避免误归档，且不影响 `agy-router` 等非池账号。
   - `defaultPlan`：可选（`plus`、`pro`、`ultra-5x` 或 `ultra-20x`）。当上游未报出套餐或只报无倍数的 `Google AI Ultra` 时自动回退到该默认值；在页面里手动设置过的套餐优先级更高，不会被覆盖。
-  - 配置任一项后即进入显式/池模式：不再扫描默认 `antigravity-cli` 目录（含指向默认目录的软链接别名）及其他同级目录，并按真实路径去重；仅采集范围内已登录（存在非空普通文件 `antigravity-oauth-token`）的实例会话与对应 `quota-<label>.tsv` 额度缓存，由 `omp` 触发的 Antigravity 额度刷新也同样仅处理范围内账号标签；已移出范围实例的跟踪记录、共享日志缓存与额度刷新状态自动清理；清单文件缺失或损坏时视为无可用实例。
+  - 配置任一项后即进入显式/池模式：不再扫描默认 `antigravity-cli` 目录（含指向默认目录的软链接别名）及其他同级目录，并按真实路径去重；仅采集范围内已登录（存在非空普通文件 `antigravity-oauth-token`）的实例会话与对应 `quota-<label>.tsv` 额度缓存；已移出范围实例的跟踪记录、共享日志缓存与额度刷新状态自动清理；清单文件缺失或损坏时视为无可用实例。
   - 显式/池模式下按单个 `.db` 真实路径判定共享关系：凡可被范围外实例访问到的会话库（含共用 `conversations/` 目录、单文件正向或反向 `.db` 软链接，以及指向非范围内会话目录的单文件 `.db` 软链接）均整库跳过，并在同步摘要与 `status` 中显示跳过计数，不做跨范围拆账；如需采集，请将共享方一并纳入范围。仅范围内多个实例共享的库沿用既有日志时间轴归属，同目录下未共享的独立库不受牵连。范围外实例在默认 `.gemini` 与各范围内实例所在父目录下按 `antigravity-cli` / `antigravity-cli-*`（及默认 `conversationsDir`）识别；位于其他未声明路径下的未知实例与范围内实例通过软链共享不在自动识别保证范围内。若合同涵盖的父目录或实例的 `conversations/` 因权限等原因不可读，采集器将保守暂缓范围内会话库入账并在同步报告与 `status` 中提示原因。
 - 采集器解码 `gen_metadata` 表中的 `CortexStepGeneratorMetadata` protobuf，提取每次生成的未缓存输入、缓存读取、缓存写入、输出、属于输出子集的思考 Tokens 以及请求耗时，并关联 `steps` 表中的完成时间。由于 proto3 省略值为 0 的标量字段，输入字段存在时省略的缓存读写按 0 计，输入或输出字段本身缺失时保留未知、不补零。模型名与思考档位从上游响应模型、显示名和模型枚举归一化得到，同一账号的 Gemini、Claude 与 GPT-OSS 模型都记在这个账号的账户下。早于 `2026-09-20` 的记录在读取时丢弃，已读取记录按会话、步骤与执行标识幂等去重。
 
@@ -135,12 +134,12 @@ Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并�
 采集器默认读取本机 omp（oh-my-pi）的会话记录，目录不存在时本轮为空，不报错。需要停用或修改目录时，在采集器 `config.json` 中配置 `omp` 的 `enabled` 和 `sessionsDir`，默认目录是 `~/.omp/agent/sessions`。
 
 - 只读扫描该目录下各工作目录子目录里的 `.jsonl` 会话文件（隐藏的锁文件和终端输出不读），先读最近修改的，每轮最多读取约 64 MiB，其余顺延。每个文件只读新增的部分，没写完的最后一行留到下一轮。
-- 每条已完成的助手消息算一次请求，只提取模型、供应商通道、完成时间、Token 用量、耗时以及会话里设置的思考档位和服务档位。消息正文、会话标题、工作目录和会话 ID 不读取也不上传，早于 `2026-09-20` 的记录读取时丢弃。刚启动即中止、四类 Token 全为 0 的响应不算请求。
+- 每条已完成的助手消息与 `model_usage` 后台副请求（例如标题生成、输入预测）各算一次请求，只提取模型、供应商通道、完成时间、Token 用量、耗时以及会话里设置的思考档位和服务档位（副请求不继承主对话的思考档位）。会话记录按行解析，消息正文会一并读入内存，但正文、会话标题、工作目录和会话 ID 都不上传，早于 `2026-09-20` 的记录读取时丢弃。刚启动即中止、四类 Token 全为 0 的响应不算请求。
 - omp 记录里的输入已经扣除缓存，输出已包含推理量，推理量为 0 时记录会省略该字段，采集器保持未知而不补零。omp 自带的 `cost` 不采用，费用由 Meterleaf 按[计价说明](pricing.md)估值。
-- 通过 `opencode-go` 通道发起的请求归入 `opencode-go` 账户，与 OpenCode 的用量一起撑起 Go 的额度估算。通过 `google-antigravity` 通道发起的请求（未在 `channelAccounts` 单独覆写时）归入它实际使用的 Google 账号 `Antigravity (<label>)`，Gemini 模型计入 Gemini 池，其他模型计入 Claude/GPT 池，额度刷新见 [Antigravity 来源](#antigravity-来源)。omp 每条请求记着所用登录的编号，采集器只读打开 omp 的账号库 `~/.omp/agent/agent.db`（与会话目录同级），只查编号和登录邮箱，不读令牌，用邮箱本地部分得到标签。omp 登录多个 Google 账号并在它们之间分摊请求时，用量因此分别记到各自的账户下。早期没有编号的记录、或账号库里查不到的编号，归入 `~/.cache/agy-statusline/current-account` 记录的账号。其他通道没有规则时跳过并计数。
+- 通过 `google-ai-ultra` 官方通道发起的请求（未在 `channelAccounts` 单独覆写时）按登录账号归入各自独立的订阅账户 `Google Ultra (<标签>)`（标识 `omp-google-ultra-<标签>`，套餐 `Google AI Ultra`），不与 Antigravity 的 `agy-<label>` 账户混账。标签与 Antigravity 相同，取登录邮箱的本地部分。采集器只读打开 `~/.omp/agent/agent.db`（与会话目录同级），从登录记录里只取邮箱字段，令牌不取出、不保存、不上传；登录记录被系统密钥库加密或没有邮箱时，标签改用账号标识的 SHA-256 前 8 位，原始账号编号不上传，可在网页上给账户改个别名；多账号轮换时，主对话按请求携带的 `credentialId` 归属，紧随其后的 `model_usage` 副请求沿用同一会话内最近一次主请求的登录编号（单账号环境自动归入该唯一账号，否则归入通用的 `omp-google-ultra`）。
+- 通过 `opencode-go` 通道发起的请求归入 `opencode-go` 账户，与 OpenCode 的用量一起撑起 Go 的额度估算。其他通道没有规则时跳过并计数。
 - 请求按 omp 自己的消息标识、完成时间、通道、模型和 Token 数去重，不看文件路径和会话 ID。会话被移到别的工作目录、从中间分支出新会话而复制了历史消息，都不会重复计入。
-- 文件里有 Antigravity 请求却还没有活跃账号时（首次使用且没有状态栏缓存），这个文件暂不推进读取进度，等账号确定后自动补记。
-- omp 的渠道规则（内置默认或 `channelAccounts` 中 `omp` 的规则）变化后，采集器从头重读全部会话，把此前因没有规则而跳过的请求补记进来。已入账的请求按上面的去重规则不会重复，原来由自定义规则归账的请求也保持原账户。补记沿用每轮约 64 MiB 的读取上限，跨多轮完成，中途重启会接着读；补记期间规则又变了，会按最新规则重新从头读。已计数过的 Antigravity 429 按事件本身（整行内容）只计一次，补记或重读历史时不会重复触发实时额度读取；新产生的 429（包括追加到旧文件末尾或原地重写进文件的）照常触发。从无规则摘要的旧版首次升级补录时，旧版仅保存了文件偏移与末尾 256 字节指纹，因此该次一次性迁移按既有偏移与末尾指纹界定旧已读范围，范围内命中的 429 只补记去重键而不重复触发（游标之后追加或末尾指纹变化的新 429 照常触发）；首次补录完成后迁移边界清除，此后所有重读与原地重写均纯按事件本身去重。
+- omp 的渠道规则（内置默认或 `channelAccounts` 中 `omp` 的规则）或内置解析版本变化后，采集器从头重读全部会话，把此前因无规则而跳过的请求补记进来。已入账的请求按上面的去重规则不会重复，原来由自定义规则归账的请求也保持原账户。补记沿用每轮约 64 MiB 的读取上限，跨多轮完成，中途重启会接着读；补记期间规则又变了，会按最新规则重新从头读。
 
 ## Command Code 额度
 
@@ -148,7 +147,7 @@ Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并�
 
 - **默认启用，会联网**：检测到本地凭据后，后台 `sync` 即使没有新的 omp 用量，也会至少间隔 4 分钟以 Bearer 凭据向 `https://api.commandcode.ai` 读取一次只读额度。地址固定，拒绝重定向，15 秒超时。调度延迟或上游故障时两次成功读取可能相隔超过 5 分钟，页面会把额度标为过时。`scan` 与 `status` 从不联网。
 - **停用**：在 `config.json` 中设 `"commandcode": { "enabled": false }`，此后不再向 Command Code 发出任何请求，用量照常推送。服务端已读取同一账户额度时应这样设置。
-- **凭据从哪里来**：配置了 `"commandcode": { "authFile": "/绝对路径/auth.json" }` 时只读这个文件；否则依次看环境变量 `COMMAND_CODE_API_KEY`、`COMMANDCODE_API_KEY`，再看 `~/.commandcode/auth.json`、`~/.pi/agent/auth.json`、`~/.omp/agent/auth.json`，用第一个有凭据的。选中的凭据过期或被拒（401/403）时停下等待，不会换用下一个位置的凭据；被拒后 30 分钟内不再尝试。凭据文件只读，不刷新令牌、不改写。
+- **凭据从哪里来**：配置了 `"commandcode": { "authFile": "/绝对路径/auth.json" }` 时只读这个文件；否则依次看环境变量 `COMMAND_CODE_API_KEY`、`COMMANDCODE_API_KEY`，再看 `~/.commandcode/auth.json`、`~/.pi/agent/auth.json`、`~/.omp/agent/auth.json`，用第一个有凭据的。后两个是 pi 与 omp 共用的凭据文件，里面也存着其他供应商的令牌，采集器整份读入后只取 Command Code 那一项，其余不使用、不保存。选中的凭据过期或被拒（401/403）时停下等待，不会换用下一个位置的凭据；被拒后 30 分钟内不再尝试。凭据文件只读，不刷新令牌、不改写。
 - **额度挂到哪个账户**：在渠道规则与模型映射里找 `commandcode` 平台的账户。只有一个时自动使用；有多个时用 `"commandcode": { "accountId": "<账户 id>" }` 指定。指定的 id 不存在或不是 `commandcode` 平台、或者自定义规则里没有 `commandcode` 平台的账户，都不读取额度，`status` 会说明原因。
 - **套餐**：规则里写了 `plan` 时以它为准；`plan` 为 `null`（默认）时采用额度接口读到的套餐并缓存，接口暂时没给套餐时沿用上次读到的值。页面显示为 Free、Pro、Max、Team、Enterprise，其他套餐名把 `_`、`-` 换成空格并首字母大写。
 - **上传什么**：5 小时、每周与账单周期的百分比、重置时间、周期长度、套餐，以及组织（没有组织时为登录名）的单向摘要。登录名、组织 ID、凭据与接口原始返回不保存、不上传、不写日志；接口返回的套餐名与凭据、登录名或组织 ID 相同、以它们作为用 `-`、`_`、`.` 等分隔出的一段（例如登录名 `li` 时的 `plan-li`），或包含 3 个字符以上的登录名/组织 ID 时视为不可信，不采用。重置时间与周期边界须是真实的日历时间且不晚于公元 2243 年，否则按未知处理；不合上传协议的额度条目不入队。

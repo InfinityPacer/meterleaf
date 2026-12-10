@@ -47,7 +47,7 @@ const agyWindows: Record<
 
 /**
  * Antigravity 状态栏把 Google 邮箱本地部分归一化成仅含小写字母、数字、_ 和 - 的标签。
- * 采集器只接受这一格式的标签，不读取也不还原原始邮箱。
+ * 采集器只接受这一格式的标签；从令牌文件、登录日志或账号库读到的完整邮箱只在内存里用来生成标签，不保存也不上传。
  */
 export function isValidAgyLabel(value: string): boolean {
   return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
@@ -3362,16 +3362,9 @@ export interface AgyRefreshOptions {
   geminiDir?: string;
   appDataDir?: string;
 }
-export interface OmpQuotaRefreshOptions {
-  /** 覆盖 omp 可执行文件位置，默认读 OMP_BIN 再按固定目录查找。 */
-  ompBin?: string;
-  timeoutMs?: number;
-  /** 可选：显式/池模式下仅允许写入与上报的账号标签集合。 */
-  allowedLabels?: ReadonlySet<string>;
-}
 
 /**
- * macOS 后台任务的 PATH 不含 ~/.local/bin 与 Homebrew 目录，agy 和 omp 默认装在这些位置，
+ * macOS 后台任务的 PATH 不含 ~/.local/bin 与 Homebrew 目录，agy 默认装在这些位置，
  * 所以先按固定目录查找。
  */
 function findExecutable(
@@ -4532,200 +4525,5 @@ export async function maybeRefreshAgyTiers(
       result.updatedLabels.push(task.label);
     }
   }
-  return result;
-}
-
-// ---- 经 omp 刷新所有已登录 Google 账号的额度 ----
-
-/** 额度已用完时 omp 会收到 429，此后不再产生用量，所以单独用较短的间隔去读一次实时额度。 */
-const ompRefreshIntervalMs = 5 * 60_000;
-const exhaustedRefreshIntervalMs = 60_000;
-/** 本机未安装 omp 时按较长间隔退避，避免存在历史未归属 omp 请求时每 5 分钟反复报错。 */
-const ompMissingBinBackoffMs = 30 * 60_000;
-const ompMissingBinError = "找不到 omp 可执行文件";
-
-/**
- * omp usage --json 每个已登录账号一份报告，额度标识末段与 agy usage 的桶名相同，
- * 例如 google-antigravity:google:default:gemini-5h。返回 标签 → 缓存行，完整邮箱不出现在返回值里。
- */
-function parseOmpUsageReports(
-  output: string,
-): Map<string, Map<string, string>> | string {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(output);
-  } catch {
-    return "omp usage 返回的不是有效 JSON";
-  }
-  const reports = (parsed as { reports?: unknown } | null)?.reports;
-  if (!Array.isArray(reports)) return "omp usage 没有返回额度报告";
-  const result = new Map<string, Map<string, string>>();
-  for (const report of reports as Record<string, unknown>[]) {
-    if (report?.provider !== "google-antigravity") continue;
-    const email = (report.metadata as { email?: unknown } | undefined)?.email;
-    const label = typeof email === "string" ? agyLabelFromEmail(email) : null;
-    if (!label || !Array.isArray(report.limits)) continue;
-    const rows = new Map<string, string>();
-    for (const limit of report.limits as Record<string, unknown>[]) {
-      const key =
-        typeof limit?.id === "string"
-          ? quotaBuckets[limit.id.split(":").at(-1)!]
-          : undefined;
-      const remaining = (limit?.amount as { remainingFraction?: unknown })
-        ?.remainingFraction;
-      const rawResetMs = (limit?.window as { resetsAt?: unknown })?.resetsAt;
-      if (
-        !key ||
-        typeof remaining !== "number" ||
-        !Number.isFinite(remaining) ||
-        remaining < 0 ||
-        remaining > 1
-      )
-        continue;
-      let resetEpoch: number | null = null;
-      if (rawResetMs === undefined || rawResetMs === null || rawResetMs === 0) {
-        resetEpoch = remaining === 1 ? 0 : null;
-      } else if (
-        typeof rawResetMs === "number" &&
-        Number.isFinite(rawResetMs)
-      ) {
-        const sec = Math.floor(rawResetMs / 1000);
-        resetEpoch = sec > 0 ? sec : remaining === 1 ? 0 : null;
-      }
-      if (resetEpoch === null) continue;
-      rows.set(key, `${key}\t${usedPercent(remaining)}\t${resetEpoch}`);
-    }
-    if (rows.size > 0) result.set(label, rows);
-  }
-  return result.size > 0 ? result : "omp usage 没有可用的 Antigravity 额度";
-}
-
-export interface OmpQuotaRefreshResult {
-  attempted: boolean;
-  refreshed: boolean;
-  /** 写入了额度缓存的账号标签，按字母序。 */
-  labels: string[];
-  error: string | null;
-}
-
-/**
- * 运行 omp usage 并把每个已登录 Google 账号的额度合并进各自的 quota-<label>.tsv。
- * omp 自己会缓存额度几分钟，live 时先让它丢弃缓存再读，用于额度刚用完的场合。
- * 不改 current-account：它只代表 agy 当前登录的账号。
- */
-export async function refreshOmpAgyQuota(
-  sources: Pick<AgyReaderSources, "statuslineDir">,
-  options: OmpQuotaRefreshOptions & { live?: boolean } = {},
-): Promise<OmpQuotaRefreshResult> {
-  const result: OmpQuotaRefreshResult = {
-    attempted: false,
-    refreshed: false,
-    labels: [],
-    error: null,
-  };
-  if (options.allowedLabels && options.allowedLabels.size === 0) {
-    return { ...result, error: "当前 Antigravity 采集范围内没有可用账号" };
-  }
-  const ompBin = findExecutable("omp", options.ompBin ?? process.env.OMP_BIN);
-  if (!ompBin) return { ...result, error: "找不到 omp 可执行文件" };
-  result.attempted = true;
-  let tempDir: string | null = null;
-  const provider = "--provider=google-antigravity";
-  try {
-    tempDir = mkdtempSync(join(tmpdir(), "meterleaf-omp-usage-"));
-    const outFile = join(tempDir, "usage.json");
-    const run = { cwd: tempDir, env: probeEnv(), timeoutMs: options.timeoutMs };
-    if (options.live)
-      // 丢弃缓存失败时仍读一次，最多拿到 omp 缓存里的值。
-      await runProbe([ompBin, "usage", "invalidate", provider], {
-        ...run,
-        outFile: join(tempDir, "invalidate.out"),
-      });
-    const outcome = await runProbe([ompBin, "usage", "--json", provider], {
-      ...run,
-      outFile,
-    });
-    if (outcome === "timeout") return { ...result, error: "omp 超时，已终止" };
-    if (outcome !== 0) return { ...result, error: `omp 退出码 ${outcome}` };
-    const accounts = parseOmpUsageReports(readFileSync(outFile, "utf8"));
-    if (typeof accounts === "string") return { ...result, error: accounts };
-    const filtered = options.allowedLabels
-      ? new Map(
-          [...accounts.entries()].filter(([label]) =>
-            options.allowedLabels!.has(label),
-          ),
-        )
-      : accounts;
-    if (filtered.size === 0) {
-      return {
-        ...result,
-        error: "omp usage 返回的账号均不在当前 Antigravity 采集范围内",
-      };
-    }
-    mkdirSync(sources.statuslineDir, { recursive: true, mode: 0o700 });
-    for (const [label, rows] of filtered)
-      mergeQuotaFile(
-        join(sources.statuslineDir, agyQuotaFileName(label)),
-        rows,
-      );
-    return { ...result, refreshed: true, labels: [...filtered.keys()].sort() };
-  } catch (error) {
-    return {
-      ...result,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  } finally {
-    if (tempDir) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // 清理临时目录失败不覆盖本次刷新结果或中断本轮上传。
-      }
-    }
-  }
-}
-
-/**
- * omp 里有新的 Antigravity 用量时最多每 5 分钟刷新一次；收到额度用完的 429 时
- * 最多每分钟读一次实时额度，让用满的读数尽快到位，又不在持续报错时反复调用。
- * 尝试时间在启动 omp 之前写入，失败同样退避。
- */
-export async function maybeRefreshOmpAgyQuota(
-  state: CollectorState,
-  sources: Pick<AgyReaderSources, "statuslineDir">,
-  trigger: { exhausted: boolean },
-  now: Date = new Date(),
-  options: OmpQuotaRefreshOptions = {},
-): Promise<OmpQuotaRefreshResult> {
-  if (options.allowedLabels && options.allowedLabels.size === 0) {
-    return { attempted: false, refreshed: false, labels: [], error: null };
-  }
-  const lastAttemptAt = state.getMeta("omp_agy_quota_refresh_at");
-  if (lastAttemptAt) {
-    const elapsed = now.getTime() - Date.parse(lastAttemptAt);
-    const missingBin =
-      state.getMeta("omp_agy_quota_refresh_status") ===
-      `error:${ompMissingBinError}`;
-    const interval = missingBin
-      ? ompMissingBinBackoffMs
-      : trigger.exhausted
-        ? exhaustedRefreshIntervalMs
-        : ompRefreshIntervalMs;
-    if (elapsed >= 0 && elapsed < interval)
-      return { attempted: false, refreshed: false, labels: [], error: null };
-  }
-  state.setMeta("omp_agy_quota_refresh_at", now.toISOString());
-  const result = await refreshOmpAgyQuota(sources, {
-    ...options,
-    live: trigger.exhausted,
-  });
-  noteRefreshStatus(
-    state,
-    "omp_agy_quota_refresh_status",
-    "omp Antigravity",
-    result.error,
-    result.refreshed ? result.labels.join(",") : null,
-    now,
-  );
   return result;
 }

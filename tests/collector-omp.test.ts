@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
   mkdirSync,
@@ -6,26 +7,24 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { readAgy } from "../src/collector/agy";
 import { DEFAULT_CHANNEL_ACCOUNTS } from "../src/collector/channel-accounts";
 import { SOURCE_START } from "../src/collector/config";
 import {
-  OMP_H0_MIGRATION_OFFSETS_META,
   OMP_RULES_DIGEST_META,
   OMP_RULES_PENDING_META,
+  ompGoogleUltraAccount,
   ompMessage,
   readOmp,
+  readOmpGoogleUltraLabels,
   type OmpContext,
 } from "../src/collector/omp";
 import { CollectorState } from "../src/collector/state";
-import { quotaModelScope } from "../src/domain/quota";
 import type { IngestAccount, IngestUsage } from "../src/shared/ingest";
 
 const temporary: string[] = [];
@@ -41,12 +40,10 @@ function workspace() {
   const root = mkdtempSync(join(tmpdir(), "meterleaf-omp-reader-"));
   temporary.push(root);
   const sessionsDir = join(root, "sessions");
-  const statuslineDir = join(root, "statusline");
   mkdirSync(join(sessionsDir, "-work"), { recursive: true });
   mkdirSync(join(sessionsDir, "-other"), { recursive: true });
-  mkdirSync(statuslineDir);
   const credentialsDb = join(root, "agent.db");
-  return { root, sessionsDir, credentialsDb, statuslineDir };
+  return { root, sessionsDir, credentialsDb };
 }
 function openState() {
   const item = new CollectorState(":memory:");
@@ -55,10 +52,11 @@ function openState() {
 }
 const read = (
   state: CollectorState,
-  dirs: { sessionsDir: string; credentialsDb: string; statuslineDir: string },
+  dirs: { sessionsDir: string; credentialsDb: string },
 ) =>
   readOmp(state, {
-    ...dirs,
+    sessionsDir: dirs.sessionsDir,
+    credentialsDb: dirs.credentialsDb,
     start: SOURCE_START,
     channelAccounts: DEFAULT_CHANNEL_ACCOUNTS,
   });
@@ -130,10 +128,10 @@ function assistant(options: AssistantOptions) {
     },
   };
 }
-const argon = (id: string, extra: Partial<AssistantOptions> = {}) =>
+const ultra = (id: string, extra: Partial<AssistantOptions> = {}) =>
   assistant({
     id,
-    provider: "google-antigravity",
+    provider: "google-ai-ultra",
     model: "gemini-4-argon",
     ...extra,
   });
@@ -144,23 +142,6 @@ const glm = (id: string, extra: Partial<AssistantOptions> = {}) =>
     model: "glm-5.3-flash",
     ...extra,
   });
-
-/** 仿 omp 的 agent.db：data 列放令牌，采集器不得读取。 */
-function writeCredentials(path: string, emails: Record<number, string>) {
-  const db = new Database(path);
-  db.run(
-    "CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT)",
-  );
-  for (const [id, email] of Object.entries(emails))
-    db.run(
-      "INSERT INTO auth_credentials VALUES (?, 'google-antigravity', 'oauth', 'secret-token', NULL, ?)",
-      [Number(id), `email:${email}`],
-    );
-  db.run(
-    "INSERT INTO auth_credentials VALUES (99, 'anthropic', 'oauth', 'secret-token', NULL, 'email:Carol@example.com')",
-  );
-  db.close();
-}
 
 function writeSession(
   dirs: { sessionsDir: string },
@@ -174,7 +155,7 @@ function writeSession(
 
 test("assistant messages become requests with exclusive buckets, reasoning kept inside output, and nothing private", () => {
   const context: OmpContext = { effort: null, tier: null };
-  const parsed = ompMessage(argon("a1"), context)!;
+  const parsed = ompMessage(ultra("a1"), context)!;
   expect(parsed.usage.tokens).toEqual({
     input: 1000,
     output: 80,
@@ -214,23 +195,18 @@ test("zero-usage responses are not requests and inconsistent counters are reject
 
 test("the request identity ignores the file and session but follows the request", () => {
   const context: OmpContext = { effort: null, tier: null };
-  const first = ompMessage(argon("a1"), context)!.usage.externalId;
-  expect(ompMessage(argon("a1"), context)!.usage.externalId).toBe(first);
+  const first = ompMessage(ultra("a1"), context)!.usage.externalId;
+  expect(ompMessage(ultra("a1"), context)!.usage.externalId).toBe(first);
   expect(first.startsWith("omp-")).toBe(true);
-  expect(ompMessage(argon("a2"), context)!.usage.externalId).not.toBe(first);
+  expect(ompMessage(ultra("a2"), context)!.usage.externalId).not.toBe(first);
   expect(
-    ompMessage(argon("a1", { usage: { input: 1001, output: 80 } }), context)!
+    ompMessage(ultra("a1", { usage: { input: 1001, output: 80 } }), context)!
       .usage.externalId,
   ).not.toBe(first);
 });
 
-test("Antigravity requests join the active Google account and OpenCode Go requests the Go account", async () => {
+test("retired google-antigravity requests are skipped with counts while OpenCode Go requests reach the Go account", async () => {
   const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  writeFileSync(
-    join(dirs.statuslineDir, "quota-alice.tsv"),
-    "gemini_5h\t10\t1793409600\nplan\tGoogle AI Ultra\t-\n",
-  );
   writeSession(
     dirs,
     "-work/one.jsonl",
@@ -239,10 +215,10 @@ test("Antigravity requests join the active Google account and OpenCode Go reques
       session,
       thinking("high"),
       { type: "message", id: "u", message: { role: "user" } },
-      argon("a1"),
-      argon("a2", {
-        model: "claude-sonnet-5-5",
-        completedAt: Date.parse("2026-10-30T10:01:00Z"),
+      assistant({
+        id: "a1",
+        provider: "google-antigravity",
+        model: "gemini-4-argon",
       }),
       glm("g1", { completedAt: Date.parse("2026-10-30T10:02:00Z") }),
       { type: "message", id: "tr", message: { role: "toolResult" } },
@@ -250,45 +226,28 @@ test("Antigravity requests join the active Google account and OpenCode Go reques
     ),
   );
   const state = openState();
-  // 同步里 Antigravity 读取器先于 omp 运行，套餐由它记下。
-  readAgy(state, {
-    conversationsDir: join(dirs.root, "none"),
-    statuslineDir: dirs.statuslineDir,
-    start: SOURCE_START,
-  });
   const report = await read(state, dirs);
   expect(report).toMatchObject({
-    read: 3,
-    recorded: 3,
-    agyRecorded: 2,
-    agyMissingAccount: 0,
+    read: 2,
+    recorded: 1,
     invalid: 0,
+    skipped: { "google-antigravity": 1 },
   });
-  const byId = new Map(usages(state).map((usage) => [usage.model, usage]));
-  expect(byId.get("gemini-4-argon")).toMatchObject({
-    accountExternalId: "agy-alice",
+  expect(usages(state)).toHaveLength(1);
+  expect(usages(state)[0]).toMatchObject({
+    accountExternalId: "opencode-go",
+    model: "glm-5.3-flash",
     metadata: { origin: "omp_local", reasoning_effort: "high" },
   });
-  expect(byId.get("claude-sonnet-5-5")?.accountExternalId).toBe("agy-alice");
-  expect(byId.get("glm-5.3-flash")?.accountExternalId).toBe("opencode-go");
   const known = accounts(state);
-  expect(known.get("agy-alice")).toMatchObject({
-    name: "Antigravity (alice)",
-    platform: "google",
-    plan: "Google AI Ultra",
-  });
   expect(known.get("opencode-go")).toMatchObject({ plan: "go" });
-  // 模型名保持原样，服务端按前缀把它们分进 Gemini 池和第三方池。
-  const gemini = quotaModelScope("seven-day", true)!;
-  expect(gemini("gemini-4-argon")).toBe(true);
-  expect(gemini("claude-sonnet-5-5")).toBe(false);
+  expect([...known.keys()].some((id) => id.startsWith("agy-"))).toBe(false);
   expect(JSON.stringify(usages(state))).not.toContain("private");
-  expect(state.sourcePendingCounts().omp).toBe(3);
+  expect(state.sourcePendingCounts().omp).toBe(1);
 });
 
 test("a later read only takes appended requests, and a half-written line waits", async () => {
   const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
   const path = writeSession(
     dirs,
     "-work/one.jsonl",
@@ -313,7 +272,6 @@ test("a later read only takes appended requests, and a half-written line waits",
 
 test("rewriting the title line in place does not count the session twice", async () => {
   const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
   const events = [session, thinking("low"), glm("g1"), glm("g2")];
   // 标题行定长补空格，omp 改标题时原地改写第 0 行，文件长度不变。
   const path = writeSession(dirs, "-work/one.jsonl", lines(title(), ...events));
@@ -332,8 +290,7 @@ test("rewriting the title line in place does not count the session twice", async
 
 test("a moved session file and a branch copy of earlier messages are not billed again", async () => {
   const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const shared = [thinking("high"), argon("a1"), glm("g1")];
+  const shared = [thinking("high"), ultra("a1"), glm("g1")];
   const original = writeSession(
     dirs,
     "-work/one.jsonl",
@@ -365,7 +322,6 @@ test("a moved session file and a branch copy of earlier messages are not billed 
 
 test("requests before the fixed start and unrouted channels are dropped with counts, not billed", async () => {
   const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
   writeSession(
     dirs,
     "-work/one.jsonl",
@@ -386,46 +342,20 @@ test("requests before the fixed start and unrouted channels are dropped with cou
   });
 });
 
-test("Antigravity requests wait for an active account and are backfilled once it appears", async () => {
+test("a configured omp channel rule still routes a channel that has no built-in attribution", async () => {
   const dirs = workspace();
   writeSession(
     dirs,
     "-work/one.jsonl",
-    lines(title(), thinking("high"), argon("a1"), glm("g1")),
+    lines(
+      title(),
+      assistant({
+        id: "a1",
+        provider: "google-antigravity",
+        model: "gemini-4-argon",
+      }),
+    ),
   );
-  const state = openState();
-  const first = await read(state, dirs);
-  expect(first).toMatchObject({
-    recorded: 1,
-    agyRecorded: 0,
-    agyMissingAccount: 1,
-    skipped: { "google-antigravity (缺失账户)": 1 },
-  });
-  expect(usages(state)).toHaveLength(1);
-
-  // 账号仍未出现时，暂缓的文件继续重读，已入账的 Go 请求不会重复。
-  const again = await read(state, dirs);
-  expect(again).toMatchObject({ recorded: 0, agyMissingAccount: 1 });
-
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const done = await read(state, dirs);
-  expect(done).toMatchObject({
-    recorded: 1,
-    agyRecorded: 1,
-    agyMissingAccount: 0,
-  });
-  expect(
-    usages(state)
-      .map((usage) => usage.accountExternalId)
-      .sort(),
-  ).toEqual(["agy-alice", "opencode-go"]);
-  expect((await read(state, dirs)).recorded).toBe(0);
-});
-
-test("a configured omp channel rule takes precedence over the Antigravity default", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  writeSession(dirs, "-work/one.jsonl", lines(title(), argon("a1")));
   const state = openState();
   const report = await readOmp(state, {
     ...dirs,
@@ -442,368 +372,329 @@ test("a configured omp channel rule takes precedence over the Antigravity defaul
       },
     ],
   });
-  expect(report).toMatchObject({ recorded: 1, agyRecorded: 0 });
+  expect(report).toMatchObject({ recorded: 1, skipped: {} });
   expect(usages(state)[0]?.accountExternalId).toBe("custom-agy");
 });
 
-test("Antigravity requests go to the Google account omp used, falling back to the active account", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  writeCredentials(dirs.credentialsDb, {
-    1: "Alice@example.com",
-    2: "Bob.Two@example.com",
-  });
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(
-      title(),
-      argon("a1", { credentialId: 1 }),
-      argon("a2", {
-        credentialId: 2,
-        completedAt: Date.parse("2026-10-30T10:01:00Z"),
-      }),
-      // 早期记录没有编号，账号库里也查不到的编号同样退回活跃账号。
-      argon("a3", { completedAt: Date.parse("2026-10-30T10:02:00Z") }),
-      argon("a4", {
-        credentialId: 7,
-        completedAt: Date.parse("2026-10-30T10:03:00Z"),
-      }),
-    ),
+/** 仿 omp 的 agent.db：data 列放令牌与邮箱，采集器只取邮箱生成标签，令牌不得出现在上传内容里。 */
+function writeGoogleUltraCredentials(
+  path: string,
+  entries: { id: number; identityKey: string | null; data: string }[],
+) {
+  const db = new Database(path);
+  db.run(
+    "CREATE TABLE IF NOT EXISTS auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT)",
   );
-  const state = openState();
-  const report = await read(state, dirs);
-  expect(report).toMatchObject({ recorded: 4, agyRecorded: 4 });
-  expect(
-    usages(state)
-      .map((usage) => usage.accountExternalId)
-      .sort(),
-  ).toEqual(["agy-alice", "agy-alice", "agy-alice", "agy-bob-two"]);
-  expect(accounts(state).get("agy-bob-two")).toMatchObject({
-    name: "Antigravity (bob-two)",
-    platform: "google",
-  });
-});
-
-test("an Antigravity quota-exhausted response is counted for a refresh but not billed", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(
-      title(),
-      argon("a1", { errorStatus: 429, usage: zero }),
-      glm("g1", { errorStatus: 429, usage: zero }),
-    ),
+  for (const item of entries) {
+    db.run(
+      "INSERT INTO auth_credentials VALUES (?, 'google-ai-ultra', 'oauth', ?, NULL, ?)",
+      [item.id, item.data, item.identityKey],
+    );
+  }
+  db.run(
+    "INSERT INTO auth_credentials VALUES (99, 'anthropic', 'oauth', 'secret-token', NULL, 'email:carol@example.com')",
   );
-  const state = openState();
-  const report = await read(state, dirs);
-  expect(report).toMatchObject({ recorded: 0, agyExhausted: 1 });
-  expect(usages(state)).toHaveLength(0);
-  // 已读过的响应下一轮不再触发。
-  expect((await read(state, dirs)).agyExhausted).toBe(0);
-});
-
-const ruleB = [
-  ...DEFAULT_CHANNEL_ACCOUNTS,
-  {
-    source: "omp" as const,
-    channel: "zai",
-    id: "custom-zai",
-    name: "Custom",
-    platform: "zai",
-    kind: "subscription" as const,
-    plan: null,
-  },
-];
-const readWith = (
-  state: CollectorState,
-  dirs: { sessionsDir: string; credentialsDb: string; statuslineDir: string },
-  channelAccounts: typeof ruleB | typeof DEFAULT_CHANNEL_ACCOUNTS,
-  maxBytes?: number,
-) =>
-  readOmp(state, { ...dirs, start: SOURCE_START, channelAccounts }, maxBytes);
-const exhausted429 = (id: string, completedAt: number) =>
-  argon(id, {
-    errorStatus: 429,
-    completedAt,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  });
-/** 让 first 比 second 新，补录首轮按修改时间先读 first。 */
-function order(dirs: { sessionsDir: string }, first: string, second: string) {
-  const now = Date.now() / 1000;
-  utimesSync(join(dirs.sessionsDir, second), now - 60, now - 60);
-  utimesSync(join(dirs.sessionsDir, first), now, now);
+  db.close();
 }
 
-test("rule-change backfill rereads history without counting old Antigravity 429 responses", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(title(), exhausted429("a1", Date.parse("2026-10-30T10:00:00Z"))),
-  );
-  const state = openState();
-  expect((await read(state, dirs)).agyExhausted).toBe(1);
-  const changed = await readWith(state, dirs, ruleB);
-  expect(changed.filesRead).toBeGreaterThan(0);
-  expect(changed.agyExhausted).toBe(0);
-});
+/** 取不到邮箱时的账号标签契约：identity_key 的 SHA-256 前 8 位。 */
+const ultraLabel = (identityKey: string) =>
+  createHash("sha256").update(identityKey).digest("hex").slice(0, 8);
 
-test("a 429 appended while a multi-round backfill is pending still counts; replayed history does not", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(title(), exhausted429("a1", Date.parse("2026-10-30T10:00:00Z"))),
-  );
-  writeSession(
-    dirs,
-    "-other/two.jsonl",
-    lines(title(), exhausted429("b1", Date.parse("2026-10-30T10:01:00Z"))),
-  );
-  const state = openState();
-  expect((await read(state, dirs)).agyExhausted).toBe(2);
-  order(dirs, "-work/one.jsonl", "-other/two.jsonl");
-  const first = await readWith(state, dirs, ruleB, 1);
-  expect(first).toMatchObject({ deferred: true, agyExhausted: 0 });
-  // 续扫前向尚未补扫的旧文件追加一条新的 429。
-  appendFileSync(
-    join(dirs.sessionsDir, "-other/two.jsonl"),
-    lines(exhausted429("b2", Date.parse("2026-10-30T10:02:00Z"))),
-  );
-  const resumed = await readWith(state, dirs, ruleB);
-  expect(resumed).toMatchObject({ deferred: false, agyExhausted: 1 });
-  expect(state.getMeta(OMP_RULES_PENDING_META)).toBeNull();
-  // 补录期间新建的文件同样按新内容计入。
-  writeSession(
-    dirs,
-    "-work/three.jsonl",
-    lines(title(), exhausted429("c1", Date.parse("2026-10-30T10:03:00Z"))),
-  );
-  expect((await readWith(state, dirs, ruleB)).agyExhausted).toBe(1);
-});
+const aliceKey = "account:100000000000000000001";
+const bobKey = "account:100000000000000000002";
 
-test("switching A → B (incomplete) → A never recounts a 429 already counted during B", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(title(), exhausted429("a1", Date.parse("2026-10-30T10:00:00Z"))),
-  );
-  writeSession(
-    dirs,
-    "-other/two.jsonl",
-    lines(title(), exhausted429("b1", Date.parse("2026-10-30T10:01:00Z"))),
-  );
-  const state = openState();
-  expect((await read(state, dirs)).agyExhausted).toBe(2);
-  appendFileSync(
-    join(dirs.sessionsDir, "-work/one.jsonl"),
-    lines(exhausted429("a2", Date.parse("2026-10-30T10:02:00Z"))),
-  );
-  order(dirs, "-work/one.jsonl", "-other/two.jsonl");
-  const partial = await readWith(state, dirs, ruleB, 1);
-  expect(partial).toMatchObject({ deferred: true, agyExhausted: 1 });
-  const back = await readWith(state, dirs, DEFAULT_CHANNEL_ACCOUNTS);
-  expect(back).toMatchObject({ deferred: false, agyExhausted: 0 });
-  expect(state.getMeta(OMP_RULES_PENDING_META)).toBeNull();
-});
-
-/** 原地截断重写（同一 inode），返回重写前后的 inode 以便断言。 */
-function rewriteInPlace(path: string, content: string) {
-  const before = statSync(path).ino;
-  writeFileSync(path, content);
-  return { before, after: statSync(path).ino };
-}
-
-test("an in-place shorter rewrite with the same inode counts its new 429 during a rule-change backfill", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const path = join(dirs.sessionsDir, "-work/one.jsonl");
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(
-      title(),
-      argon("a1", { completedAt: Date.parse("2026-10-30T10:00:00Z") }),
-      argon("a2", { completedAt: Date.parse("2026-10-30T10:01:00Z") }),
-      argon("a3", { completedAt: Date.parse("2026-10-30T10:02:00Z") }),
-    ),
-  );
-  const state = openState();
-  await read(state, dirs);
-  const oldOffset = statSync(path).size;
-  const content = lines(
-    title(),
-    exhausted429("n1", Date.parse("2026-10-30T11:00:00Z")),
-  );
-  const { before, after } = rewriteInPlace(path, content);
-  expect(after).toBe(before);
-  expect(Buffer.byteLength(content)).toBeLessThan(oldOffset);
-  expect((await readWith(state, dirs, ruleB)).agyExhausted).toBe(1);
-});
-
-test("an in-place rewrite at least as long as the old offset counts its new 429 because the tail fingerprint differs", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const path = join(dirs.sessionsDir, "-work/one.jsonl");
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(
-      title(),
-      argon("a1", { completedAt: Date.parse("2026-10-30T10:00:00Z") }),
-      argon("a2", { completedAt: Date.parse("2026-10-30T10:01:00Z") }),
-    ),
-  );
-  const state = openState();
-  await read(state, dirs);
-  const oldOffset = statSync(path).size;
-  const content = lines(
-    title(),
-    exhausted429("n1", Date.parse("2026-10-30T11:00:00Z")),
-    ...Array.from({ length: 6 }, (_, index) =>
-      glm(`g${index}`, {
-        completedAt: Date.parse("2026-10-30T11:01:00Z") + index * 1000,
-      }),
-    ),
-  );
-  const { before, after } = rewriteInPlace(path, content);
-  expect(after).toBe(before);
-  expect(Buffer.byteLength(content)).toBeGreaterThanOrEqual(oldOffset);
-  // 新的 429 位于旧偏移之内，但旧偏移前的末尾指纹已不同。
-  expect(content.indexOf('"n1"')).toBeLessThan(oldOffset);
-  expect((await readWith(state, dirs, ruleB)).agyExhausted).toBe(1);
-});
-
-test("after an in-place rewrite, switching A → B (incomplete) → A does not recount the rewritten file's new 429", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const path = join(dirs.sessionsDir, "-work/one.jsonl");
-  writeSession(
-    dirs,
-    "-work/one.jsonl",
-    lines(
-      title(),
-      argon("a1", { completedAt: Date.parse("2026-10-30T10:00:00Z") }),
-      argon("a2", { completedAt: Date.parse("2026-10-30T10:01:00Z") }),
-      argon("a3", { completedAt: Date.parse("2026-10-30T10:02:00Z") }),
-    ),
-  );
-  writeSession(
-    dirs,
-    "-other/two.jsonl",
-    lines(
-      title(),
-      argon("b1", { completedAt: Date.parse("2026-10-30T10:03:00Z") }),
-    ),
-  );
-  const state = openState();
-  await read(state, dirs);
-  const { before, after } = rewriteInPlace(
-    path,
-    lines(title(), exhausted429("n1", Date.parse("2026-10-30T11:00:00Z"))),
-  );
-  expect(after).toBe(before);
-  order(dirs, "-work/one.jsonl", "-other/two.jsonl");
-  const partial = await readWith(state, dirs, ruleB, 1);
-  expect(partial).toMatchObject({ deferred: true, agyExhausted: 1 });
-  const back = await readWith(state, dirs, DEFAULT_CHANNEL_ACCOUNTS);
-  expect(back).toMatchObject({ deferred: false, agyExhausted: 0 });
-});
-
-test("an equal-length in-place rewrite that keeps the last 256 bytes still counts its new 429 once, without touching the outbox", async () => {
-  const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const path = join(dirs.sessionsDir, "-work/one.jsonl");
-  const base = Date.parse("2026-10-30T10:00:00Z");
-  // 等长替换：两行都补齐到同一字节长度（只含 ASCII）。
-  const oldEntry = argon("a-old", { completedAt: base });
-  const newEntry = exhausted429("n-new", base + 1000);
-  const width =
-    Math.max(JSON.stringify(oldEntry).length, JSON.stringify(newEntry).length) +
-    16;
-  const padded = (entry: object) => {
-    const bare = JSON.stringify({ ...entry, pad: "" });
-    return JSON.stringify({ ...entry, pad: "x".repeat(width - bare.length) });
+function modelUsage(options: {
+  id: string;
+  provider: string;
+  model: string;
+  purpose?: string;
+  timestamp?: string;
+  duration?: number;
+  ttft?: number;
+  credentialId?: number;
+  usage?: Record<string, unknown>;
+}) {
+  return {
+    type: "model_usage",
+    id: options.id,
+    timestamp: options.timestamp ?? "2026-12-10T04:53:24.906Z",
+    purpose: options.purpose ?? "composer-prediction",
+    provider: options.provider,
+    model: options.model,
+    ...(options.duration === undefined ? {} : { duration: options.duration }),
+    ...(options.ttft === undefined ? {} : { ttft: options.ttft }),
+    ...(options.credentialId === undefined
+      ? {}
+      : { credentialId: options.credentialId }),
+    usage: options.usage ?? {
+      input: 20_000,
+      output: 43,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoningTokens: 38,
+      cost: { total: 0.06 },
+    },
   };
-  const oldLine = padded(oldEntry);
-  const newLine = padded(newEntry);
-  expect(Buffer.byteLength(newLine)).toBe(Buffer.byteLength(oldLine));
-  const tail = lines(
-    ...Array.from({ length: 30 }, (_, index) =>
-      glm(`g${index}`, { completedAt: base + 60_000 + index * 1000 }),
-    ),
-  );
-  writeFileSync(path, lines(title()) + oldLine + "\n" + tail);
-  const state = openState();
-  await read(state, dirs);
-  state.acknowledge(state.pending("usage", 10_000).map((item) => item.seq));
-  const before = readFileSync(path);
-  expect(before.length).toBeGreaterThan(4096);
-  expect(before.indexOf(oldLine)).toBeLessThan(before.length - 256);
+}
 
-  const { before: inodeBefore, after: inodeAfter } = rewriteInPlace(
-    path,
-    before.toString("utf8").replace(oldLine, newLine),
-  );
-  const after = readFileSync(path);
-  expect(inodeAfter).toBe(inodeBefore);
-  expect(after.length).toBe(before.length);
-  expect(after.subarray(-256).equals(before.subarray(-256))).toBe(true);
-
-  expect((await readWith(state, dirs, ruleB)).agyExhausted).toBe(1);
-  // 事件登记只写幂等表，不产生待发送条目。
-  expect(state.pendingCounts().usage).toBe(0);
-  expect(state.sourcePendingCounts().omp).toBe(0);
-  expect(
-    (await readWith(state, dirs, DEFAULT_CHANNEL_ACCOUNTS)).agyExhausted,
-  ).toBe(0);
+test("google-ai-ultra labels use the email local part like Antigravity and fall back to a short identity digest", () => {
+  const dirs = workspace();
+  writeGoogleUltraCredentials(dirs.credentialsDb, [
+    {
+      id: 4,
+      identityKey: aliceKey,
+      data: JSON.stringify({
+        access: "secret-access-token",
+        refresh: "secret-refresh-token",
+        email: "alice@example.com",
+      }),
+    },
+    { id: 5, identityKey: bobKey, data: "enc:v1:sealed-ciphertext" },
+    { id: 6, identityKey: null, data: "{}" },
+    // 不像邮箱的值不当作邮箱，避免把原始账号编号当标签。
+    {
+      id: 7,
+      identityKey: "account:100000000000000000003",
+      data: JSON.stringify({ email: "100000000000000000003" }),
+    },
+  ]);
+  const labels = readOmpGoogleUltraLabels(dirs.credentialsDb);
+  expect([...labels.entries()]).toEqual([
+    [4, "alice"],
+    [5, ultraLabel(bobKey)],
+    [7, ultraLabel("account:100000000000000000003")],
+  ]);
+  expect([...labels.values()].join(" ")).not.toMatch(/\d{15,}|secret/);
+  // 缺失的账号库返回空表，不抛错。
+  expect(readOmpGoogleUltraLabels(join(dirs.root, "missing.db")).size).toBe(0);
 });
 
-test("upgrading from a legacy omp_files cursor without 429 keys suppresses old 429s while counting newly appended ones", async () => {
+test("google-ai-ultra attributes each login to an independent account separate from agy and captures model_usage side requests", async () => {
   const dirs = workspace();
-  writeFileSync(join(dirs.statuslineDir, "current-account"), "alice\n");
-  const path = join(dirs.sessionsDir, "-work/one.jsonl");
-  const base = Date.parse("2026-10-30T10:00:00Z");
-  writeSession(
+  writeGoogleUltraCredentials(dirs.credentialsDb, [
+    {
+      id: 4,
+      identityKey: aliceKey,
+      data: JSON.stringify({
+        access: "secret-access-token",
+        email: "alice@example.com",
+      }),
+    },
+    { id: 5, identityKey: bobKey, data: "enc:v1:sealed-ciphertext" },
+  ]);
+  const alice = "alice";
+  const bob = ultraLabel(bobKey);
+
+  const sessionPath = writeSession(
     dirs,
-    "-work/one.jsonl",
-    lines(title(), exhausted429("h0-old", base)),
+    "-work/ultra.jsonl",
+    lines(
+      title(),
+      session,
+      thinking("high"),
+      assistant({
+        id: "u1",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        credentialId: 4,
+        completedAt: Date.parse("2026-12-10T04:53:20.761Z"),
+        usage: {
+          input: 20_431,
+          output: 57,
+          cacheRead: 0,
+          cacheWrite: 0,
+          reasoningTokens: 44,
+        },
+      }),
+    ),
   );
 
-  // 场景 1：模拟旧版已扫描并写入 omp_files 游标，但没有规则摘要和 omp-agy-429 去重键。
-  const stateOnlyOld = openState();
-  expect((await read(stateOnlyOld, dirs)).agyExhausted).toBe(1);
-  stateOnlyOld.deleteMeta(OMP_RULES_DIGEST_META);
-  stateOnlyOld.db
-    .query("DELETE FROM source_usage WHERE source = 'omp-agy-429'")
-    .run();
+  const state = openState();
+  const first = await read(state, dirs);
+  expect(first).toMatchObject({ read: 1, recorded: 1 });
 
-  const migratedOnlyOld = await read(stateOnlyOld, dirs);
-  expect(migratedOnlyOld.filesRead).toBeGreaterThan(0);
-  expect(migratedOnlyOld.agyExhausted).toBe(0);
-  expect(stateOnlyOld.getMeta(OMP_H0_MIGRATION_OFFSETS_META)).toBeNull();
-  // 后续规则切换也不再重复触发旧 429（已补记去重键）。
-  expect((await readWith(stateOnlyOld, dirs, ruleB)).agyExhausted).toBe(0);
+  // 增量追加：紧随其后的 model_usage 副请求不含 credentialId，应通过持久化的上下文归入账号 4，且不继承主对话思考档位；
+  // 紧接着切到账号 5 的助手回复与副请求归入账号 5 的独立账户。
+  appendFileSync(
+    sessionPath,
+    lines(
+      modelUsage({
+        id: "s1",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        purpose: "composer-prediction",
+        timestamp: "2026-12-10T04:53:24.906Z",
+        duration: 4105,
+        ttft: 4033,
+      }),
+      assistant({
+        id: "u2",
+        provider: "google-ai-ultra",
+        model: "gemini-4-carbon",
+        credentialId: 5,
+        completedAt: Date.parse("2026-12-10T04:54:00.000Z"),
+      }),
+      modelUsage({
+        id: "s2",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        purpose: "title-fork",
+        timestamp: "2026-12-10T04:54:05.000Z",
+      }),
+    ),
+  );
 
-  // 场景 2：同一旧版升级夹具在旧游标之后追加一条新 429，首次补录只计新 429。
-  const stateWithNew = openState();
-  expect((await read(stateWithNew, dirs)).agyExhausted).toBe(1);
-  stateWithNew.deleteMeta(OMP_RULES_DIGEST_META);
-  stateWithNew.db
-    .query("DELETE FROM source_usage WHERE source = 'omp-agy-429'")
-    .run();
-  appendFileSync(path, lines(exhausted429("post-upgrade-new", base + 60_000)));
+  const second = await read(state, dirs);
+  expect(second).toMatchObject({ read: 3, recorded: 3 });
 
-  const migratedWithNew = await read(stateWithNew, dirs);
-  expect(migratedWithNew.agyExhausted).toBe(1);
-  expect(stateWithNew.getMeta(OMP_H0_MIGRATION_OFFSETS_META)).toBeNull();
-  expect((await readWith(stateWithNew, dirs, ruleB)).agyExhausted).toBe(0);
+  const recorded = usages(state);
+  expect(recorded).toHaveLength(4);
+  expect(
+    recorded.map((u) => [
+      u.accountExternalId,
+      u.model,
+      u.metadata.reasoning_effort,
+    ]),
+  ).toEqual([
+    [`omp-google-ultra-${alice}`, "gemini-4-neon", "high"],
+    [`omp-google-ultra-${alice}`, "gemini-4-neon", null],
+    [`omp-google-ultra-${bob}`, "gemini-4-carbon", "high"],
+    [`omp-google-ultra-${bob}`, "gemini-4-neon", null],
+  ]);
+  expect(recorded[1]!.metadata.duration_ms).toBe(4105);
+  expect(recorded[1]!.metadata.first_token_ms).toBe(4033);
+
+  const accts = accounts(state);
+  expect(accts.get(`omp-google-ultra-${alice}`)).toEqual(
+    ompGoogleUltraAccount(alice),
+  );
+  expect(accts.get(`omp-google-ultra-${bob}`)).toEqual(
+    ompGoogleUltraAccount(bob),
+  );
+  // 绝不并入或创建 agy-* 账户。
+  expect([...accts.keys()].some((id) => id.startsWith("agy-"))).toBe(false);
+  // 上传内容不含令牌、邮箱或原始账号编号。
+  const outbox = JSON.stringify([...recorded, ...accts.values()]);
+  for (const secret of ["secret", "@example.com", "100000000000000000001"])
+    expect(outbox).not.toContain(secret);
+});
+
+test("google-ai-ultra side requests before any login go to the generic account when several logins exist, and channelAccounts overrides win", async () => {
+  const dirs = workspace();
+  writeGoogleUltraCredentials(dirs.credentialsDb, [
+    { id: 10, identityKey: aliceKey, data: "enc:v1:sealed-ciphertext" },
+    { id: 11, identityKey: bobKey, data: "enc:v1:sealed-ciphertext-2" },
+  ]);
+
+  writeSession(
+    dirs,
+    "-work/multi.jsonl",
+    lines(
+      title(),
+      session,
+      // 尚未出现助手消息前的 model_usage：多账号下归入通用 omp-google-ultra，不误归任意单一账号。
+      modelUsage({
+        id: "pre1",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        timestamp: "2026-12-10T05:00:00.000Z",
+      }),
+      assistant({
+        id: "a10",
+        provider: "google-ai-ultra",
+        model: "gemini-4-hydrogen",
+        credentialId: 10,
+        completedAt: Date.parse("2026-12-10T05:01:00.000Z"),
+      }),
+      assistant({
+        id: "a11",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        credentialId: 11,
+        completedAt: Date.parse("2026-12-10T05:02:00.000Z"),
+      }),
+    ),
+  );
+
+  const state = openState();
+  await read(state, dirs);
+  expect(usages(state).map((u) => u.accountExternalId)).toEqual([
+    "omp-google-ultra",
+    `omp-google-ultra-${ultraLabel(aliceKey)}`,
+    `omp-google-ultra-${ultraLabel(bobKey)}`,
+  ]);
+
+  // 自定义 channelAccounts 规则优先级高于内置 google-ai-ultra 归属。
+  const customState = openState();
+  await readOmp(customState, {
+    ...dirs,
+    start: SOURCE_START,
+    channelAccounts: [
+      ...DEFAULT_CHANNEL_ACCOUNTS,
+      {
+        source: "omp",
+        channel: "google-ai-ultra",
+        id: "custom-ultra",
+        name: "My Ultra",
+        platform: "google",
+        kind: "subscription",
+        plan: "ultra-20x",
+      },
+    ],
+  });
+  expect(usages(customState).map((u) => u.accountExternalId)).toEqual([
+    "custom-ultra",
+    "custom-ultra",
+    "custom-ultra",
+  ]);
+});
+
+test("sole google-ai-ultra account catches leading model_usage and rule-change backfill stays idempotent", async () => {
+  const dirs = workspace();
+  writeGoogleUltraCredentials(dirs.credentialsDb, [
+    { id: 4, identityKey: aliceKey, data: "enc:v1:sealed-ciphertext" },
+  ]);
+  writeSession(
+    dirs,
+    "-work/sole.jsonl",
+    lines(
+      title(),
+      session,
+      modelUsage({
+        id: "lead1",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        timestamp: "2026-12-10T06:00:00.000Z",
+      }),
+    ),
+  );
+
+  const state = openState();
+  expect(await read(state, dirs)).toMatchObject({ read: 1, recorded: 1 });
+  expect(usages(state)[0]!.accountExternalId).toBe(
+    `omp-google-ultra-${ultraLabel(aliceKey)}`,
+  );
+  expect(state.getMeta(OMP_RULES_PENDING_META)).toBeNull();
+  expect(state.getMeta(OMP_RULES_DIGEST_META)).toBeTruthy();
+
+  // 规则变化触发重扫不会重复入账已记录的请求。
+  const rerun = await readOmp(state, {
+    ...dirs,
+    start: SOURCE_START,
+    channelAccounts: [
+      ...DEFAULT_CHANNEL_ACCOUNTS,
+      {
+        source: "omp",
+        channel: "zai",
+        id: "custom-zai",
+        name: "Custom",
+        platform: "zai",
+        kind: "subscription",
+        plan: null,
+      },
+    ],
+  });
+  expect(rerun).toMatchObject({ filesRead: 1, read: 1, recorded: 0 });
+  expect(usages(state)).toHaveLength(1);
 });
