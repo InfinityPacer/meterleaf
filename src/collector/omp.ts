@@ -3,13 +3,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import type { IngestAccount, IngestUsage } from "../shared/ingest";
-import {
-  agyAccountsForLabel,
-  agyLabelFromEmail,
-  normalizeAgyModel,
-  readPlanMap,
-  resolveAgyActiveAccount,
-} from "./agy";
+import { agyLabelFromEmail, normalizeAgyModel } from "./agy";
 import {
   routeChannel,
   type ChannelAccount,
@@ -26,10 +20,11 @@ const object = (value: unknown): RecordValue | null =>
 const hash = (text: string | Buffer) =>
   createHash("sha256").update(text).digest("hex");
 
-/** 单个会话文件按行往下读时的上下文：思考档位与服务档位由前面的设置行给出。 */
+/** 单个会话文件按行往下读时的上下文：思考档位、服务档位与各供应商最近一次登录编号由前面的行给出。 */
 export interface OmpContext {
   effort: string | null;
   tier: string | null;
+  lastCredentials?: Record<string, number>;
   discarding?: boolean;
 }
 
@@ -66,9 +61,9 @@ function durationMs(value: unknown): number | null {
 }
 
 /**
- * 解析 omp 会话里的一条已完成助手消息。四个基础桶在 omp 里已经互斥（输入已扣除缓存），
- * 输出包含推理量；不采用 omp 自带的 cost，费用由服务端按价格表估值。
- * 全零的响应（例如刚启动即中止）不算一次请求，返回 null。
+ * 解析 omp 会话里的一条已完成请求（`type: "message"` 的助手回复，或 `type: "model_usage"`
+ * 的标题/输入预测等后台副请求）。四个基础桶在 omp 里已经互斥（输入已扣除缓存），输出包含推理量；
+ * 不采用 omp 自带的 cost，费用由服务端按价格表估值。全零的响应不算一次请求，返回 null。
  */
 export function ompMessage(
   entry: RecordValue,
@@ -79,18 +74,21 @@ export function ompMessage(
   rawModel: string;
   durationMs: number | null;
   firstTokenMs: number | null;
+  credentialId: number | null;
+  isSideUsage: boolean;
 } | null {
-  const message = object(entry.message);
-  const usage = object(message?.usage);
+  const isSideUsage = entry.type === "model_usage";
+  const record = isSideUsage ? entry : object(entry.message);
+  const usage = object(record?.usage);
   if (
-    !message ||
+    !record ||
     !usage ||
     typeof entry.id !== "string" ||
     entry.id === "" ||
-    typeof message.provider !== "string" ||
-    message.provider.trim() === "" ||
-    typeof message.model !== "string" ||
-    message.model.trim() === ""
+    typeof record.provider !== "string" ||
+    record.provider.trim() === "" ||
+    typeof record.model !== "string" ||
+    record.model.trim() === ""
   )
     throw new Error("missing_message_fields");
   const input = token(usage, "input");
@@ -104,30 +102,42 @@ export function ompMessage(
   const buckets = [input, output, cacheRead, cacheWrite];
   if (buckets.every((count) => (count ?? 0) === 0)) return null;
   const occurredAt =
-    isoTime(message.completedAt) ??
+    isoTime(record.completedAt) ??
     isoTime(entry.timestamp) ??
-    isoTime(message.timestamp);
+    isoTime(record.timestamp);
   if (!occurredAt) throw new Error("invalid_timestamp");
   const rawTier =
-    typeof message.serviceTier === "string"
-      ? message.serviceTier.toLowerCase()
+    typeof record.serviceTier === "string"
+      ? record.serviceTier.toLowerCase()
       : null;
   const tier =
-    rawTier && serviceTiers.includes(rawTier) ? rawTier : context.tier;
-  const provider = message.provider.trim();
-  const rawModel = message.model.trim();
-  const totalDurationMs = durationMs(message.duration);
-  const rawTtftMs = durationMs(message.ttft);
+    rawTier && serviceTiers.includes(rawTier)
+      ? rawTier
+      : isSideUsage
+        ? null
+        : context.tier;
+  const provider = record.provider.trim();
+  const rawModel = record.model.trim();
+  const totalDurationMs = durationMs(record.duration);
+  const rawTtftMs = durationMs(record.ttft);
   const firstTokenMs =
     rawTtftMs !== null &&
     (totalDurationMs === null || rawTtftMs <= totalDurationMs)
       ? rawTtftMs
+      : null;
+  const credentialId =
+    typeof record.credentialId === "number" &&
+    Number.isSafeInteger(record.credentialId) &&
+    record.credentialId > 0
+      ? record.credentialId
       : null;
   return {
     provider,
     rawModel,
     durationMs: totalDurationMs,
     firstTokenMs,
+    credentialId,
+    isSideUsage,
     usage: {
       // 哈希输入不含文件路径和会话 ID：会话文件迁移目录、从中间分支复制历史消息时
       // 请求本身不变，不能因此重复入账。
@@ -170,9 +180,8 @@ function ingestAccount(account: ChannelAccount): IngestAccount {
 
 export interface OmpReaderSources {
   sessionsDir: string;
-  /** omp 的账号库 agent.db，用来把请求里的账号编号对应到 Google 账号。 */
+  /** omp 的账号库 agent.db，用来把请求里的账号编号对应到 Google AI Ultra 账号。 */
   credentialsDb: string;
-  statuslineDir: string;
   start: string;
   channelAccounts: readonly ChannelAccountRule[];
 }
@@ -185,12 +194,6 @@ export interface OmpReaderReport extends SourceReaderReport {
   unreadable: number;
   /** 本轮是否到达读取预算，剩余会话顺延到下一轮。 */
   deferred: boolean;
-  /** 本轮新入账的 Antigravity 请求数，用来判断是否需要刷新额度。 */
-  agyRecorded: number;
-  /** 找不到活跃 Antigravity 账号而暂缓的请求数；账号出现后下一轮补录。 */
-  agyMissingAccount: number;
-  /** 本轮新读到的额度用完（429）响应数，用来立即读一次实时额度。 */
-  agyExhausted: number;
 }
 
 export function emptyOmpReport(): OmpReaderReport {
@@ -201,9 +204,6 @@ export function emptyOmpReport(): OmpReaderReport {
     beforeStart: 0,
     unreadable: 0,
     deferred: false,
-    agyRecorded: 0,
-    agyMissingAccount: 0,
-    agyExhausted: 0,
   };
 }
 
@@ -211,13 +211,30 @@ const chunkBytes = 1024 * 1024;
 const tailBytes = 256;
 const lineBudgetBytes = 16 * 1024 * 1024;
 const budgetBytes = 64 * 1024 * 1024;
-const agyProvider = "google-antigravity";
+const googleUltraProvider = "google-ai-ultra";
 
 /**
- * omp 账号库里 Antigravity 登录的编号与账号标签。只查编号和 identity_key（形如 email:<邮箱>），
- * 不读存放令牌的列。账号库缺失、结构变化或正被锁住时返回空表，请求退回活跃账号归属。
+ * omp 经官方 Google AI Ultra 试点通道产生的用量使用独立月度配额池，不消耗 Antigravity 额度，
+ * 因此按账号建为独立账户（omp-google-ultra-<label>），绝不并入 agy-<label>。
  */
-export function readOmpAgyLabels(path: string): Map<number, string> {
+export function ompGoogleUltraAccount(label: string | null): IngestAccount {
+  return {
+    externalId: label ? `omp-google-ultra-${label}` : "omp-google-ultra",
+    name: label ? `Google Ultra (${label})` : "Google Ultra",
+    platform: "google",
+    kind: "subscription",
+    plan: "Google AI Ultra",
+    subjectKey: null,
+  };
+}
+
+/**
+ * omp 账号库里 Google AI Ultra 官方通道登录的编号与账号标签，与 Antigravity 一样取邮箱本地部分。
+ * 邮箱只存在凭据行的 data JSON 里（identity_key 是 account:<Google 账号编号>），由 SQLite 只返回
+ * email 字段，令牌不进入采集器的值、不保存也不上传。data 被系统密钥库加密或没有邮箱时，退回
+ * identity_key 的 SHA-256 前 8 位，原始账号编号不出本机。账号库缺失、结构变化或正被锁住时返回空表。
+ */
+export function readOmpGoogleUltraLabels(path: string): Map<number, string> {
   const labels = new Map<number, string>();
   if (!existsSync(path)) return labels;
   let db: Database | null = null;
@@ -225,12 +242,19 @@ export function readOmpAgyLabels(path: string): Map<number, string> {
     // 用普通路径只读打开：Linux 上的 SQLite 默认不解析 file: URI 参数。
     db = new Database(path, { readonly: true });
     const rows = db
-      .query<{ id: number; identity_key: string }, [string]>(
-        "SELECT id, identity_key FROM auth_credentials WHERE provider = ? AND identity_key LIKE 'email:%'",
+      .query<
+        { id: number; identity_key: string | null; email: unknown },
+        [string]
+      >(
+        "SELECT id, identity_key, CASE WHEN json_valid(data) THEN json_extract(data, '$.email') END AS email FROM auth_credentials WHERE provider = ?",
       )
-      .all(agyProvider);
+      .all(googleUltraProvider);
     for (const row of rows) {
-      const label = agyLabelFromEmail(row.identity_key.slice("email:".length));
+      const key = row.identity_key?.trim();
+      const label =
+        (typeof row.email === "string" && row.email.includes("@")
+          ? agyLabelFromEmail(row.email.trim())
+          : null) ?? (key ? hash(key).slice(0, 8) : null);
       if (label) labels.set(row.id, label);
     }
   } catch {
@@ -253,9 +277,23 @@ function restoreContext(saved: string | null): OmpContext {
   if (saved) {
     try {
       const restored = JSON.parse(saved) as Partial<OmpContext>;
+      let lastCredentials: Record<string, number> | undefined;
+      if (
+        restored.lastCredentials &&
+        typeof restored.lastCredentials === "object" &&
+        !Array.isArray(restored.lastCredentials)
+      ) {
+        const cleaned: Record<string, number> = {};
+        for (const [k, v] of Object.entries(restored.lastCredentials)) {
+          if (typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+            cleaned[k] = v;
+        }
+        if (Object.keys(cleaned).length > 0) lastCredentials = cleaned;
+      }
       return {
         effort: typeof restored.effort === "string" ? restored.effort : null,
         tier: typeof restored.tier === "string" ? restored.tier : null,
+        ...(lastCredentials ? { lastCredentials } : {}),
         discarding: restored.discarding === true,
       };
     } catch {
@@ -269,55 +307,13 @@ function restoreContext(saved: string | null): OmpContext {
 export const OMP_RULES_DIGEST_META = "omp_channel_rules_digest";
 /** 正在补录的 omp 渠道规则摘要；补录跨多轮进行，完成后删除。 */
 export const OMP_RULES_PENDING_META = "omp_channel_rules_pending_digest";
-/**
- * 仅用于从无规则摘要的旧版首次升级迁移：记录旧版已读完的文件偏移与末尾指纹，
- * 使旧版已处理过但未写事件去重键的历史 429 只补记去重键而不重复触发实时刷新。
- * 首次补录完成后即删除，此后所有规则变更与重写均纯按事件身份幂等去重。
- */
-export const OMP_H0_MIGRATION_OFFSETS_META = "omp_h0_migration_offsets";
 
-type MigrationOffsets = Map<
-  string,
-  { inode: string; offset: number; tail: string }
->;
-
-function readMigrationOffsets(state: CollectorState): MigrationOffsets {
-  const offsets: MigrationOffsets = new Map();
-  const rawText = state.getMeta(OMP_H0_MIGRATION_OFFSETS_META);
-  if (!rawText) return offsets;
-  try {
-    const raw = JSON.parse(rawText) as unknown;
-    if (raw && typeof raw === "object" && !Array.isArray(raw))
-      for (const [path, value] of Object.entries(raw)) {
-        const entry = value as {
-          inode?: unknown;
-          offset?: unknown;
-          tail?: unknown;
-        } | null;
-        if (
-          typeof entry?.inode === "string" &&
-          typeof entry.offset === "number" &&
-          Number.isFinite(entry.offset) &&
-          entry.offset >= 0 &&
-          typeof entry.tail === "string"
-        )
-          offsets.set(path, {
-            inode: entry.inode,
-            offset: entry.offset,
-            tail: entry.tail,
-          });
-      }
-  } catch {
-    // 迁移记录损坏时按无边界处理，最多多触发一次受冷却限制的实时刷新。
-  }
-  return offsets;
-}
-
-/** 生效的 omp 渠道规则摘要：规则变化后需要从头重读，把此前因无路由跳过的请求补录进来。 */
+/** 生效的 omp 渠道规则摘要：规则或内置解析版本变化后从头重读，把此前跳过的请求幂等补录进来。 */
 export function ompRulesDigest(rules: readonly ChannelAccountRule[]) {
   return hash(
-    JSON.stringify(
-      rules
+    JSON.stringify([
+      "v2",
+      ...rules
         .filter((rule) => rule.source === "omp")
         .map((rule) => [
           rule.channel,
@@ -327,7 +323,7 @@ export function ompRulesDigest(rules: readonly ChannelAccountRule[]) {
           rule.kind,
           rule.plan,
         ]),
-    ),
+    ]),
   );
 }
 
@@ -342,22 +338,6 @@ function beginRulesBackfill(state: CollectorState, digest: string): string {
   if (pending === digest) return pending;
   if (pending === "" && digest === completed) return "";
   state.write(() => {
-    if (completed === "" && pending === "") {
-      const existing = state.listOmpFiles();
-      if (existing.length > 0) {
-        const migration: Record<
-          string,
-          { inode: string; offset: number; tail: string }
-        > = Object.create(null);
-        for (const file of existing)
-          migration[file.path] = {
-            inode: file.inode,
-            offset: file.offset,
-            tail: file.tail,
-          };
-        state.setMeta(OMP_H0_MIGRATION_OFFSETS_META, JSON.stringify(migration));
-      }
-    }
     state.clearOmpFiles();
     state.setMeta("omp_deferred", "");
     state.setMeta(OMP_RULES_PENDING_META, digest);
@@ -368,10 +348,10 @@ function beginRulesBackfill(state: CollectorState, digest: string): string {
 /**
  * 读取一轮 omp 会话记录。
  *
- * 只取已完成的助手消息作为一次请求，以及设置思考档位与服务档位的行；消息正文、标题和
- * 工作目录不读取也不保存。omp 的 opencode-go 请求按通道规则归账，google-antigravity
- * 请求归入它所用的 Google 账号，其余通道没有规则时跳过计数。每个文件的用量、
- * 账户资料与读取进度在同一事务提交，读取中断整体回滚后从原进度重读。
+ * 取已完成的助手消息与 `model_usage` 后台副请求作为一次请求，以及设置思考档位与服务档位的行；
+ * 消息正文、标题和工作目录不读取也不保存。omp 的 `google-ai-ultra` 请求按登录账号归入独立账户
+ * `omp-google-ultra-<label>`，`opencode-go`、`commandcode` 等按通道规则归账，其余通道没有规则时
+ * 跳过计数。每个文件的用量、账户资料与读取进度在同一事务提交，读取中断整体回滚后从原进度重读。
  */
 export async function readOmp(
   state: CollectorState,
@@ -384,7 +364,6 @@ export async function readOmp(
   // 已入账的请求靠用量键去重，从头重读不会重复上报；已由自定义规则归账的请求键不变，归属也不变。
   const digest = ompRulesDigest(rules);
   const currentPending = beginRulesBackfill(state, digest);
-  const migrationOffsets = readMigrationOffsets(state);
   const startMs = Date.parse(sources.start);
   const startIso = new Date(startMs).toISOString();
   const paths: { path: string; modified: number }[] = [];
@@ -402,28 +381,21 @@ export async function readOmp(
   paths.sort((a, b) => b.modified - a.modified || a.path.localeCompare(b.path));
   state.forgetMissingOmpFiles(new Set(paths.map((row) => row.path)));
 
-  // Antigravity 请求按 credentialId 归到登录的 Google 账号；没有编号或账号库里查不到时，
-  // 归入与 readAgy 相同的活跃账号。
-  const credentialLabels = readOmpAgyLabels(sources.credentialsDb);
-  const activeLabel = resolveAgyActiveAccount(
-    sources.statuslineDir,
-    state,
-  ).label;
-  const plans = readPlanMap(state);
+  // Google AI Ultra 请求按 credentialId 归入各自独立的 omp-google-ultra-<label> 账户。
+  const googleUltraLabels = readOmpGoogleUltraLabels(sources.credentialsDb);
+  const soleGoogleUltraLabel =
+    googleUltraLabels.size === 1 ? [...googleUltraLabels.values()][0]! : null;
 
   interface FileSinks {
     accounts: Map<string, IngestAccount>;
-    /** 文件里有 Antigravity 请求却没有活跃账号时不能推进进度，否则这些请求永远补不上。 */
-    missingAccount: boolean;
   }
 
-  const handleLine = (
-    line: string,
-    context: OmpContext,
-    sinks: FileSinks,
-    inH0MigrationRange: boolean,
-  ) => {
-    if (!/"(?:assistant|thinking_level_change|service_tier_change)"/.test(line))
+  const handleLine = (line: string, context: OmpContext, sinks: FileSinks) => {
+    if (
+      !/"(?:assistant|model_usage|thinking_level_change|service_tier_change)"/.test(
+        line,
+      )
+    )
       return;
     let raw: unknown;
     try {
@@ -452,64 +424,56 @@ export async function readOmp(
       context.tier = serviceTiers.includes(tier) ? tier : null;
       return;
     }
-    const message = object(entry?.message);
-    if (entry?.type !== "message" || message?.role !== "assistant") return;
-    // 每条 429 按事件身份（整行哈希）只计一次：规则补录或重读遇到已计过的事件不再触发实时读取；
-    // 旧版首次升级迁移范围内的历史 429 只补记去重键，不重复触发刷新。
-    // 登记与读取进度在同一文件事务内提交，中途失败一起回滚。
+    const isSideUsage = entry?.type === "model_usage";
+    const message = isSideUsage ? null : object(entry?.message);
     if (
-      message.provider === agyProvider &&
-      message.errorStatus === 429 &&
-      state.recordOmpAgyExhausted(`omp-agy-429-${hash(line)}`) &&
-      !inH0MigrationRange
+      !isSideUsage &&
+      (entry?.type !== "message" || message?.role !== "assistant")
     )
-      report.agyExhausted++;
+      return;
     let parsed: ReturnType<typeof ompMessage>;
     try {
-      parsed = ompMessage(entry, context);
+      parsed = ompMessage(entry!, context);
     } catch {
       report.invalid++;
       return;
     }
     if (!parsed) return;
-    report.read++;
     const {
       usage,
       provider,
       rawModel,
       durationMs: totalDurationMs,
       firstTokenMs,
+      credentialId,
     } = parsed;
+    if (credentialId !== null) {
+      context.lastCredentials ??= {};
+      context.lastCredentials[provider] = credentialId;
+    }
+    report.read++;
     if (usage.occurredAt < startIso) {
       report.beforeStart++;
       return;
     }
 
+    const effectiveCredentialId = isSideUsage
+      ? (credentialId ?? context.lastCredentials?.[provider] ?? null)
+      : credentialId;
     const routed = routeChannel("omp", provider, rules);
-    const toAgy = !routed && provider === agyProvider;
+    const toGoogleUltra = !routed && provider === googleUltraProvider;
     let account: IngestAccount | null = routed ? ingestAccount(routed) : null;
     let model = rawModel;
-    let effort = context.effort;
+    let effort = isSideUsage ? null : context.effort;
     const metadata: IngestUsage["metadata"] = { origin: "omp_local" };
     if (totalDurationMs !== null) metadata.duration_ms = totalDurationMs;
     if (firstTokenMs !== null) metadata.first_token_ms = firstTokenMs;
-    if (toAgy) {
-      const credential = message.credentialId;
+    if (toGoogleUltra) {
       const label =
-        (typeof credential === "number"
-          ? credentialLabels.get(credential)
-          : undefined) ?? activeLabel;
-      if (!label) {
-        const key = `${agyProvider} (缺失账户)`;
-        report.skipped[key] = (report.skipped[key] ?? 0) + 1;
-        report.agyMissingAccount++;
-        sinks.missingAccount = true;
-        return;
-      }
-      const profile = agyAccountsForLabel(label, plans[label] ?? null);
-      account = profile.account;
-      for (const legacy of profile.legacy)
-        sinks.accounts.set(legacy.externalId, legacy);
+        (effectiveCredentialId !== null
+          ? googleUltraLabels.get(effectiveCredentialId)
+          : undefined) ?? soleGoogleUltraLabel;
+      account = ompGoogleUltraAccount(label);
       const normalized = normalizeAgyModel({ responseModel: rawModel });
       if (normalized) {
         model = normalized.model;
@@ -533,7 +497,6 @@ export async function readOmp(
       })
     ) {
       report.recorded++;
-      if (toAgy) report.agyRecorded++;
     }
   };
 
@@ -579,16 +542,8 @@ export async function readOmp(
           ? saved
           : null;
       let offset = resume ? resume.offset : 0;
-      const migrationPrior = migrationOffsets.get(path);
-      const migrationOffset =
-        migrationPrior &&
-        migrationPrior.inode === inode &&
-        migrationPrior.offset <= length &&
-        migrationPrior.tail === tailFingerprint(fd, migrationPrior.offset)
-          ? migrationPrior.offset
-          : 0;
       const context = restoreContext(resume ? resume.context : null);
-      const sinks: FileSinks = { accounts: new Map(), missingAccount: false };
+      const sinks: FileSinks = { accounts: new Map() };
       let fragment = Buffer.alloc(0);
       let discarding = context.discarding ?? false;
       const block = Buffer.alloc(chunkBytes);
@@ -616,12 +571,7 @@ export async function readOmp(
                 fragment,
                 block.subarray(start, newline),
               ]).toString("utf8");
-              handleLine(
-                line,
-                context,
-                sinks,
-                chunkStart + newline + 1 <= migrationOffset,
-              );
+              handleLine(line, context, sinks);
             }
             fragment = Buffer.alloc(0);
             discarding = false;
@@ -642,16 +592,15 @@ export async function readOmp(
         context.discarding = discarding;
         for (const account of sinks.accounts.values())
           state.upsertAccount(account);
-        if (!sinks.missingAccount)
-          state.saveOmpFile({
-            path,
-            offset: consumed,
-            inode,
-            tail: tailFingerprint(fd, consumed),
-            context: JSON.stringify(context),
-            size: stats.size,
-            modified: stats.mtimeMs,
-          });
+        state.saveOmpFile({
+          path,
+          offset: consumed,
+          inode,
+          tail: tailFingerprint(fd, consumed),
+          context: JSON.stringify(context),
+          size: stats.size,
+          modified: stats.mtimeMs,
+        });
       });
       return true;
     } finally {
@@ -680,12 +629,11 @@ export async function readOmp(
   }
   if (nextDeferred !== deferredPath)
     state.setMeta("omp_deferred", nextDeferred ?? "");
-  // 整轮读完且没有顺延，补录才算完成；若存在旧版迁移边界一并清除。
+  // 整轮读完且没有顺延，补录才算完成。
   if (!report.deferred && currentPending !== "" && currentPending === digest)
     state.write(() => {
       state.setMeta(OMP_RULES_DIGEST_META, digest);
       state.deleteMeta(OMP_RULES_PENDING_META);
-      state.deleteMeta(OMP_H0_MIGRATION_OFFSETS_META);
     });
 
   return report;

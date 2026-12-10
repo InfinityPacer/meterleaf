@@ -1549,7 +1549,6 @@ describe("命令行网络边界", () => {
     const report = await readOmp(state, {
       sessionsDir,
       credentialsDb: join(root, "missing.db"),
-      statuslineDir: join(root, "statusline"),
       start: SOURCE_START,
       channelAccounts: effective,
     });

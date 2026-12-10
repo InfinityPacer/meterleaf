@@ -203,10 +203,7 @@ test("omp collector captures duration_ms and first_token_ms and drops inconsiste
   const state = new CollectorState(join(root, "state.sqlite"));
   try {
     const sessionsDir = join(root, "sessions");
-    const statusDir = join(root, "statusline");
     mkdirSync(sessionsDir, { recursive: true });
-    mkdirSync(statusDir, { recursive: true });
-    writeFileSync(join(statusDir, "current-account"), "alice\n");
     writeFileSync(
       join(sessionsDir, "s1.jsonl"),
       JSON.stringify({
@@ -214,7 +211,7 @@ test("omp collector captures duration_ms and first_token_ms and drops inconsiste
         id: "m-1",
         message: {
           role: "assistant",
-          provider: "google-antigravity",
+          provider: "google-ai-ultra",
           model: "gemini-4-neon",
           completedAt: Date.parse("2026-11-20T10:00:10.000Z"),
           duration: 12345.6,
@@ -227,7 +224,6 @@ test("omp collector captures duration_ms and first_token_ms and drops inconsiste
     const report = await readOmp(state, {
       sessionsDir,
       credentialsDb: join(root, "missing.db"),
-      statuslineDir: statusDir,
       start: "2026-11-01T00:00:00.000Z",
       channelAccounts: [],
     });

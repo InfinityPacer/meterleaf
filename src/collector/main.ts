@@ -4,13 +4,11 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  agyAllowedQuotaLabels,
   agyInstanceAccounts,
   hasPendingAgyRefresh,
   inspectExplicitAgyOutOfScope,
   isAgyExplicitScope,
   maybeRefreshAgyQuota,
-  maybeRefreshOmpAgyQuota,
   readAgy,
   type AgyReaderReport,
   type AgyReaderSources,
@@ -75,7 +73,7 @@ import {
 import { acquireLock } from "./lock";
 import type { OpenCodeReaderSources } from "./opencode";
 import { readOpenCode } from "./opencode";
-import { readOmp, type OmpReaderReport, type OmpReaderSources } from "./omp";
+import { readOmp, type OmpReaderSources } from "./omp";
 import { startOtelRelay, type OtelRelay } from "./otel-relay";
 import { resolvePaths, type CollectorPaths } from "./paths";
 import { COLLECTOR_VERSION, pushOutbox } from "./push";
@@ -161,8 +159,9 @@ const help = `Meterleaf Collector ${COLLECTOR_VERSION}
   - 只在登录凭据（macOS 钥匙串或 .credentials.json）被改写或登录账户变化时读取，
     只取订阅类型和速率档位。OAuth 令牌不解析、不保存、不上传，不调用任何
     Anthropic 接口。
-  - 只上传计量数字、模型、时间、套餐和账户 UUID 派生信息；不上传对话内容、工具输出、
-    文件路径、工作目录、Git 分支、邮箱、显示名或组织名。
+  - 只上传计量数字、模型、时间、套餐、账户 UUID 与会话 ID（开启 OTEL 转发时另有请求 ID
+    与组织 UUID）；不上传对话内容、工具输出、文件路径、工作目录、Git 分支、邮箱、
+    显示名或组织名。
 
 对 Codex、OpenCode、Antigravity 与 omp 的保证:
   - 只以只读方式打开 ~/.codex（或 CODEX_HOME）下的会话记录、OpenCode 本地数据库
@@ -171,12 +170,13 @@ const help = `Meterleaf Collector ${COLLECTOR_VERSION}
     ~/.omp/agent/sessions 与账号库 ~/.omp/agent/agent.db。不修改这些原文件。
   - Antigravity 后台额度刷新默认关闭，采集器只读取本地会话库与状态栏额度缓存。
     在 config.json 设 "agy": { "quotaRefresh": true } 后，sync 才会在发现新的
-    Antigravity 用量（或 omp 出现 429）时按需运行本机 agy usage --json 或 omp usage --json
-    刷新 ~/.cache/agy-statusline（单账号按 50–75 分钟随机冷却、单轮最多刷 1 个账号、
+    Antigravity 用量时按需运行本机 agy usage --json 刷新 ~/.cache/agy-statusline
+    （单账号按 50–75 分钟随机冷却、单轮最多刷 1 个账号、
     交互式 CLI 活跃时自动跳过，不探测闲置账号的缺失缓存或过期窗口，也不顺带运行 agy acp）。
     除下文的 Command Code 额度外，采集器本身不调用任何上游接口，scan 绝不触发。
-  - 只上传计量数字、模型、推理档位、时间与套餐；会话标识、消息内容、路径与
-    凭据不读取、不上传。
+  - 只上传计量数字、模型、推理档位、时间、套餐和账户标识（Google 账号用邮箱前缀）。
+    识别账号时会读取 Antigravity 令牌文件或日志、omp 账号库里的邮箱，会话记录按行解析时
+    正文也会进入内存，但令牌、完整邮箱、消息内容、会话标识与路径都不上传。
   - 新来源只上传发生时间不早于 ${SOURCE_START.slice(0, 10)} 的记录，更早的历史在读取时丢弃。
   - 以上保证只针对采集器本身。用 tasks add 登记的额外任务由登记者负责，
     采集器只按时运行它们，不检查它们读写什么。
@@ -1034,7 +1034,7 @@ export function opencodeReaderConfig(
   };
 }
 
-/** 状态栏额度缓存目录；Antigravity 来源与 omp 的 Antigravity 请求共用它确定活跃账号。 */
+/** Antigravity 状态栏额度缓存目录。 */
 function agyStatuslineDir(config: CollectorConfig | null): string {
   const home = process.env.HOME || homedir();
   const cacheHome = process.env.XDG_CACHE_HOME || join(home, ".cache");
@@ -1054,7 +1054,6 @@ export function ompReaderConfig(
   return {
     sessionsDir,
     credentialsDb: join(dirname(sessionsDir), "agent.db"),
-    statuslineDir: agyStatuslineDir(config),
     start: SOURCE_START,
     channelAccounts: effectiveChannelAccounts(config),
   };
@@ -1106,68 +1105,23 @@ export async function readNewSources(
   const agy = agyReaderConfig(config);
   const omp = ompReaderConfig(config);
   let agyReport = agy ? readAgy(state, agy) : null;
-  let ompReport = omp ? await readOmp(state, omp) : null;
+  const ompReport = omp ? await readOmp(state, omp) : null;
   if (options.allowQuotaRefresh && agy?.quotaRefresh) {
-    const agyExplicit = isAgyExplicitScope(agy);
-    const ompMissing = (ompReport?.agyMissingAccount ?? 0) > 0;
-    const exhausted = (ompReport?.agyExhausted ?? 0) > 0;
-    // omp 一次读回它登录的所有 Google 账号，omp 的用量只靠它刷新。agy 仅在自身产生新用量
-    // （或顺延待刷队列非空，以及默认模式下 omp 请求找不到账号补记 current-account）时单账号刷新，
+    // agy 仅在自身产生新用量、存在待归账用量或顺延待刷队列非空时单账号刷新，
     // 不探测闲置账号的缺失缓存或过期窗口，也不顺带跑 agy acp 套餐探测。
     const agyMissing = (agyReport?.skipped["(缺失账户)"] ?? 0) > 0;
     const hasPendingAgy = hasPendingAgyRefresh(state);
-    if (ompMissing && !agyExplicit) {
-      let dirty: (string | null)[] = [];
-      try {
-        const parsed = JSON.parse(
-          state.getMeta("agy_dirty_profiles") ?? "[]",
-        ) as unknown;
-        if (Array.isArray(parsed)) {
-          dirty = parsed.filter(
-            (item): item is string | null =>
-              item === null || typeof item === "string",
-          );
-        }
-      } catch {
-        // 忽略损坏的元信息。
-      }
-      if (!dirty.includes(null)) {
-        state.setMeta("agy_dirty_profiles", JSON.stringify([null, ...dirty]));
-      }
-    }
     const agyRefresh =
-      (agyReport?.recorded ?? 0) > 0 ||
-      agyMissing ||
-      hasPendingAgy ||
-      (ompMissing && !agyExplicit)
+      (agyReport?.recorded ?? 0) > 0 || agyMissing || hasPendingAgy
         ? await maybeRefreshAgyQuota(state, agy)
         : null;
-    // 在 agy 探测完成后再重算显式许可标签，确保同轮新写出 current-account-<key> 的账号立即参与 omp 刷新。
-    const allowedLabels = agyExplicit ? agyAllowedQuotaLabels(agy) : null;
-    const ompRefresh =
-      omp &&
-      ((ompReport?.agyRecorded ?? 0) > 0 || ompMissing || exhausted) &&
-      (!allowedLabels || allowedLabels.size > 0)
-        ? await maybeRefreshOmpAgyQuota(
-            state,
-            omp,
-            { exhausted },
-            new Date(),
-            allowedLabels ? { allowedLabels } : {},
-          )
-        : null;
-    if (agyRefresh?.refreshed || ompRefresh?.refreshed) {
+    if (agyRefresh?.refreshed) {
       const again = readAgy(state, agy);
-      const ompAgain = omp ? await readOmp(state, omp) : null;
       agyReport = settleAgy(agyReport!, again);
-      if (ompReport && ompAgain) ompReport = settleOmp(ompReport, ompAgain);
     }
-    if (agyReport && (agyRefresh || ompRefresh)) {
-      agyReport.quotaRefreshed = Boolean(
-        agyRefresh?.refreshed || ompRefresh?.refreshed,
-      );
-      agyReport.quotaRefreshError =
-        agyRefresh?.error ?? ompRefresh?.error ?? null;
+    if (agyReport && agyRefresh) {
+      agyReport.quotaRefreshed = Boolean(agyRefresh.refreshed);
+      agyReport.quotaRefreshError = agyRefresh.error ?? null;
     }
   }
   return [codexReport, opencodeReport, agyReport, ompReport].filter(
@@ -1185,17 +1139,6 @@ function settleAgy(first: AgyReaderReport, again: AgyReaderReport) {
     activeAccount: again.activeAccount,
     missingQuotaProfiles: again.missingQuotaProfiles,
     skippedOutOfScopeShared: again.skippedOutOfScopeShared,
-  };
-}
-
-function settleOmp(first: OmpReaderReport, again: OmpReaderReport) {
-  return {
-    ...first,
-    recorded: first.recorded + again.recorded,
-    agyRecorded: first.agyRecorded + again.agyRecorded,
-    skipped: again.skipped,
-    agyMissingAccount: again.agyMissingAccount,
-    agyExhausted: first.agyExhausted + again.agyExhausted,
   };
 }
 
@@ -2532,8 +2475,6 @@ function runStatus(paths: CollectorPaths, json = false) {
     }
     const lastSources = state.getMeta("last_sources");
     if (lastSources) console.log(`上轮来源: ${lastSources}`);
-    const formatRefreshStatus = (status: string) =>
-      status.startsWith("error:") ? `失败，${status.slice(6)}` : "成功";
     const agyForRefresh = agyReaderConfig(config);
     if (agyForRefresh?.quotaRefresh) {
       for (const line of formatAgyRefreshLines(state, agyForRefresh)) {
@@ -2555,16 +2496,6 @@ function runStatus(paths: CollectorPaths, json = false) {
               : ""
           }`,
         );
-    }
-    if (agyForRefresh?.quotaRefresh) {
-      const ompRefreshAt = state.getMeta("omp_agy_quota_refresh_at");
-      if (ompRefreshAt) {
-        const refreshStatus =
-          state.getMeta("omp_agy_quota_refresh_status") ?? "";
-        console.log(
-          `omp Antigravity 额度刷新: 最近尝试 ${ompRefreshAt}（${formatRefreshStatus(refreshStatus)}）`,
-        );
-      }
     }
     for (const segment of state.segments()) {
       console.log(

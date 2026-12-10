@@ -19,7 +19,6 @@ import {
   isAgyInstanceActiveInCli,
   maybeRefreshAgyQuota,
   maybeRefreshAgyTiers,
-  maybeRefreshOmpAgyQuota,
   readAgy,
   refreshAgyQuota,
 } from "../src/collector/agy";
@@ -537,43 +536,6 @@ describe("Antigravity 池额度缓存复用与刷新优化", () => {
     );
     expect(r2.attempted).toBe(1);
     expect(r2.updatedLabels).toEqual(["user3"]);
-  });
-
-  test("找不到 omp 可执行文件时按 30 分钟退避，不每 1/5 分钟反复报错", async () => {
-    const root = tempDir();
-    const state = openState();
-    const missingBin = join(root, "no-such-omp");
-    const t0 = new Date("2026-11-26T08:00:00.000Z");
-
-    const r1 = await maybeRefreshOmpAgyQuota(
-      state,
-      { statuslineDir: root },
-      { exhausted: true },
-      t0,
-      { ompBin: missingBin },
-    );
-    expect(r1.error).toBe("找不到 omp 可执行文件");
-
-    // 10 分钟后（即使 exhausted=true）仍在 30 分钟退避期内。
-    const r2 = await maybeRefreshOmpAgyQuota(
-      state,
-      { statuslineDir: root },
-      { exhausted: true },
-      new Date(t0.getTime() + 10 * 60_000),
-      { ompBin: missingBin },
-    );
-    expect(r2.attempted).toBe(false);
-    expect(r2.error).toBeNull();
-
-    // 31 分钟后允许复查。
-    const r3 = await maybeRefreshOmpAgyQuota(
-      state,
-      { statuslineDir: root },
-      { exhausted: true },
-      new Date(t0.getTime() + 31 * 60_000),
-      { ompBin: missingBin },
-    );
-    expect(r3.error).toBe("找不到 omp 可执行文件");
   });
 });
 

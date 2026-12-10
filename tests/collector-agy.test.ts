@@ -26,7 +26,6 @@ import {
   decodeAgyStepMetadata,
   extractAgyTokens,
   maybeRefreshAgyQuota,
-  maybeRefreshOmpAgyQuota,
   normalizeAgyModel,
   readAgy,
   readAgyCurrentAccount,
@@ -1207,7 +1206,7 @@ test("a probe that hangs is killed at the deadline and a missing agy is reported
   }
 });
 
-/** 一个 omp 会话文件，里面有一条新的 Antigravity 请求。 */
+/** 一个 omp 会话文件，里面有一条新的 OpenCode Go 请求。 */
 function ompSession(dir: string, id: string) {
   const sessionsDir = join(dir, "omp");
   mkdirSync(join(sessionsDir, "-work"), { recursive: true });
@@ -1218,8 +1217,8 @@ function ompSession(dir: string, id: string) {
     timestamp: "2026-10-30T10:00:00.000Z",
     message: {
       role: "assistant",
-      provider: "google-antigravity",
-      model: "gemini-4-argon",
+      provider: "opencode-go",
+      model: "glm-5.3-flash",
       usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 },
     },
   };
@@ -1281,21 +1280,13 @@ test("sync skips agy and omp quota refresh by default unless agy.quotaRefresh is
     db.close();
 
     const agy = fakeAgy(w.dir, { output: usageJson({ "gemini-5h": 0.9 }) });
-    const omp = fakeOmp(
-      w.dir,
-      JSON.stringify({
-        reports: [ompReport("alice@example.com", { "gemini-5h": 0.5 })],
-      }),
-    );
     process.env.AGY_BIN = agy.script;
-    process.env.OMP_BIN = omp.script;
 
     const config = syncConfig(w, ompSession(w.dir, "m1"), false);
     const reports = await readNewSources(state, config, {
       allowQuotaRefresh: true,
     });
     expect(agy.calls()).toBe(0);
-    expect(omp.calls()).toEqual([]);
     const agyReport = reports.find((item) => item.source === "agy") as
       AgyReaderReport | undefined;
     expect(agyReport).toMatchObject({
@@ -1307,328 +1298,6 @@ test("sync skips agy and omp quota refresh by default unless agy.quotaRefresh is
     expect(state.sourcePendingCounts().omp).toBe(1);
   } finally {
     delete process.env.AGY_BIN;
-    delete process.env.OMP_BIN;
-    state.close();
-    rmSync(w.dir, { recursive: true, force: true });
-  }
-});
-
-test("sync refreshes quota through omp when omp brings new Antigravity usage, uploads both together, and scan never does", async () => {
-  const w = refreshWorkspace();
-  const state = new CollectorState(":memory:");
-  try {
-    writeFileSync(w.quota, staleQuota + "\n");
-    writeFileSync(join(w.statuslineDir, "current-account"), "alice\n");
-    utimesSync(w.quota, longAgo, longAgo);
-    const agy = fakeAgy(w.dir, { output: usageJson({ "gemini-5h": 0.9 }) });
-    const omp = fakeOmp(
-      w.dir,
-      JSON.stringify({
-        reports: [ompReport("alice@example.com", { "gemini-5h": 0.5 })],
-      }),
-    );
-    process.env.AGY_BIN = agy.script;
-    process.env.OMP_BIN = omp.script;
-    const config = syncConfig(w, ompSession(w.dir, "m1"));
-
-    // scan 只读：有新用量也不运行 agy 或 omp。
-    const scanState = new CollectorState(":memory:");
-    try {
-      await readNewSources(scanState, config, { allowQuotaRefresh: false });
-      expect(agy.calls()).toBe(0);
-      expect(omp.calls()).toEqual([]);
-    } finally {
-      scanState.close();
-    }
-
-    const reports = await readNewSources(state, config, {
-      allowQuotaRefresh: true,
-    });
-    // omp 的用量只经 omp 刷新，agy 留给它自己的会话。
-    expect(omp.calls()).toEqual(["--json"]);
-    expect(agy.calls()).toBe(0);
-    const agyReport = reports.find((item) => item.source === "agy") as
-      AgyReaderReport | undefined;
-    expect(agyReport).toMatchObject({
-      quotaRefreshed: true,
-      quotaRefreshError: null,
-    });
-    // 刷出的新额度和这批 omp 用量在同一轮进入待发送队列。
-    expect(state.sourcePendingCounts().omp).toBe(1);
-    const quotas = state
-      .pending<IngestQuota>("quota", 100)
-      .map((item) => item.payload);
-    expect(quotas.filter((q) => q.window === "five-hour").at(-1)?.percent).toBe(
-      50,
-    );
-    expect(readFileSync(w.quota, "utf8")).toContain("plan\tGoogle AI Ultra\t-");
-
-    // 之后又有新用量，但距上次尝试不足 5 分钟，不再运行 omp。
-    ompSession(w.dir, "m2");
-    await readNewSources(state, config, { allowQuotaRefresh: true });
-    expect(omp.calls()).toEqual(["--json"]);
-    expect(state.sourcePendingCounts().omp).toBe(2);
-  } finally {
-    delete process.env.AGY_BIN;
-    delete process.env.OMP_BIN;
-    state.close();
-    rmSync(w.dir, { recursive: true, force: true });
-  }
-});
-
-test("sync does not run omp or agy when nothing new from Antigravity arrived", async () => {
-  const w = refreshWorkspace();
-  const state = new CollectorState(":memory:");
-  try {
-    writeFileSync(w.quota, staleQuota + "\n");
-    writeFileSync(join(w.statuslineDir, "current-account"), "alice\n");
-    utimesSync(w.quota, longAgo, longAgo);
-    const agy = fakeAgy(w.dir, { output: usageJson({ "gemini-5h": 0.5 }) });
-    const omp = fakeOmp(
-      w.dir,
-      JSON.stringify({
-        reports: [ompReport("alice@example.com", { "gemini-5h": 0.5 })],
-      }),
-    );
-    process.env.AGY_BIN = agy.script;
-    process.env.OMP_BIN = omp.script;
-    const config = syncConfig(w, ompSession(w.dir, "m1"));
-    // 第一轮把用量读完并刷新，第二轮没有新请求，即使节流时间已过也不运行。
-    await readNewSources(state, config, { allowQuotaRefresh: true });
-    expect(omp.calls()).toEqual(["--json"]);
-    state.setMeta(
-      "omp_agy_quota_refresh_at",
-      new Date(Date.now() - 10 * 60_000).toISOString(),
-    );
-    await readNewSources(state, config, { allowQuotaRefresh: true });
-    expect(omp.calls()).toEqual(["--json"]);
-    expect(agy.calls()).toBe(0);
-  } finally {
-    delete process.env.AGY_BIN;
-    delete process.env.OMP_BIN;
-    state.close();
-    rmSync(w.dir, { recursive: true, force: true });
-  }
-});
-
-test("a first-time omp Antigravity request is held until the refresh reveals the account, then recorded in the same round", async () => {
-  const w = refreshWorkspace();
-  const state = new CollectorState(":memory:");
-  try {
-    const agy = fakeAgy(w.dir, {
-      output: usageJson({ "gemini-5h": 0.5, "3p-5h": 0.9 }),
-      loggedInAs: "Bob@example.com",
-    });
-    // omp 账号库不可用时只能靠 agy 补上 current-account。
-    const fakeOmpBin = fakeOmp(w.dir, JSON.stringify({ reports: [] }));
-    process.env.AGY_BIN = agy.script;
-    process.env.OMP_BIN = fakeOmpBin.script;
-    const config = syncConfig(w, ompSession(w.dir, "m1"));
-    const reports = await readNewSources(state, config, {
-      allowQuotaRefresh: true,
-    });
-    expect(agy.calls()).toBe(1);
-    expect(readFileSync(join(w.statuslineDir, "current-account"), "utf8")).toBe(
-      "bob\n",
-    );
-    expect(readFileSync(join(w.statuslineDir, "quota-bob.tsv"), "utf8")).toBe(
-      "gemini_5h\t50\t4102444800\n3p_5h\t10\t4102444800\n",
-    );
-    const omp = reports.find((item) => item.source === "omp")!;
-    expect(omp).toMatchObject({ read: 1, recorded: 1, skipped: {} });
-    expect(
-      state.pending<IngestUsage>("usage", 10)[0]?.payload.accountExternalId,
-    ).toBe("agy-bob");
-    expect(
-      state
-        .pending<IngestQuota>("quota", 10)
-        .map((item) => item.payload.window),
-    ).toEqual(["five-hour", "five-hour-3p"]);
-  } finally {
-    delete process.env.AGY_BIN;
-    delete process.env.OMP_BIN;
-    state.close();
-    rmSync(w.dir, { recursive: true, force: true });
-  }
-});
-
-/** 仿 omp：记录每次调用的子命令，usage --json 时输出给定的报告。 */
-function fakeOmp(dir: string, output: string) {
-  const marker = join(dir, "omp-calls");
-  const script = join(dir, "fake-omp");
-  const outputFile = join(dir, "omp-output.json");
-  writeFileSync(outputFile, output);
-  writeFileSync(
-    script,
-    `#!/bin/sh
-echo "$2" >> '${marker}'
-[ "$2" = "--json" ] && cat '${outputFile}'
-exit 0
-`,
-    { mode: 0o755 },
-  );
-  return {
-    script,
-    calls: () => {
-      try {
-        return readFileSync(marker, "utf8").trim().split("\n");
-      } catch {
-        return [];
-      }
-    },
-  };
-}
-
-function ompReport(email: string, used: Record<string, number>) {
-  return {
-    provider: "google-antigravity",
-    fetchedAt: 1793702034369,
-    metadata: { email, projectId: "p" },
-    limits: Object.entries(used).flatMap(([bucket, fraction]) =>
-      // 第三方池在 omp 里按 anthropic 与 openai 各列一次，数值相同。
-      (bucket.startsWith("3p") ? ["anthropic", "openai"] : ["google"]).map(
-        (family) => ({
-          id: `google-antigravity:${family}:default:${bucket}`,
-          window: { resetsAt: 4102444800000 },
-          amount: { remainingFraction: 1 - fraction },
-        }),
-      ),
-    ),
-  };
-}
-
-test("maybeRefreshOmpAgyQuota writes every Google account omp holds and reads live after a 429", async () => {
-  const w = refreshWorkspace();
-  const state = new CollectorState(":memory:");
-  try {
-    writeFileSync(w.quota, staleQuota + "\n");
-    const omp = fakeOmp(
-      w.dir,
-      JSON.stringify({
-        generatedAt: 1793702335550,
-        reports: [
-          ompReport("Alice@example.com", {
-            "gemini-5h": 0.115,
-            "gemini-weekly": 1,
-            "3p-weekly": 0.0116,
-          }),
-          ompReport("bob@example.com", {
-            "gemini-5h": 0.02,
-            // 剩余不足 1% 时上游已拒绝请求，按用满计；剩余 1.2% 仍按四舍五入显示 99%。
-            "gemini-weekly": 0.9919,
-            "3p-5h": 0.988,
-          }),
-          { provider: "anthropic", metadata: { email: "c@example.com" } },
-        ],
-      }),
-    );
-    process.env.TMPDIR = w.scratch;
-    const now = new Date("2026-10-31T12:00:00.000Z");
-    const result = await maybeRefreshOmpAgyQuota(
-      state,
-      w.sources,
-      { exhausted: false },
-      now,
-      { ompBin: omp.script },
-    );
-    expect(result).toMatchObject({
-      attempted: true,
-      refreshed: true,
-      labels: ["alice", "bob"],
-      error: null,
-    });
-    // 平时读 omp 自己的缓存，不让它重新请求。
-    expect(omp.calls()).toEqual(["--json"]);
-    expect(readFileSync(w.quota, "utf8")).toBe(
-      [
-        "gemini_5h\t12\t4102444800",
-        "gemini_weekly\t100\t4102444800",
-        "3p_5h\t10\t1793409600",
-        "3p_weekly\t1\t4102444800",
-        "plan\tGoogle AI Ultra\t-",
-      ].join("\n") + "\n",
-    );
-    expect(readFileSync(join(w.statuslineDir, "quota-bob.tsv"), "utf8")).toBe(
-      "gemini_5h\t2\t4102444800\ngemini_weekly\t100\t4102444800\n3p_5h\t99\t4102444800\n",
-    );
-    // omp 刷新不改 agy 的 current-account。
-    expect(readdirSync(w.statuslineDir).sort()).toEqual([
-      "quota-alice.tsv",
-      "quota-bob.tsv",
-    ]);
-    expect(readdirSync(w.scratch)).toEqual([]);
-
-    // 普通用量 5 分钟内不再调用；额度用完的 429 一分钟后就丢弃缓存读实时值。
-    const soon = new Date(now.getTime() + 60_000);
-    expect(
-      (
-        await maybeRefreshOmpAgyQuota(
-          state,
-          w.sources,
-          { exhausted: false },
-          soon,
-          {
-            ompBin: omp.script,
-          },
-        )
-      ).attempted,
-    ).toBe(false);
-    const halfMinute = new Date(now.getTime() + 30_000);
-    expect(
-      (
-        await maybeRefreshOmpAgyQuota(
-          state,
-          w.sources,
-          { exhausted: true },
-          halfMinute,
-          { ompBin: omp.script },
-        )
-      ).attempted,
-    ).toBe(false);
-    expect(
-      (
-        await maybeRefreshOmpAgyQuota(
-          state,
-          w.sources,
-          { exhausted: true },
-          soon,
-          {
-            ompBin: omp.script,
-          },
-        )
-      ).refreshed,
-    ).toBe(true);
-    expect(omp.calls()).toEqual(["--json", "invalidate", "--json"]);
-  } finally {
-    delete process.env.TMPDIR;
-    state.close();
-    rmSync(w.dir, { recursive: true, force: true });
-  }
-});
-
-test("maybeRefreshOmpAgyQuota reports an unusable omp answer and leaves the caches alone", async () => {
-  const w = refreshWorkspace();
-  const state = new CollectorState(":memory:");
-  try {
-    writeFileSync(w.quota, staleQuota + "\n");
-    const omp = fakeOmp(w.dir, JSON.stringify({ reports: [] }));
-    const errors = spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const result = await maybeRefreshOmpAgyQuota(
-        state,
-        w.sources,
-        { exhausted: true },
-        new Date("2026-10-31T12:00:00.000Z"),
-        { ompBin: omp.script },
-      );
-      expect(result).toMatchObject({ refreshed: false });
-      expect(result.error).toContain("没有可用的 Antigravity 额度");
-      expect(errors).toHaveBeenCalledTimes(1);
-    } finally {
-      errors.mockRestore();
-    }
-    expect(readFileSync(w.quota, "utf8")).toBe(staleQuota + "\n");
-  } finally {
     state.close();
     rmSync(w.dir, { recursive: true, force: true });
   }
@@ -1794,7 +1463,7 @@ exit 0
   }
 });
 
-test("readAgyQuotaFile, refreshAgyQuota, and maybeRefreshOmpAgyQuota preserve unopened 0/0 windows", async () => {
+test("readAgyQuotaFile and refreshAgyQuota preserve unopened 0/0 windows", async () => {
   const w = refreshWorkspace();
   const state = new CollectorState(":memory:");
   try {
@@ -1881,38 +1550,6 @@ test("readAgyQuotaFile, refreshAgyQuota, and maybeRefreshOmpAgyQuota preserve un
     )!;
     expect(parsedBad.ignoredLines).toBe(1);
     expect(parsedBad.entries.map((e) => e.key)).toEqual(["3p_weekly"]);
-
-    // omp usage --json 返回 remainingFraction === 1 且无 resetsAt 时同样保留为 0\t0
-    const omp = fakeOmp(
-      w.dir,
-      JSON.stringify({
-        reports: [
-          {
-            provider: "google-antigravity",
-            fetchedAt: 1793702034369,
-            metadata: { email: "bob@example.com", projectId: "p" },
-            limits: [
-              {
-                id: "google-antigravity:anthropic:default:3p-weekly",
-                window: { resetsAt: 0 },
-                amount: { remainingFraction: 1 },
-              },
-            ],
-          },
-        ],
-      }),
-    );
-    const ompRes = await maybeRefreshOmpAgyQuota(
-      state,
-      w.sources,
-      { exhausted: false },
-      new Date("2026-10-31T12:00:00.000Z"),
-      { ompBin: omp.script },
-    );
-    expect(ompRes).toMatchObject({ refreshed: true, labels: ["bob"] });
-    expect(readFileSync(join(w.statuslineDir, "quota-bob.tsv"), "utf8")).toBe(
-      "3p_weekly\t0\t0\n",
-    );
   } finally {
     state.close();
     rmSync(w.dir, { recursive: true, force: true });
@@ -3428,8 +3065,8 @@ test("same-basename instances in different parent directories isolate refresh me
   }
 });
 
-test("explicit scope filters out-of-scope quota files in readAgy and enforces allowedLabels in maybeRefreshOmpAgyQuota", async () => {
-  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-omp-scope-"));
+test("explicit scope filters out-of-scope quota files in readAgy", async () => {
+  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-scope-"));
   const state = new CollectorState(join(root, "state.sqlite"));
   try {
     const geminiDir = join(root, ".gemini");
@@ -3472,46 +3109,6 @@ test("explicit scope filters out-of-scope quota files in readAgy and enforces al
     expect(pendingQuotas.map((q) => q.payload.accountExternalId)).toEqual([
       "agy-bob",
     ]);
-
-    // 构造只返回范围外账号（alice）的假 omp 脚本：不得写出新 quota-carol.tsv，也不得虚报成功。
-    const fakeOmp = join(root, "fake-omp.sh");
-    writeFileSync(
-      fakeOmp,
-      [
-        "#!/bin/sh",
-        'printf \'{"reports":[{"provider":"google-antigravity","metadata":{"email":"carol@example.com"},"limits":[{"id":"google-antigravity:google:default:gemini-5h","amount":{"remainingFraction":0.5},"window":{"resetsAt":1796000000000}}]}]}\'',
-        "",
-      ].join("\n"),
-    );
-    chmodSync(fakeOmp, 0o755);
-
-    const ompRes = await maybeRefreshOmpAgyQuota(
-      state,
-      { statuslineDir: statusDir },
-      { exhausted: false },
-      new Date("2026-11-24T10:05:00.000Z"),
-      { ompBin: fakeOmp, allowedLabels: allowed },
-    );
-    expect(ompRes.attempted).toBe(true);
-    expect(ompRes.refreshed).toBe(false);
-    expect(ompRes.labels).toEqual([]);
-    expect(ompRes.error).toContain("不在当前 Antigravity 采集范围内");
-    expect(existsSync(join(statusDir, "quota-carol.tsv"))).toBe(false);
-
-    // allowedLabels 为空集合时直接跳过，不启动 omp 子进程。
-    const skippedRes = await maybeRefreshOmpAgyQuota(
-      state,
-      { statuslineDir: statusDir },
-      { exhausted: false },
-      new Date("2026-11-24T10:15:00.000Z"),
-      { ompBin: fakeOmp, allowedLabels: new Set() },
-    );
-    expect(skippedRes).toEqual({
-      attempted: false,
-      refreshed: false,
-      labels: [],
-      error: null,
-    });
   } finally {
     state.close();
     rmSync(root, { recursive: true, force: true });
@@ -4336,161 +3933,6 @@ test("external parent dir instance keys use disjoint dot namespace and never col
       "2026-11-24T09:00:00.000Z",
     );
   } finally {
-    state.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("readNewSources recomputes allowedLabels after agy probe writes current-account so same-round omp 429 refresh succeeds", async () => {
-  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-r3-same-round-omp-"));
-  const state = new CollectorState(join(root, "state.sqlite"));
-  const prevAgyBin = process.env.AGY_BIN;
-  const prevOmpBin = process.env.OMP_BIN;
-  try {
-    const geminiDir = join(root, ".gemini");
-    const statusDir = join(root, "statusline");
-    const defaultDir = join(geminiDir, "antigravity-cli");
-    const workDir = join(geminiDir, "antigravity-cli-work");
-    const ompSessionsDir = join(root, "omp", "sessions");
-    const ompProjectDir = join(ompSessionsDir, "proj-1");
-
-    mkdirSync(join(defaultDir, "conversations"), { recursive: true });
-    mkdirSync(join(workDir, "conversations"), { recursive: true });
-    mkdirSync(statusDir, { recursive: true });
-    mkdirSync(ompProjectDir, { recursive: true });
-
-    // 初始仅含无邮箱非空令牌且无 current-account-work，初始 agyAllowedQuotaLabels 为空集合。
-    writeFileSync(join(workDir, "antigravity-oauth-token"), "{}");
-
-    // work 实例有一条待归属用量，触发 agyMissing → maybeRefreshAgyQuota。
-    const db = new Database(join(workDir, "conversations", "conv-work.db"));
-    db.exec(
-      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, type TEXT, status TEXT, metadata TEXT);" +
-        "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, execution_id TEXT, data TEXT);",
-    );
-    const tSec = Math.floor(Date.parse("2026-11-24T10:00:00.000Z") / 1000);
-    db.query(
-      "INSERT INTO gen_metadata (idx, execution_id, data) VALUES (1, 'exec-work-1', ?1)",
-    ).run(
-      buildGenMetadataFixture({
-        responseModel: "gemini-4-neon",
-        inputTokens: 1_200,
-        outputTokens: 200,
-        createdAtSeconds: tSec,
-        executionId: "exec-work-1",
-      }),
-    );
-    db.close();
-
-    // omp 会话出现 google-antigravity 429，触发同轮 omp 实时刷新。
-    writeFileSync(
-      join(ompProjectDir, "session-1.jsonl"),
-      JSON.stringify({
-        type: "message",
-        id: "msg-429",
-        timestamp: "2026-11-24T10:01:00.000Z",
-        message: {
-          role: "assistant",
-          provider: "google-antigravity",
-          model: "gemini-4-neon",
-          stopReason: "error",
-          errorStatus: 429,
-          errorMessage: "429 RESOURCE_EXHAUSTED: quota exceeded",
-          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          timestamp: Date.parse("2026-11-24T10:01:00.000Z"),
-        },
-      }) + "\n",
-    );
-
-    const fakeAgy = join(root, "fake-agy.sh");
-    writeFileSync(
-      fakeAgy,
-      [
-        "#!/bin/sh",
-        'log_file=""',
-        'while [ "$#" -gt 0 ]; do',
-        '  case "$1" in',
-        '    --log-file) log_file="$2"; shift 2 ;;',
-        "    *) shift ;;",
-        "  esac",
-        "done",
-        'if [ -n "$log_file" ]; then',
-        '  echo "I1124 10:00:01.000000 1 oauth.go:1] authenticated successfully as freshworker@example.com" > "$log_file"',
-        "fi",
-        'printf \'{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.9,"reset_time":"2026-11-25T15:00:00.000Z"}]}]}}}"\' | sed \'s/"$//\'',
-        "",
-      ].join("\n"),
-    );
-    chmodSync(fakeAgy, 0o755);
-
-    const ompInvokedFile = join(root, "omp-invoked.txt");
-    const fakeOmp = join(root, "fake-omp.sh");
-    writeFileSync(
-      fakeOmp,
-      [
-        "#!/bin/sh",
-        `echo "$@" >> "${ompInvokedFile}"`,
-        'if [ "$2" = "invalidate" ]; then exit 0; fi',
-        'printf \'{"reports":[{"provider":"google-antigravity","metadata":{"email":"freshworker@example.com"},"limits":[{"id":"google-antigravity:google:default:gemini-5h","amount":{"remainingFraction":0.0},"window":{"resetsAt":1796000000000}}]}]}\'',
-        "",
-      ].join("\n"),
-    );
-    chmodSync(fakeOmp, 0o755);
-
-    process.env.AGY_BIN = fakeAgy;
-    process.env.OMP_BIN = fakeOmp;
-
-    const config: CollectorConfig = {
-      server: "https://meterleaf.example.com",
-      sourceId: "mac-test",
-      key: "mlk_test_key_1234567890",
-      createdAt: "2026-11-24T00:00:00.000Z",
-      codex: { enabled: false },
-      opencode: { enabled: false },
-      agy: {
-        enabled: true,
-        quotaRefresh: true,
-        conversationsDir: join(defaultDir, "conversations"),
-        statuslineDir: statusDir,
-        appDataDirs: [workDir],
-      },
-      omp: {
-        enabled: true,
-        sessionsDir: ompSessionsDir,
-      },
-    };
-
-    expect(
-      agyAllowedQuotaLabels({
-        conversationsDir: join(defaultDir, "conversations"),
-        statuslineDir: statusDir,
-        appDataDirs: [workDir],
-      })!.size,
-    ).toBe(0);
-
-    const reports = await readNewSources(state, config, {
-      allowQuotaRefresh: true,
-    });
-    const agyReport = reports.find(
-      (r) => r.source === "agy",
-    ) as AgyReaderReport;
-    expect(agyReport.quotaRefreshed).toBe(true);
-    expect(readAgyCurrentAccount(statusDir, "work")).toBe("freshworker");
-    // 同轮重算 allowedLabels 后，omp 应被触发并成功写入 freshworker 的 429 实时额度（100%）。
-    expect(existsSync(ompInvokedFile)).toBe(true);
-    expect(state.getMeta("omp_agy_quota_refresh_status")).toBe(
-      "ok:freshworker",
-    );
-    const quotaContent = readFileSync(
-      join(statusDir, "quota-freshworker.tsv"),
-      "utf8",
-    );
-    expect(quotaContent).toContain("gemini_5h\t100\t1796000000");
-  } finally {
-    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
-    else process.env.AGY_BIN = prevAgyBin;
-    if (prevOmpBin === undefined) delete process.env.OMP_BIN;
-    else process.env.OMP_BIN = prevOmpBin;
     state.close();
     rmSync(root, { recursive: true, force: true });
   }
