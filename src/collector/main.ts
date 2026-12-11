@@ -53,6 +53,7 @@ import {
   type CollectorConfig,
   type CollectorConfigPatch,
 } from "./config";
+import { isPathExcluded } from "./excluded-dirs";
 import {
   appBundleOf,
   appendLog,
@@ -984,7 +985,11 @@ function collectSources(
   paths: CollectorPaths,
   config: Pick<
     CollectorConfig,
-    "statuslineCache" | "modelAccounts" | "claudeProfiles" | "claude"
+    | "statuslineCache"
+    | "modelAccounts"
+    | "claudeProfiles"
+    | "claude"
+    | "excludedDirs"
   > | null,
 ) {
   return {
@@ -994,6 +999,9 @@ function collectSources(
     claudeProfiles: config?.claudeProfiles ?? [],
     claudeProfilesDir: config?.claude?.profilesDir ?? null,
     claudeStatuslineCacheDir: config?.claude?.statuslineCacheDir ?? null,
+    ...(config?.excludedDirs?.length
+      ? { excludedDirs: config.excludedDirs }
+      : {}),
     credential: {
       location: {
         claudeRoot: paths.claudeRoot,
@@ -1005,17 +1013,17 @@ function collectSources(
   };
 }
 
-/** 每个来源一份读取器配置；路径缺失只让该来源本轮为空，不报错。 */
+/** 每个来源一份读取器配置；路径缺失或命中 excludedDirs 只让该来源本轮为空，不报错。 */
 export function codexReaderConfig(
   config: CollectorConfig | null,
 ): CodexReaderSources | null {
   if (config?.codex?.enabled === false) return null;
+  const home = resolve(
+    config?.codex?.home ?? process.env.CODEX_HOME ?? join(homedir(), ".codex"),
+  );
+  if (isPathExcluded(home, config?.excludedDirs)) return null;
   return {
-    home: resolve(
-      config?.codex?.home ??
-        process.env.CODEX_HOME ??
-        join(homedir(), ".codex"),
-    ),
+    home,
     start: SOURCE_START,
     channelAccounts: effectiveChannelAccounts(config),
   };
@@ -1025,10 +1033,13 @@ export function opencodeReaderConfig(
   config: CollectorConfig | null,
 ): OpenCodeReaderSources | null {
   if (config?.opencode?.enabled === false) return null;
+  const database = resolve(
+    config?.opencode?.database ??
+      join(homedir(), ".local", "share", "opencode", "opencode.db"),
+  );
+  if (isPathExcluded(database, config?.excludedDirs)) return null;
   return {
-    database:
-      config?.opencode?.database ??
-      resolve(homedir(), ".local", "share", "opencode", "opencode.db"),
+    database,
     start: SOURCE_START,
     channelAccounts: effectiveChannelAccounts(config),
   };
@@ -1051,6 +1062,7 @@ export function ompReaderConfig(
     config?.omp?.sessionsDir ??
       join(process.env.HOME || homedir(), ".omp", "agent", "sessions"),
   );
+  if (isPathExcluded(sessionsDir, config?.excludedDirs)) return null;
   return {
     sessionsDir,
     credentialsDb: join(dirname(sessionsDir), "agent.db"),
@@ -1082,6 +1094,9 @@ export function agyReaderConfig(
       : {}),
     ...(config?.agy?.defaultPlan
       ? { defaultPlan: config.agy.defaultPlan }
+      : {}),
+    ...(config?.excludedDirs?.length
+      ? { excludedDirs: config.excludedDirs }
       : {}),
   };
 }
@@ -1560,6 +1575,7 @@ async function runSync(
                 error: (line) => console.error(line),
               }
             : console,
+          config.excludedDirs ?? [],
         );
       } catch (error) {
         logErr(
@@ -1698,21 +1714,22 @@ async function refreshQuotaSummary(
   }
 }
 
-/** 传给额外任务的 Claude 配置目录：配置了 profilesDir 时只传该目录下的账号，否则默认目录在前。 */
+/** 传给额外任务的 Claude 配置目录：配置了 profilesDir 时只传该目录下的账号，否则默认目录在前，均过滤 excludedDirs。 */
 function claudeConfigDirs(
   paths: CollectorPaths,
-  config: Pick<CollectorConfig, "claude" | "claudeProfiles">,
+  config: Pick<CollectorConfig, "claude" | "claudeProfiles" | "excludedDirs">,
 ): string[] {
   if (config.claude?.profilesDir) {
     return discoverClaudeProfiles(
       config.claude.profilesDir,
       config.claude.statuslineCacheDir ?? null,
+      config.excludedDirs,
     ).map((profile) => profile.configDir);
   }
   return [
     paths.claudeRoot,
     ...(config.claudeProfiles ?? []).map((profile) => profile.configDir),
-  ];
+  ].filter((dir) => !isPathExcluded(dir, config.excludedDirs));
 }
 
 function parseTaskNumber(
@@ -1894,6 +1911,8 @@ async function runTasks(
         paths,
         task,
         claudeConfigDirs(paths, config),
+        () => new Date(),
+        config.excludedDirs ?? [],
       );
       recordTaskResult(state, task.name, result);
       const ok = taskSucceeded(result);
@@ -2125,15 +2144,22 @@ export function formatAgyRefreshLines(
   const formatRefreshStatus = (status: string) =>
     status.startsWith("error:") ? `失败，${status.slice(6)}` : "成功";
   const explicitScope = agy ? isAgyExplicitScope(agy) : false;
-  const activeKeys = explicitScope
+  const scoped = explicitScope || Boolean(agy?.excludedDirs?.length);
+  const resolvedInstances = scoped
+    ? (instances ?? agyInstanceAccounts(agy!))
+    : null;
+  const activeKeys = resolvedInstances
     ? new Set(
-        (instances ?? agyInstanceAccounts(agy!))
+        resolvedInstances
           .map((item) => item.key)
           .filter((key): key is string => key !== null),
       )
     : null;
+  const hasDefault = resolvedInstances
+    ? resolvedInstances.some((item) => item.key === null)
+    : true;
   const lines: string[] = [];
-  if (!explicitScope) {
+  if (!explicitScope && hasDefault) {
     const refreshAt = state.getMeta("agy_quota_refresh_at");
     if (refreshAt) {
       const refreshStatus = state.getMeta("agy_quota_refresh_status") ?? "";
@@ -2196,6 +2222,7 @@ function runStatusJson(paths: CollectorPaths) {
     ? discoverClaudeProfiles(
         config.claude.profilesDir,
         config.claude.statuslineCacheDir ?? null,
+        config.excludedDirs,
       )
     : null;
   const codex = codexReaderConfig(config);
@@ -2356,6 +2383,7 @@ function runStatus(paths: CollectorPaths, json = false) {
     ? discoverClaudeProfiles(
         config.claude.profilesDir,
         config.claude.statuslineCacheDir ?? null,
+        config.excludedDirs,
       )
     : null;
   if (config) {
@@ -2386,13 +2414,18 @@ function runStatus(paths: CollectorPaths, json = false) {
     const agy = agyReaderConfig(config);
     const omp = ompReaderConfig(config);
     const agyInstances =
-      agy && isAgyExplicitScope(agy) ? agyInstanceAccounts(agy) : undefined;
+      agy && (isAgyExplicitScope(agy) || Boolean(agy.excludedDirs?.length))
+        ? agyInstanceAccounts(agy)
+        : undefined;
     const agyDesc = formatAgySourceDesc(agy, agyInstances);
     console.log(
       `读取来源: ${
         codex ? `Codex（${codex.home}）` : "Codex 已停用"
       }，${opencode ? `OpenCode（${opencode.database}）` : "OpenCode 已停用"}，${agyDesc}，${omp ? `omp（${omp.sessionsDir}）` : "omp 已停用"}`,
     );
+    if (config.excludedDirs?.length) {
+      console.log(`排除目录: ${config.excludedDirs.join("，")}`);
+    }
     if (agy) {
       console.log(
         agy.quotaRefresh

@@ -53,7 +53,7 @@ meterleaf-collector tasks remove <名称>
 - `--every` 是间隔分钟数，范围 1 到 1440，默认 10；`--timeout` 是限时秒数，默认 60，最长 600。任务结束或超时时，它启动的子进程会一起结束；脱离进程组自行运行的进程不受管理，但不会拖住同步。同名任务用 `--force` 覆盖。
 - 任务在每轮同步之后按登记顺序运行，与同步共用一把运行锁，所以不会和自己重叠，也不会与 `tasks run` 同时运行。服务端暂时连不上时任务照常运行。
 - 任务失败或超时只写进 `logs/collector.err.log`，不影响同步和其他任务。成功且没有输出时不写日志。
-- 任务的工作目录是数据目录下的 `tasks/<名称>`，可以在这里保存自己的状态，删除任务时不会一并删除。任务还能从环境变量读到 `METERLEAF_TASK_NAME`、`METERLEAF_TASK_STATE_DIR`，以及 `METERLEAF_CLAUDE_CONFIG_DIRS_JSON`（无损 JSON 字符串数组）与 `METERLEAF_CLAUDE_CONFIG_DIRS`（每行一个 Claude 配置目录，过滤含换行路径以防误拆）：默认模式下默认目录在前、随后是[登记的额外账户](collector.md#登记额外账户)；配置 `claude.profilesDir` 后仅含该目录下的账号目录（无可用账号时分别为 `[]` 与空字符串，任务不回退到默认目录）。
+- 任务的工作目录是数据目录下的 `tasks/<名称>`，可以在这里保存自己的状态，删除任务时不会一并删除。任务还能从环境变量读到 `METERLEAF_TASK_NAME`、`METERLEAF_TASK_STATE_DIR`、`METERLEAF_EXCLUDED_DIRS_JSON`（采集器顶层 `excludedDirs` 的 JSON 字符串数组），以及 `METERLEAF_CLAUDE_CONFIG_DIRS_JSON`（无损 JSON 字符串数组）与 `METERLEAF_CLAUDE_CONFIG_DIRS`（每行一个 Claude 配置目录，过滤含换行路径以防误拆）：默认模式下默认目录在前、随后是[登记的额外账户](collector.md#登记额外账户)；配置 `claude.profilesDir` 后仅含该目录下的账号目录（均已过滤 `excludedDirs`，无可用账号时分别为 `[]` 与空字符串，任务不回退到默认目录）。
 
 后台任务以低优先级运行，任务也一样。任务做什么由你负责，采集器不检查它读写哪些文件。
 
@@ -92,23 +92,33 @@ METERLEAF_TASK_STATE_DIR="$HOME/Library/Application Support/Meterleaf Collector/
 
 Antigravity（各实例的 Gemini 与 Claude/GPT 池）和 Codex 的 7 天周窗口与 5 小时窗口，都是在上一周期到期或被上游重置后的第一笔请求时才起算新周期。如果窗口在电脑睡眠或闲置期间到期或重置，新周期的重置时间就会往后顺延。
 
-仓库里的 `scripts/quota-warmup.ts` 检查本机已有的 Antigravity 状态栏额度缓存（含默认实例与同级 `antigravity-cli-<name>` 额外实例）和 `$CODEX_HOME/sessions` 最新会话（最多最新 15 个未压缩 `.jsonl`）的额度通知。已启用的 Antigravity 账号如果本地缓存缺失或较旧，会按带随机抖动的间隔（默认 50–80 分钟）执行一次只读 `agy usage --json`（不调用模型、不消耗额度）以发现上游中途提前重置；上游重置后还没有请求的窗口，agy 可能报「未开窗」，也可能报一个从查询时刻起算整个窗口长度（容许 5 分钟误差）、没有用量的重置时间，后者每查一次都往后顺延，巡检时同样按未开窗（`0\t0`）记录。一旦发现窗口已到期或处于未开窗状态，就随机挑一条极简问候语（`ok`、`hi` 等），用该池最廉价的模型发一次单轮请求触发新周期开窗：
+仓库里的 `scripts/quota-warmup.ts` 检查本机已有的 Antigravity 状态栏额度缓存（含默认实例与同级 `antigravity-cli-<name>` 额外实例）和 `$CODEX_HOME/sessions` 最新会话（最多最新 15 个未压缩 `.jsonl`）的额度通知，并自动跳过采集器 `excludedDirs`（优先读取 `METERLEAF_EXCLUDED_DIRS_JSON`，独立运行时自动尝试读取上级采集器 `config.json`）命中的 Antigravity 实例与 Codex 目录。平时默认**仅按本地缓存的已知到期时间或未开窗状态（`0\t0`）开窗**，不对闲置账号定期发起 `agy usage --json`；需要提前发现上游中途重置时，可在配置中显式设 `idleUsageRefresh: true`（或传入 `--idle-usage-refresh` / `METERLEAF_WARMUP_IDLE_USAGE_REFRESH=1`），对缓存缺失或较旧的已启用 Antigravity 账号按带随机抖动的间隔（默认 50–80 分钟）执行一次只读 `agy usage --json`（不调用模型、不消耗额度）。巡检时上游若报一个从查询时刻起算整个窗口长度（容许 5 分钟误差）、没有用量的重置时间，同样按未开窗（`0\t0`）记录。为降低风控风险，每轮默认最多处理 1 个 Antigravity 账号（`maxPerRound: 1`，其余顺延到下一轮），并跳过正在交互式 CLI 中活跃运行的账号（`skipActiveCli: true`）。一旦发现窗口已到期或处于未开窗状态，就随机挑一条极简问候语（`ok`、`hi` 等），用该池最廉价的模型发一次单轮请求触发新周期开窗：
 
-- **Antigravity Gemini 池**（`gemini_weekly` / `gemini_5h`）：调用 `gemini-3.8-flash-low`，随后执行一次 `agy usage --json` 把新周期写回状态栏缓存。
-- **Antigravity 第三方池**（`3p_weekly` / `3p_5h`）：优先调用 `gpt-oss-120b-medium`（失败时回退 `claude-sonnet-5-5-low`），随后执行一次 `agy usage --json` 刷新缓存。
+- **Antigravity Gemini 池**（`gemini_weekly` / `gemini_5h`）：调用 `gemini-3.8-flash-low`，随后按 `refreshAfterWarmup`（默认 `true`；采集器已开启 `agy.quotaRefresh` 时可设为 `false` 由采集器自然带回）决定是否立即执行一次 `agy usage --json` 写回状态栏缓存。
+- **Antigravity 第三方池**（`3p_weekly` / `3p_5h`）：优先调用 `gpt-oss-120b-medium`（失败时回退 `claude-sonnet-5-5-low`），随后按 `refreshAfterWarmup` 决定是否立即刷新缓存。
 - **Codex**（`seven-day` / `five-hour`）：在临时目录下调用 `codex exec --ignore-user-config`（指定 `openai` 通道、`gpt-6-luna`、`low` 推理档位与仅单字回复指令），产生的会话记录由下一轮采集器同步自动读取新周期额度。
 
-默认只预热 7 天周窗口；传入 `--codex-5h`（或 `METERLEAF_WARMUP_CODEX_5H=1`）时一并预热 Codex 的 5 小时窗口，传入 `--include-5h`（或 `METERLEAF_WARMUP_5H=1`）时预热全部来源的 5 小时窗口。每个已成功预热的旧周期在 `tasks/quota-warmup/state.json` 里记录，只触发一次；未开窗状态（`0\t0`）按 30 分钟冷却避免重复刷屏；如果当轮失败，下一轮任务（5 分钟后）会自动重试。支持环境变量 `METERLEAF_AGY_STATUSLINE_DIR`、`METERLEAF_AGY_CONVERSATIONS_DIR`、`CODEX_HOME`、`AGY_BIN`、`CODEX_BIN` 覆盖默认路径。
+默认只预热 7 天周窗口；传入 `--codex-5h`（或 `METERLEAF_WARMUP_CODEX_5H=1`）时一并预热 Codex 的 5 小时窗口，传入 `--include-5h`（或 `METERLEAF_WARMUP_5H=1`）时预热全部来源的 5 小时窗口。每个已成功预热的旧周期在 `tasks/quota-warmup/state.json` 里记录，只触发一次；未开窗状态（`0\t0`）按 30 分钟冷却避免重复刷屏；如果当轮失败，下一轮任务（5 分钟后）会自动重试。支持环境变量 `METERLEAF_AGY_STATUSLINE_DIR`、`METERLEAF_AGY_CONVERSATIONS_DIR`、`CODEX_HOME`、`AGY_BIN`、`CODEX_BIN`、`METERLEAF_WARMUP_IDLE_USAGE_REFRESH`、`METERLEAF_EXCLUDED_DIRS_JSON` 覆盖默认路径与开关。
 
-需要按账号、按池子或按窗口（`5h` / `7d`）分别控制开关，或调整只读 `agy usage` 刷新的随机间隔时，可在 `tasks/quota-warmup/config.json`（与 `state.json` 同目录，也可用 `METERLEAF_WARMUP_CONFIG` 指定路径）里编写配置：
+需要按账号、按池子或按窗口（`5h` / `7d`）分别控制开关，或调整闲置只读 `agy usage` 巡检、单轮上限与预热后刷新策略时，可在 `tasks/quota-warmup/config.json`（与 `state.json` 同目录，也可用 `METERLEAF_WARMUP_CONFIG` 指定路径）里编写配置：
 
 ```json
 {
-  "usageRefreshMinutes": { "min": 50, "max": 80 },
+  "idleUsageRefresh": false,
+  "maxPerRound": 1,
+  "refreshAfterWarmup": false,
+  "skipActiveCli": true,
+  "usageRefreshMinutes": { "min": 180, "max": 240 },
   "defaults": { "enabled": true, "5h": false, "7d": true },
   "accounts": {
     "codex": { "enabled": true, "5h": true, "7d": true },
-    "agy:alice": { "enabled": true, "5h": true, "7d": true },
+    "agy:default": { "enabled": true, "5h": false, "7d": true },
+    "agy:alice": {
+      "enabled": true,
+      "idleUsageRefresh": true,
+      "5h": true,
+      "7d": true
+    },
     "agy:bob": { "enabled": true, "5h": false, "7d": true },
     "agy:carol": {
       "enabled": true,
@@ -119,7 +129,7 @@ Antigravity（各实例的 Gemini 与 Claude/GPT 池）和 Codex 的 7 天周窗
 }
 ```
 
-`defaults` 适用于未单独列出的账号（含后续新增账号）；`accounts` 支持 `codex`（或 `codex:default`）与 `agy:<账号标签>`（也可按 `agy:@<实例名>` 或 `agy:<实例名>` 兜底匹配，精确标签优先），将某账号设为 `enabled: false` 会同时跳过它的只读 `agy usage` 巡检与全部预热。`5h` 开关的优先级为：池级配置 > 账号级配置 > 命令行参数 / 环境变量 > `defaults` > 内置默认（`false`）。
+`defaults` 适用于未单独列出的账号（含后续新增账号）；`accounts` 支持 `codex`（或 `codex:default`）与 `agy:<账号标签>`（额外实例可按 `agy:@<实例名>` 或 `agy:<实例名>` 兜底匹配，默认实例可按 `agy:default` / `agy:@default` 兜底匹配，精确标签优先），将某账号设为 `enabled: false` 会同时跳过它的只读 `agy usage` 巡检与全部预热。`5h` 开关的优先级为：池级配置 > 账号级配置 > 命令行参数 / 环境变量 > `defaults` > 内置默认（`false`）；`idleUsageRefresh` 的优先级为：账号级配置 > 命令行参数 / 环境变量 > `defaults` > 顶层配置 > 内置默认（`false`）。
 
 ```sh
 install -m 755 scripts/quota-warmup.ts ~/.local/bin/meterleaf-quota-warmup

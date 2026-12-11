@@ -26,6 +26,7 @@ import { pathToFileURL } from "node:url";
 import { Database } from "bun:sqlite";
 import type { IngestAccount, IngestQuota, IngestUsage } from "../shared/ingest";
 import type { QuotaSnapshot } from "./claude-code/quota";
+import { isPathExcluded } from "./excluded-dirs";
 import { emptySourceReport, type SourceReaderReport } from "./sources";
 import type { CollectorState } from "./state";
 
@@ -937,6 +938,8 @@ export interface AgyReaderSources {
   defaultPlan?: string | null;
   /** 可选：本机默认 .gemini 根目录，确保即使覆盖 conversationsDir 也能识别并排除默认目录下的范围外共享库。 */
   defaultGeminiDir?: string;
+  /** 可选：需要排除的绝对目录列表（命中实例 appDataDir 或 conversationsDir 时跳过采集、额度上报与刷新）。 */
+  excludedDirs?: readonly string[];
 }
 
 export interface AgyReaderReport extends SourceReaderReport {
@@ -1651,7 +1654,7 @@ function readPoolAppDataDirs(
  * - 若配置了 poolAccountsFile 或 appDataDirs，则仅采集对应显式/在池非默认实例，不扫描默认目录与其他同级目录；
  * - 否则默认实例取 sources.conversationsDir，位于 <geminiDir>/antigravity-cli/conversations 时自动发现同级已登录额外实例。
  */
-function discoverAgyInstances(
+function discoverRawAgyInstances(
   sources:
     | string
     | Pick<
@@ -1660,6 +1663,7 @@ function discoverAgyInstances(
         | "appDataDirs"
         | "poolAccountsFile"
         | "defaultGeminiDir"
+        | "excludedDirs"
       >,
 ): AgyInstance[] {
   const conversationsDir =
@@ -1781,6 +1785,36 @@ function discoverAgyInstances(
     });
   }
   return instances;
+}
+
+function isInstanceExcluded(
+  instance: AgyInstance,
+  excludedDirs?: readonly string[],
+): boolean {
+  if (!excludedDirs || excludedDirs.length === 0) return false;
+  return (
+    isPathExcluded(instance.appDataDir, excludedDirs) ||
+    isPathExcluded(instance.conversationsDir, excludedDirs)
+  );
+}
+
+function discoverAgyInstances(
+  sources:
+    | string
+    | Pick<
+        AgyReaderSources,
+        | "conversationsDir"
+        | "appDataDirs"
+        | "poolAccountsFile"
+        | "defaultGeminiDir"
+        | "excludedDirs"
+      >,
+): AgyInstance[] {
+  const raw = discoverRawAgyInstances(sources);
+  const excludedDirs =
+    typeof sources === "string" ? undefined : sources.excludedDirs;
+  if (!excludedDirs || excludedDirs.length === 0) return raw;
+  return raw.filter((instance) => !isInstanceExcluded(instance, excludedDirs));
 }
 
 /** 从额外实例的 antigravity-oauth-token 文件（id_token_email 或 id_token JWT）提取账号标签，不保存完整邮箱或令牌。 */
@@ -2372,6 +2406,7 @@ export function agyInstanceAccounts(
     | "appDataDirs"
     | "poolAccountsFile"
     | "defaultGeminiDir"
+    | "excludedDirs"
   >,
 ): {
   appDataDir: string;
@@ -2401,6 +2436,7 @@ export function agyAllowedQuotaLabels(
     | "appDataDirs"
     | "poolAccountsFile"
     | "defaultGeminiDir"
+    | "excludedDirs"
   >,
 ): Set<string> | null {
   if (!isAgyExplicitScope(sources)) return null;
@@ -2451,6 +2487,47 @@ function pruneStaleAgyRefreshMeta(
       );
       if (filtered.length !== pending.length) {
         state.setMeta("agy_pending_refresh_profiles", JSON.stringify(filtered));
+      }
+    }
+  });
+}
+
+/** 清理显式排除目录对应的实例刷新状态元信息，不影响其他未排除实例。 */
+function pruneExcludedAgyRefreshMeta(
+  state: CollectorState,
+  excludedInstances: readonly AgyInstance[],
+) {
+  if (excludedInstances.length === 0) return;
+  const excludeDefault = excludedInstances.some((item) => item.id === null);
+  const excludedIds = new Set(
+    excludedInstances
+      .map((item) => item.id)
+      .filter((id): id is string => id !== null),
+  );
+  state.write(() => {
+    if (excludeDefault) {
+      state.deleteMeta("agy_quota_refresh_at");
+      state.deleteMeta("agy_quota_refresh_next_at");
+      state.deleteMeta("agy_quota_refresh_status");
+      state.deleteMeta("agy_tier_probe_at");
+    }
+    for (const id of excludedIds) {
+      state.deleteMeta(`agy_quota_refresh_at:${id}`);
+      state.deleteMeta(`agy_quota_refresh_next_at:${id}`);
+      state.deleteMeta(`agy_quota_refresh_status:${id}`);
+      state.deleteMeta(`agy_tier_probe_at:${id}`);
+    }
+    for (const key of [
+      "agy_pending_refresh_profiles",
+      "agy_dirty_profiles",
+    ] as const) {
+      const list = readProfileIdList(state, key);
+      if (list.length === 0) continue;
+      const filtered = list.filter((id) =>
+        id === null ? !excludeDefault : !excludedIds.has(id),
+      );
+      if (filtered.length !== list.length) {
+        state.setMeta(key, JSON.stringify(filtered));
       }
     }
   });
@@ -2693,10 +2770,25 @@ export function readAgy(
   const report = emptyAgyReport();
   const plans = readPlanMap(state);
   const explicitMode = isAgyExplicitScope(sources);
-  const instances = discoverAgyInstances(sources);
-  // 仅在显式/池模式下清理已移出范围的刷新状态，默认模式保留既有 5 分钟退避记录。
+  const hasExcludedDirs = (sources.excludedDirs?.length ?? 0) > 0;
+  const rawInstances = hasExcludedDirs
+    ? discoverRawAgyInstances(sources)
+    : null;
+  const instances = rawInstances
+    ? rawInstances.filter(
+        (instance) => !isInstanceExcluded(instance, sources.excludedDirs),
+      )
+    : discoverAgyInstances(sources);
+  const excludedInstances = rawInstances
+    ? rawInstances.filter((instance) =>
+        isInstanceExcluded(instance, sources.excludedDirs),
+      )
+    : [];
+  // 显式/池模式清理所有范围外刷新状态；默认模式仅清理显式排除目录对应的实例元信息。
   if (explicitMode) {
     pruneStaleAgyRefreshMeta(state, instances);
+  } else if (excludedInstances.length > 0) {
+    pruneExcludedAgyRefreshMeta(state, excludedInstances);
   }
 
   const instanceLabels = new Map<AgyInstance, string | null>();
@@ -2755,13 +2847,25 @@ export function readAgy(
   if (plansUpdated) {
     state.setMeta("agy_plans", JSON.stringify(plans));
   }
-  const allowedQuotaLabels = explicitMode
-    ? new Set(
-        [...instanceLabels.values()].filter((label): label is string =>
-          Boolean(label),
-        ),
-      )
-    : null;
+  const activeLabels = new Set(
+    [...instanceLabels.values()].filter((label): label is string =>
+      Boolean(label),
+    ),
+  );
+  const allowedQuotaLabels = explicitMode ? activeLabels : null;
+  const excludedQuotaLabels =
+    !explicitMode && excludedInstances.length > 0
+      ? new Set(
+          excludedInstances
+            .map((instance) =>
+              resolveInstanceLabel(instance, sources.statuslineDir),
+            )
+            .filter(
+              (label): label is string =>
+                Boolean(label) && !activeLabels.has(label!),
+            ),
+        )
+      : null;
 
   const candidateQuotaLabels = [
     ...new Set([
@@ -2773,6 +2877,7 @@ export function readAgy(
 
   for (const label of candidateQuotaLabels) {
     if (allowedQuotaLabels && !allowedQuotaLabels.has(label)) continue;
+    if (excludedQuotaLabels && excludedQuotaLabels.has(label)) continue;
     const tsvCache = readAgyQuotaFile(
       join(sources.statuslineDir, agyQuotaFileName(label)),
       label,

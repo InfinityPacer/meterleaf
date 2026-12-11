@@ -147,6 +147,8 @@ export const configSchema = z
     commandcode: commandcodeSourceSchema.optional(),
     /** 可选：本机 OTEL 中转的监听端口，省略时使用 4319。 */
     otelRelay: otelRelaySchema.optional(),
+    /** 可选：需要从采集器中排除的绝对目录列表（对 Claude、Codex、OpenCode、Antigravity、omp 等所有来源生效）。 */
+    excludedDirs: z.array(z.string().startsWith("/")).max(50).optional(),
     /** 可选：sync 收尾时按间隔运行的额外任务，按登记顺序执行，名称不能重复。 */
     tasks: z
       .array(taskSchema)
