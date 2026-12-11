@@ -63,8 +63,8 @@ export type CodexWindowKey = "five-hour" | "seven-day";
 
 /** Antigravity 各额度池最廉价的模型；主模型不可用时顺序回退备选模型。 */
 export const AGY_POOL_MODELS: Record<"gemini" | "3p", readonly string[]> = {
-  gemini: ["gemini-3.8-flash-low"],
-  "3p": ["gpt-oss-120b-medium", "claude-sonnet-5-5-low"],
+  gemini: ["gemini-4-hydrogen-low", "gemini-4-neon-low", "gemini-4-carbon-low"],
+  "3p": ["claude-sonnet-5-5-low", "claude-opus-5-5-low"],
 };
 
 /** Codex OpenAI 通道最廉价的模型（$0.10/M 输入，2.5 credits/M 输入）。 */
@@ -74,6 +74,9 @@ const COMMAND_TIMEOUT_MS = 45_000;
 
 /** 未开窗目标（resetEpoch === 0）预热后的冷却秒数，避免上游迟迟不返回重置时间时每 5 分钟重复预热。 */
 export const UNOPENED_WARMUP_COOLDOWN_SEC = 30 * 60;
+
+/** 关闭 refreshAfterWarmup 时未开窗目标的冷却秒数（大于采集器 50–75 分钟刷新冷却，避免采集器刷回新周期前重复预热）。 */
+export const UNOPENED_WARMUP_NO_REFRESH_COOLDOWN_SEC = 90 * 60;
 
 /** Antigravity 闲置账号只读 /usage 刷新的默认随机抖动区间（分钟）。 */
 export const DEFAULT_USAGE_REFRESH_MIN_MINUTES = 50;
@@ -164,6 +167,12 @@ export interface UsageRefreshMinutesConfig {
   max?: number;
 }
 
+export interface WarmupModelsConfig {
+  gemini?: string[];
+  "3p"?: string[];
+  codex?: string;
+}
+
 export interface WarmupConfig {
   /** 是否允许对闲置 Antigravity 账号按 usageRefreshMinutes 定期执行只读 agy usage --json；默认 false（仅按本地到期时间开窗）。 */
   idleUsageRefresh?: boolean;
@@ -173,6 +182,8 @@ export interface WarmupConfig {
   refreshAfterWarmup?: boolean;
   /** 是否跳过正在交互式 CLI 中活跃运行的 Antigravity 账号；默认 true。 */
   skipActiveCli?: boolean;
+  /** 可选：覆写各池预热模型列表（上游模型上下线时无需改脚本即可切换）。 */
+  models?: WarmupModelsConfig;
   /** 可选：需要排除的绝对目录列表（与采集器 excludedDirs 合并生效，覆盖 Antigravity 实例与 Codex 目录）。 */
   excludedDirs?: string[];
   usageRefreshMinutes?: UsageRefreshMinutesConfig;
@@ -321,6 +332,33 @@ export function loadWarmupConfig(path: string): WarmupConfig {
   }
   if (typeof obj.skipActiveCli === "boolean") {
     config.skipActiveCli = obj.skipActiveCli;
+  }
+  if (
+    obj.models &&
+    typeof obj.models === "object" &&
+    !Array.isArray(obj.models)
+  ) {
+    const rawModels = obj.models as Record<string, unknown>;
+    const models: WarmupModelsConfig = {};
+    const parseModelList = (value: unknown): string[] | undefined => {
+      if (typeof value === "string" && value.trim()) return [value.trim()];
+      if (Array.isArray(value)) {
+        const list = value
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        return list.length > 0 ? list : undefined;
+      }
+      return undefined;
+    };
+    const geminiModels = parseModelList(rawModels.gemini);
+    if (geminiModels) models.gemini = geminiModels;
+    const thirdPartyModels = parseModelList(rawModels["3p"]);
+    if (thirdPartyModels) models["3p"] = thirdPartyModels;
+    if (typeof rawModels.codex === "string" && rawModels.codex.trim()) {
+      models.codex = rawModels.codex.trim();
+    }
+    if (Object.keys(models).length > 0) config.models = models;
   }
   if (Array.isArray(obj.excludedDirs)) {
     config.excludedDirs = obj.excludedDirs.filter(
@@ -1213,6 +1251,14 @@ export async function runWarmup(
   const maxPerRound = config.maxPerRound ?? DEFAULT_MAX_PER_ROUND;
   const refreshAfterWarmup = config.refreshAfterWarmup ?? true;
   const skipActiveCli = config.skipActiveCli ?? true;
+  const agyPoolModels: Record<"gemini" | "3p", readonly string[]> = {
+    gemini: config.models?.gemini ?? AGY_POOL_MODELS.gemini,
+    "3p": config.models?.["3p"] ?? AGY_POOL_MODELS["3p"],
+  };
+  const codexModel = config.models?.codex ?? CODEX_WARMUP_MODEL;
+  const unopenedCooldownSec = refreshAfterWarmup
+    ? UNOPENED_WARMUP_COOLDOWN_SEC
+    : UNOPENED_WARMUP_NO_REFRESH_COOLDOWN_SEC;
   const { minSec: refreshMinSec, maxSec: refreshMaxSec } =
     resolveUsageRefreshBoundsSec(config.usageRefreshMinutes);
   const statePath = join(stateDirectory, "state.json");
@@ -1378,7 +1424,7 @@ export async function runWarmup(
         pool,
         windows: candidates.map((c) => c.window),
         resetEpoch: maxResetEpoch,
-        models: AGY_POOL_MODELS[pool],
+        models: agyPoolModels[pool],
         instance,
       });
     }
@@ -1429,7 +1475,7 @@ export async function runWarmup(
           pool: "codex",
           windows: candidates.map((c) => c.window),
           resetEpoch: maxResetEpoch,
-          models: [CODEX_WARMUP_MODEL],
+          models: [codexModel],
         });
       }
     }
@@ -1455,7 +1501,7 @@ export async function runWarmup(
       if (
         lastUnopenedAt !== undefined &&
         nowSec >= lastUnopenedAt &&
-        nowSec - lastUnopenedAt < UNOPENED_WARMUP_COOLDOWN_SEC
+        nowSec - lastUnopenedAt < unopenedCooldownSec
       ) {
         report.skippedHandled.push(target.key);
         continue;

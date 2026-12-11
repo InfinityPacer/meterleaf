@@ -249,7 +249,7 @@ describe("quota-warmup task script", () => {
     // 检查命令参数与最廉价模型选择
     // 1. alice 3p prompt + usage --json
     expect(calls[0]!.argv).toContain("--model");
-    expect(calls[0]!.argv).toContain(AGY_POOL_MODELS["3p"][0]!); // gpt-oss-120b-medium
+    expect(calls[0]!.argv).toContain(AGY_POOL_MODELS["3p"][0]!); // claude-sonnet-5-5-low
     expect(calls[0]!.argv).not.toContain("--app_data_dir");
     expect(calls[1]!.argv.slice(-2)).toEqual(["usage", "--json"]);
     expect(calls[1]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
@@ -299,7 +299,7 @@ describe("quota-warmup task script", () => {
     expect(calls[3]!.env.WSL_INTEROP).toBe("1");
     expect(calls[3]!.argv).toContain("--app_data_dir");
     expect(calls[3]!.argv).toContain("antigravity-cli-work");
-    expect(calls[3]!.argv).toContain(AGY_POOL_MODELS.gemini[0]!); // gemini-3.8-flash-low
+    expect(calls[3]!.argv).toContain(AGY_POOL_MODELS.gemini[0]!); // gemini-4-hydrogen-low
     expect(calls[4]!.argv.slice(-2)).toEqual(["usage", "--json"]);
     expect(calls[4]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
     expect(calls[4]!.argv.indexOf("--log-file")).toBeLessThan(
@@ -347,7 +347,7 @@ describe("quota-warmup task script", () => {
       if (modelIdx !== -1) {
         const model = argv[modelIdx + 1]!;
         attemptedModels.push(model);
-        if (model === "gpt-oss-120b-medium") {
+        if (model === AGY_POOL_MODELS["3p"][0]) {
           return { exitCode: 1, stdout: "", logText: "" };
         }
       }
@@ -364,7 +364,7 @@ describe("quota-warmup task script", () => {
       ["codex:default", ["five-hour"]],
     ]);
 
-    // 开启 METERLEAF_WARMUP_5H=1 时，alice 的 3p_5h 也触发并从 gpt-oss-120b-medium 回退到 claude-sonnet-5-5-low
+    // 开启 METERLEAF_WARMUP_5H=1 时，alice 的 3p_5h 也触发并从 claude-sonnet-5-5-low 回退到 claude-opus-5-5-low
     const report = await runWarmup(
       { ...sb.env, METERLEAF_WARMUP_5H: "1" },
       {
@@ -376,10 +376,10 @@ describe("quota-warmup task script", () => {
     expect(report.actions).toHaveLength(1);
     expect(report.actions[0]!.windows).toEqual(["3p_5h"]);
     expect(report.actions[0]!.succeeded).toBe(true);
-    expect(report.actions[0]!.model).toBe("claude-sonnet-5-5-low");
+    expect(report.actions[0]!.model).toBe(AGY_POOL_MODELS["3p"][1]);
     expect(attemptedModels).toEqual([
-      "gpt-oss-120b-medium",
-      "claude-sonnet-5-5-low",
+      AGY_POOL_MODELS["3p"][0],
+      AGY_POOL_MODELS["3p"][1],
     ]);
   });
 
@@ -407,7 +407,7 @@ describe("quota-warmup task script", () => {
     });
     expect(first.actions).toHaveLength(1);
     expect(first.actions[0]!.succeeded).toBe(false);
-    expect(runCount).toBe(1);
+    expect(runCount).toBe(AGY_POOL_MODELS.gemini.length);
 
     // 下一轮任务运行网络恢复：立即重试成功并记录 handled
     shouldFail = false;
@@ -417,7 +417,7 @@ describe("quota-warmup task script", () => {
     });
     expect(second.actions).toHaveLength(1);
     expect(second.actions[0]!.succeeded).toBe(true);
-    expect(runCount).toBe(2);
+    expect(runCount).toBe(AGY_POOL_MODELS.gemini.length + 1);
   });
 
   test("parseUsageBuckets treats a reset a full window ahead of the query as unopened", () => {
@@ -1573,5 +1573,50 @@ describe("quota-warmup task script", () => {
       "agy:alice:gemini",
       "codex:default",
     ]);
+  });
+
+  test("supports custom models config and extends unopened cooldown to 90m when refreshAfterWarmup is false", async () => {
+    const sb = createSandbox();
+    const nowSec = 1_800_000_000;
+    const aliceQuota = join(sb.statuslineDir, "quota-alice.tsv");
+    writeFileSync(aliceQuota, "3p_weekly\t0\t0\n");
+    writeFileSync(
+      join(sb.stateDir, "config.json"),
+      JSON.stringify({
+        refreshAfterWarmup: false,
+        models: {
+          "3p": ["claude-sonnet-5-5-medium"],
+        },
+      }),
+    );
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    const first = await runWarmup(sb.env, {
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(first.actions).toHaveLength(1);
+    expect(first.actions[0]!.model).toBe("claude-sonnet-5-5-medium");
+    expect(calls).toHaveLength(1);
+
+    // 45 分钟后（超过普通 30 分钟冷却，但仍在无刷新 90 分钟冷却期内）：不重复预热
+    const mid = await runWarmup(sb.env, {
+      now: () => new Date((nowSec + 45 * 60) * 1000),
+      runner,
+    });
+    expect(mid.actions).toHaveLength(0);
+    expect(mid.skippedHandled).toContain("agy:alice:3p");
+
+    // 90 分钟后若 TSV 仍为 0\t0 才允许再次重试
+    const after = await runWarmup(sb.env, {
+      now: () => new Date((nowSec + 90 * 60) * 1000),
+      runner,
+    });
+    expect(after.actions).toHaveLength(1);
   });
 });
