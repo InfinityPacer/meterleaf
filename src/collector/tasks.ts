@@ -87,6 +87,7 @@ function taskEnvironment(
   paths: CollectorPaths,
   task: CollectorTask,
   claudeConfigDirs: string[],
+  excludedDirs: readonly string[] = [],
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -101,6 +102,7 @@ function taskEnvironment(
   env.METERLEAF_CLAUDE_CONFIG_DIRS = claudeConfigDirs
     .filter((dir) => !/[\r\n]/.test(dir))
     .join("\n");
+  env.METERLEAF_EXCLUDED_DIRS_JSON = JSON.stringify(excludedDirs);
   return env;
 }
 
@@ -116,6 +118,7 @@ export async function runTask(
   task: CollectorTask,
   claudeConfigDirs: string[],
   now: () => Date = () => new Date(),
+  excludedDirs: readonly string[] = [],
 ): Promise<TaskResult> {
   const started = now();
   const base = { startedAt: started.toISOString(), timedOut: false };
@@ -132,7 +135,7 @@ export async function runTask(
   const outputPath = taskOutputPath(paths, task.name);
   let outputFd: number | null = null;
   try {
-    const env = taskEnvironment(paths, task, claudeConfigDirs);
+    const env = taskEnvironment(paths, task, claudeConfigDirs, excludedDirs);
     // 输出写进文件而不是管道：任务留下的子进程即使脱离进程组、一直占着输出，
     // 也不会让 sync 等它们，限时才真正限制得住 sync 持锁的时间。
     outputFd = openSync(outputPath, "w", 0o600);
@@ -259,11 +262,18 @@ export async function runDueTasks(
   claudeConfigDirs: string[],
   now: () => Date = () => new Date(),
   logger: { log(line: string): void; error(line: string): void } = console,
+  excludedDirs: readonly string[] = [],
 ) {
   for (const task of tasks) {
     if (!isTaskDue(task, state.getMeta(lastRunKey(task.name)) ?? null, now()))
       continue;
-    const result = await runTask(paths, task, claudeConfigDirs, now);
+    const result = await runTask(
+      paths,
+      task,
+      claudeConfigDirs,
+      now,
+      excludedDirs,
+    );
     recordTaskResult(state, task.name, result);
     const line = `${result.startedAt} 任务 ${task.name}: ${describeResult(result)}`;
     const output = result.output ? `\n${result.output}` : "";

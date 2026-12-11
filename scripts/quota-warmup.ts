@@ -6,9 +6,12 @@
  * Antigravity 与 Codex 的周额度（7 天）和 5 小时窗口都是从窗口到期后的第一笔请求起算。
  * 如果窗口在睡眠或闲置期间到期，直到人手动发消息才开始新周期，周期轮转时间就会顺延。
  * 本脚本作为采集器的额外任务运行（每 5 分钟一次，睡眠唤醒后随下一轮 sync 自动补跑）。
- * 平时依靠本地额度缓存与会话文件判断窗口是否到期或处于未开窗状态（`0\t0`）；
- * 当某已启用 Antigravity 账号的额度缓存缺失或陈旧时，按带随机抖动的间隔（默认 50–80 分钟）
- * 发一次只读 `agy usage --json` 刷新缓存（不调用模型、不消耗额度），以便及时发现上游中途重置。
+ * 平时默认仅依靠本地额度缓存与会话文件判断窗口是否到期或处于未开窗状态（`0\t0`），
+ * 不对闲置账号主动发起只读 `agy usage --json` 轮询；需要提前发现上游中途重置时，
+ * 可在 `config.json` 中显式开启 `idleUsageRefresh: true`（或传入 `--idle-usage-refresh` /
+ * `METERLEAF_WARMUP_IDLE_USAGE_REFRESH=1`），按带随机抖动的间隔（默认 50–80 分钟）刷新缓存。
+ * 每轮默认最多处理 1 个 Antigravity 账号（`maxPerRound: 1`），跳过交互式 CLI 活跃账号，
+ * 并自动遵守采集器 `excludedDirs`（`METERLEAF_EXCLUDED_DIRS_JSON` 或同级配置目录）。
  * 未开窗目标（`resetEpoch === 0`）按 30 分钟冷却重试，避免上游持续返回未开窗时每 5 分钟刷屏。
  *
  * 窗口与账号开关可在状态目录的 `config.json`（或环境变量 `METERLEAF_WARMUP_CONFIG` 指定路径）
@@ -18,7 +21,7 @@
  * `METERLEAF_WARMUP_5H=1`）开启全部 5 小时预热。
  * 优先级：配置文件账号/池明确项 > 命令行参数与环境变量 > 配置文件 `defaults` > 内置默认。
  *
- * 用法: bun scripts/quota-warmup.ts [--dry-run] [--codex-5h] [--include-5h]
+ * 用法: bun scripts/quota-warmup.ts [--dry-run] [--codex-5h] [--include-5h] [--idle-usage-refresh]
  */
 import {
   accessSync,
@@ -31,13 +34,14 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 
 type Env = Record<string, string | undefined>;
 
@@ -59,8 +63,8 @@ export type CodexWindowKey = "five-hour" | "seven-day";
 
 /** Antigravity 各额度池最廉价的模型；主模型不可用时顺序回退备选模型。 */
 export const AGY_POOL_MODELS: Record<"gemini" | "3p", readonly string[]> = {
-  gemini: ["gemini-3.8-flash-low"],
-  "3p": ["gpt-oss-120b-medium", "claude-sonnet-5-5-low"],
+  gemini: ["gemini-4-hydrogen-low", "gemini-4-neon-low", "gemini-4-carbon-low"],
+  "3p": ["claude-sonnet-5-5-low", "claude-opus-5-5-low"],
 };
 
 /** Codex OpenAI 通道最廉价的模型（$0.10/M 输入，2.5 credits/M 输入）。 */
@@ -71,9 +75,18 @@ const COMMAND_TIMEOUT_MS = 45_000;
 /** 未开窗目标（resetEpoch === 0）预热后的冷却秒数，避免上游迟迟不返回重置时间时每 5 分钟重复预热。 */
 export const UNOPENED_WARMUP_COOLDOWN_SEC = 30 * 60;
 
+/** 关闭 refreshAfterWarmup 时未开窗目标的冷却秒数（大于采集器 50–75 分钟刷新冷却，避免采集器刷回新周期前重复预热）。 */
+export const UNOPENED_WARMUP_NO_REFRESH_COOLDOWN_SEC = 90 * 60;
+
 /** Antigravity 闲置账号只读 /usage 刷新的默认随机抖动区间（分钟）。 */
 export const DEFAULT_USAGE_REFRESH_MIN_MINUTES = 50;
 export const DEFAULT_USAGE_REFRESH_MAX_MINUTES = 80;
+
+/** 单轮最多执行网络探活或预热的 Antigravity 账号数，防止唤醒后同 IP 多号连发。 */
+export const DEFAULT_MAX_PER_ROUND = 1;
+
+/** 交互式 CLI 活跃判定窗口（毫秒），与采集器 agy.ts 保持一致。 */
+const AGY_CLI_ACTIVE_WINDOW_MS = 20 * 60_000;
 
 const quotaBuckets: Record<string, AgyWindowKey> = {
   "gemini-5h": "gemini_5h",
@@ -133,12 +146,15 @@ export interface WarmupReport {
   eligible: WarmupTarget[];
   actions: WarmupAction[];
   skippedHandled: string[];
+  skippedActiveCli: string[];
+  deferredAccounts: string[];
 }
 
 export interface WindowRuleConfig {
   enabled?: boolean;
   "5h"?: boolean;
   "7d"?: boolean;
+  idleUsageRefresh?: boolean;
 }
 
 export interface AgyAccountRuleConfig extends WindowRuleConfig {
@@ -151,7 +167,25 @@ export interface UsageRefreshMinutesConfig {
   max?: number;
 }
 
+export interface WarmupModelsConfig {
+  gemini?: string[];
+  "3p"?: string[];
+  codex?: string;
+}
+
 export interface WarmupConfig {
+  /** 是否允许对闲置 Antigravity 账号按 usageRefreshMinutes 定期执行只读 agy usage --json；默认 false（仅按本地到期时间开窗）。 */
+  idleUsageRefresh?: boolean;
+  /** 单轮最多执行网络操作（巡检或预热）的 Antigravity 账号数；默认 1。 */
+  maxPerRound?: number;
+  /** 预热发出模型请求后是否立即执行一次 agy usage --json 写回新重置时间；默认 true（采集器已开启 quotaRefresh 时可设为 false）。 */
+  refreshAfterWarmup?: boolean;
+  /** 是否跳过正在交互式 CLI 中活跃运行的 Antigravity 账号；默认 true。 */
+  skipActiveCli?: boolean;
+  /** 可选：覆写各池预热模型列表（上游模型上下线时无需改脚本即可切换）。 */
+  models?: WarmupModelsConfig;
+  /** 可选：需要排除的绝对目录列表（与采集器 excludedDirs 合并生效，覆盖 Antigravity 实例与 Codex 目录）。 */
+  excludedDirs?: string[];
   usageRefreshMinutes?: UsageRefreshMinutesConfig;
   defaults?: WindowRuleConfig;
   accounts?: Record<string, AgyAccountRuleConfig>;
@@ -239,6 +273,9 @@ function parseWindowRule(raw: unknown): WindowRuleConfig | undefined {
   if (typeof obj.enabled === "boolean") rule.enabled = obj.enabled;
   if (typeof obj["5h"] === "boolean") rule["5h"] = obj["5h"];
   if (typeof obj["7d"] === "boolean") rule["7d"] = obj["7d"];
+  if (typeof obj.idleUsageRefresh === "boolean") {
+    rule.idleUsageRefresh = obj.idleUsageRefresh;
+  }
   return rule;
 }
 
@@ -280,6 +317,54 @@ export function loadWarmupConfig(path: string): WarmupConfig {
   }
   const obj = parsed as Record<string, unknown>;
   const config: WarmupConfig = {};
+  if (typeof obj.idleUsageRefresh === "boolean") {
+    config.idleUsageRefresh = obj.idleUsageRefresh;
+  }
+  if (
+    typeof obj.maxPerRound === "number" &&
+    Number.isInteger(obj.maxPerRound) &&
+    obj.maxPerRound >= 1
+  ) {
+    config.maxPerRound = obj.maxPerRound;
+  }
+  if (typeof obj.refreshAfterWarmup === "boolean") {
+    config.refreshAfterWarmup = obj.refreshAfterWarmup;
+  }
+  if (typeof obj.skipActiveCli === "boolean") {
+    config.skipActiveCli = obj.skipActiveCli;
+  }
+  if (
+    obj.models &&
+    typeof obj.models === "object" &&
+    !Array.isArray(obj.models)
+  ) {
+    const rawModels = obj.models as Record<string, unknown>;
+    const models: WarmupModelsConfig = {};
+    const parseModelList = (value: unknown): string[] | undefined => {
+      if (typeof value === "string" && value.trim()) return [value.trim()];
+      if (Array.isArray(value)) {
+        const list = value
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        return list.length > 0 ? list : undefined;
+      }
+      return undefined;
+    };
+    const geminiModels = parseModelList(rawModels.gemini);
+    if (geminiModels) models.gemini = geminiModels;
+    const thirdPartyModels = parseModelList(rawModels["3p"]);
+    if (thirdPartyModels) models["3p"] = thirdPartyModels;
+    if (typeof rawModels.codex === "string" && rawModels.codex.trim()) {
+      models.codex = rawModels.codex.trim();
+    }
+    if (Object.keys(models).length > 0) config.models = models;
+  }
+  if (Array.isArray(obj.excludedDirs)) {
+    config.excludedDirs = obj.excludedDirs.filter(
+      (dir): dir is string => typeof dir === "string" && dir.startsWith("/"),
+    );
+  }
   if (
     obj.usageRefreshMinutes &&
     typeof obj.usageRefreshMinutes === "object" &&
@@ -371,7 +456,127 @@ function findAgyAccountRule(
   if (profileName !== null) {
     return accounts[`agy:@${profileName}`] ?? accounts[`agy:${profileName}`];
   }
-  return undefined;
+  return accounts["agy:default"] ?? accounts["agy:@default"];
+}
+
+function canonicalPath(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function normalizeExcludedDirs(dirs: readonly string[]): string[] {
+  const result = new Set<string>();
+  for (const raw of dirs) {
+    if (!raw.startsWith("/")) continue;
+    const resolved = resolve(raw);
+    result.add(resolved);
+    const real = canonicalPath(resolved);
+    if (real !== resolved) result.add(real);
+  }
+  return [...result];
+}
+
+function isPathExcluded(
+  targetPath: string,
+  normalizedExcluded: readonly string[],
+): boolean {
+  if (normalizedExcluded.length === 0) return false;
+  const resolved = resolve(targetPath);
+  const real = canonicalPath(resolved);
+  const matches = (candidate: string, excluded: string) =>
+    candidate === excluded ||
+    (excluded === sep
+      ? candidate.startsWith(sep)
+      : candidate.startsWith(`${excluded}${sep}`));
+  return normalizedExcluded.some(
+    (excluded) =>
+      matches(resolved, excluded) ||
+      (real !== resolved && matches(real, excluded)),
+  );
+}
+
+/** 从采集器任务环境变量或同级采集器 config.json 读取排除目录，并与 warmup 配置合并。 */
+function loadEffectiveExcludedDirs(
+  env: Env,
+  stateDirectory: string,
+  configExcludedDirs: readonly string[] | undefined,
+): string[] {
+  const combined: string[] = [...(configExcludedDirs ?? [])];
+  if (env.METERLEAF_EXCLUDED_DIRS_JSON !== undefined) {
+    try {
+      const parsed = JSON.parse(env.METERLEAF_EXCLUDED_DIRS_JSON) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "string" && item.startsWith("/")) {
+            combined.push(item);
+          }
+        }
+      }
+    } catch {
+      // 环境变量格式无效时忽略。
+    }
+  } else {
+    // 手动独立运行（如 --dry-run）时，尝试从上级采集器 config.json 继承 excludedDirs。
+    const parentConfigPath = resolve(stateDirectory, "..", "..", "config.json");
+    try {
+      const parsed = JSON.parse(readFileSync(parentConfigPath, "utf8")) as {
+        excludedDirs?: unknown;
+      } | null;
+      if (Array.isArray(parsed?.excludedDirs)) {
+        for (const item of parsed.excludedDirs) {
+          if (typeof item === "string" && item.startsWith("/")) {
+            combined.push(item);
+          }
+        }
+      }
+    } catch {
+      // 无采集器配置或不可读时忽略。
+    }
+  }
+  return normalizeExcludedDirs(combined);
+}
+
+/** 交互式 CLI 写 log/cli-*.log，ACP 写 log/acp-server-*.log；20 分钟内 CLI 活跃且不早于 ACP 时跳过。 */
+export function isAgyInstanceActiveInCli(
+  appDataDir: string,
+  nowMs: number,
+): boolean {
+  const logDir = join(appDataDir, "log");
+  let entries: string[];
+  try {
+    entries = readdirSync(logDir);
+  } catch {
+    return false;
+  }
+  let latestCliMs: number | null = null;
+  let latestAcpMs: number | null = null;
+  for (const name of entries) {
+    if (!name.endsWith(".log")) continue;
+    const isCli = name.startsWith("cli-");
+    const isAcp = !isCli && name.startsWith("acp-server-");
+    if (!isCli && !isAcp) continue;
+    let mtimeMs: number;
+    try {
+      const st = statSync(join(logDir, name));
+      if (!st.isFile()) continue;
+      mtimeMs = st.mtimeMs;
+    } catch {
+      continue;
+    }
+    if (isCli) {
+      if (latestCliMs === null || mtimeMs > latestCliMs) latestCliMs = mtimeMs;
+    } else if (latestAcpMs === null || mtimeMs > latestAcpMs) {
+      latestAcpMs = mtimeMs;
+    }
+  }
+  if (latestCliMs === null) return false;
+  const cliAge = nowMs - latestCliMs;
+  if (cliAge < 0 || cliAge >= AGY_CLI_ACTIVE_WINDOW_MS) return false;
+  return latestAcpMs === null || latestCliMs >= latestAcpMs;
 }
 
 function findCodexAccountRule(
@@ -1007,6 +1212,7 @@ export interface WarmupOptions {
   dryRun?: boolean;
   include5h?: boolean;
   includeCodex5h?: boolean;
+  idleUsageRefresh?: boolean;
   now?: () => Date;
   random?: () => number;
   pickPrompt?: (prompts: readonly string[]) => string;
@@ -1018,13 +1224,17 @@ export async function runWarmup(
   options: WarmupOptions = {},
 ): Promise<WarmupReport> {
   const now = options.now ?? (() => new Date());
-  const nowSec = Math.floor(now().getTime() / 1000);
+  const nowMs = now().getTime();
+  const nowSec = Math.floor(nowMs / 1000);
   const random = options.random ?? Math.random;
   const cliInclude5h =
     options.include5h ?? parseOptionalEnvFlag(env.METERLEAF_WARMUP_5H);
   const cliIncludeCodex5h =
     options.includeCodex5h ??
     parseOptionalEnvFlag(env.METERLEAF_WARMUP_CODEX_5H);
+  const cliIdleUsageRefresh =
+    options.idleUsageRefresh ??
+    parseOptionalEnvFlag(env.METERLEAF_WARMUP_IDLE_USAGE_REFRESH);
   const pickPrompt =
     options.pickPrompt ??
     ((prompts) => prompts[Math.floor(Math.random() * prompts.length)]!);
@@ -1033,6 +1243,22 @@ export async function runWarmup(
   const stateDirectory = stateDir(env);
   mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
   const config = loadWarmupConfig(configFilePath(env, stateDirectory));
+  const excludedDirs = loadEffectiveExcludedDirs(
+    env,
+    stateDirectory,
+    config.excludedDirs,
+  );
+  const maxPerRound = config.maxPerRound ?? DEFAULT_MAX_PER_ROUND;
+  const refreshAfterWarmup = config.refreshAfterWarmup ?? true;
+  const skipActiveCli = config.skipActiveCli ?? true;
+  const agyPoolModels: Record<"gemini" | "3p", readonly string[]> = {
+    gemini: config.models?.gemini ?? AGY_POOL_MODELS.gemini,
+    "3p": config.models?.["3p"] ?? AGY_POOL_MODELS["3p"],
+  };
+  const codexModel = config.models?.codex ?? CODEX_WARMUP_MODEL;
+  const unopenedCooldownSec = refreshAfterWarmup
+    ? UNOPENED_WARMUP_COOLDOWN_SEC
+    : UNOPENED_WARMUP_NO_REFRESH_COOLDOWN_SEC;
   const { minSec: refreshMinSec, maxSec: refreshMaxSec } =
     resolveUsageRefreshBoundsSec(config.usageRefreshMinutes);
   const statePath = join(stateDirectory, "state.json");
@@ -1040,7 +1266,11 @@ export async function runWarmup(
 
   const statusDir = statuslineDir(env);
   const defaultConvDir = conversationsDir(env);
-  const instances = discoverAgyInstances(defaultConvDir, statusDir);
+  const instances = discoverAgyInstances(defaultConvDir, statusDir).filter(
+    (instance) =>
+      !isPathExcluded(instance.appDataDir, excludedDirs) &&
+      !isPathExcluded(instance.conversationsDir, excludedDirs),
+  );
 
   const report: WarmupReport = {
     checkedAgyAccounts: [],
@@ -1049,10 +1279,13 @@ export async function runWarmup(
     eligible: [],
     actions: [],
     skippedHandled: [],
+    skippedActiveCli: [],
+    deferredAccounts: [],
   };
 
   let stateModified = false;
   const unopenedTargetKeys = new Set<string>();
+  const agyRoundAccounts = new Set<string>();
 
   // 1. 收集 Antigravity 各实例已到期或未开窗的池子（同一池子的 weekly 与 5h 共用一次请求）。
   const seenAgyLabels = new Set<string>();
@@ -1088,11 +1321,22 @@ export async function runWarmup(
     // 账号停用或全部池子窗口均关闭时，跳过陈旧 /usage 巡检与全部预热。
     if (!accountActive) continue;
 
-    const quotaPath = join(statusDir, `quota-${label}.tsv`);
+    if (skipActiveCli && isAgyInstanceActiveInCli(instance.appDataDir, nowMs)) {
+      report.skippedActiveCli.push(label);
+      continue;
+    }
 
-    // 闲置账号的本地缓存可能保留旧的未来重置时间，无法发现上游中途重置；
-    // 缓存缺失或 mtime 超过最小刷新阈值且到达该账号的随机抖动时间点时，做一次只读 /usage 刷新。
-    if (!options.dryRun) {
+    const quotaPath = join(statusDir, `quota-${label}.tsv`);
+    const accountIdleRefresh =
+      accountRule?.idleUsageRefresh ??
+      cliIdleUsageRefresh ??
+      config.defaults?.idleUsageRefresh ??
+      config.idleUsageRefresh ??
+      false;
+
+    // 仅当显式开启 idleUsageRefresh 时，对缓存缺失或陈旧的闲置账号按随机抖动间隔执行只读 /usage 巡检，
+    // 且计入本轮 maxPerRound 上限；默认关闭，平时仅按本地缓存的已知到期时间开窗。
+    if (!options.dryRun && accountIdleRefresh) {
       let fileMtimeSec: number | null = null;
       try {
         const st = statSync(quotaPath);
@@ -1108,23 +1352,33 @@ export async function runWarmup(
         nowSec >= nextRefreshAt ||
         nextRefreshAt - nowSec > refreshMaxSec;
       if (cacheStale && refreshDue) {
-        const intervalSec = pickUsageRefreshIntervalSec(
-          refreshMinSec,
-          refreshMaxSec,
-          random,
-        );
-        state.nextUsageRefreshAt[label] = nowSec + intervalSec;
-        stateModified = true;
-        const refreshed = await refreshStaleAgyQuota(
-          instance,
-          label,
-          statusDir,
-          env,
-          runner,
-          nowSec,
-        );
-        if (refreshed) {
-          report.refreshedAgyAccounts.push(label);
+        if (
+          !agyRoundAccounts.has(label) &&
+          agyRoundAccounts.size >= maxPerRound
+        ) {
+          if (!report.deferredAccounts.includes(label)) {
+            report.deferredAccounts.push(label);
+          }
+        } else {
+          agyRoundAccounts.add(label);
+          const intervalSec = pickUsageRefreshIntervalSec(
+            refreshMinSec,
+            refreshMaxSec,
+            random,
+          );
+          state.nextUsageRefreshAt[label] = nowSec + intervalSec;
+          stateModified = true;
+          const refreshed = await refreshStaleAgyQuota(
+            instance,
+            label,
+            statusDir,
+            env,
+            runner,
+            nowSec,
+          );
+          if (refreshed) {
+            report.refreshedAgyAccounts.push(label);
+          }
         }
       }
     }
@@ -1170,7 +1424,7 @@ export async function runWarmup(
         pool,
         windows: candidates.map((c) => c.window),
         resetEpoch: maxResetEpoch,
-        models: AGY_POOL_MODELS[pool],
+        models: agyPoolModels[pool],
         instance,
       });
     }
@@ -1183,8 +1437,13 @@ export async function runWarmup(
     cliInclude5h,
     cliIncludeCodex5h,
   );
-  if (codexPolicy.enabled && (codexPolicy.fiveHour || codexPolicy.sevenDay)) {
-    const codexLimits = readLatestCodexLimits(codexHome(env));
+  const resolvedCodexHome = codexHome(env);
+  if (
+    codexPolicy.enabled &&
+    (codexPolicy.fiveHour || codexPolicy.sevenDay) &&
+    !isPathExcluded(resolvedCodexHome, excludedDirs)
+  ) {
+    const codexLimits = readLatestCodexLimits(resolvedCodexHome);
     if (codexLimits) {
       report.checkedCodex = true;
       const candidates: { window: CodexWindowKey; resetEpoch: number }[] = [];
@@ -1216,7 +1475,7 @@ export async function runWarmup(
           pool: "codex",
           windows: candidates.map((c) => c.window),
           resetEpoch: maxResetEpoch,
-          models: [CODEX_WARMUP_MODEL],
+          models: [codexModel],
         });
       }
     }
@@ -1242,11 +1501,24 @@ export async function runWarmup(
       if (
         lastUnopenedAt !== undefined &&
         nowSec >= lastUnopenedAt &&
-        nowSec - lastUnopenedAt < UNOPENED_WARMUP_COOLDOWN_SEC
+        nowSec - lastUnopenedAt < unopenedCooldownSec
       ) {
         report.skippedHandled.push(target.key);
         continue;
       }
+    }
+
+    if (target.provider === "agy") {
+      if (
+        !agyRoundAccounts.has(target.account) &&
+        agyRoundAccounts.size >= maxPerRound
+      ) {
+        if (!report.deferredAccounts.includes(target.account)) {
+          report.deferredAccounts.push(target.account);
+        }
+        continue;
+      }
+      agyRoundAccounts.add(target.account);
     }
 
     const prompt = pickPrompt(WARMUP_PROMPTS);
@@ -1270,7 +1542,14 @@ export async function runWarmup(
 
     const action =
       target.provider === "agy"
-        ? await warmupAgyTarget(target, prompt, statusDir, env, runner)
+        ? await warmupAgyTarget(
+            target,
+            prompt,
+            statusDir,
+            env,
+            runner,
+            refreshAfterWarmup,
+          )
         : await warmupCodexTarget(target, prompt, env, runner);
     report.actions.push(action);
     if (action.succeeded) {
@@ -1397,6 +1676,7 @@ async function warmupAgyTarget(
   statusDir: string,
   env: Env,
   runner: CommandRunner,
+  refreshAfterWarmup: boolean = true,
 ): Promise<WarmupAction> {
   const instance = target.instance!;
   const missingTokenError =
@@ -1505,8 +1785,9 @@ async function warmupAgyTarget(
     // 派发 /usage 前再次复核令牌，防止预热 await 期间令牌被移除后弹浏览器；
     // 紧随的 /usage 或写缓存失败只影响 refreshedQuota，不覆盖已成功的预热结果。
     const canRefresh =
-      instance.profileName === null ||
-      hasNonEmptyOAuthTokenFile(instance.appDataDir);
+      refreshAfterWarmup &&
+      (instance.profileName === null ||
+        hasNonEmptyOAuthTokenFile(instance.appDataDir));
     let refreshedQuota = false;
     if (canRefresh) {
       try {
@@ -1655,21 +1936,28 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const unknown = args.filter(
     (arg) =>
-      arg !== "--dry-run" && arg !== "--include-5h" && arg !== "--codex-5h",
+      arg !== "--dry-run" &&
+      arg !== "--include-5h" &&
+      arg !== "--codex-5h" &&
+      arg !== "--idle-usage-refresh",
   );
   if (unknown.length > 0) {
     console.error(
-      "用法: bun scripts/quota-warmup.ts [--dry-run] [--codex-5h] [--include-5h]",
+      "用法: bun scripts/quota-warmup.ts [--dry-run] [--codex-5h] [--include-5h] [--idle-usage-refresh]",
     );
     process.exit(2);
   }
   const dryRun = args.includes("--dry-run");
   const include5h = args.includes("--include-5h") ? true : undefined;
   const includeCodex5h = args.includes("--codex-5h") ? true : undefined;
+  const idleUsageRefresh = args.includes("--idle-usage-refresh")
+    ? true
+    : undefined;
   const report = await runWarmup(process.env, {
     dryRun,
     include5h,
     includeCodex5h,
+    idleUsageRefresh,
   });
   let failed = false;
   for (const action of report.actions) {

@@ -27,6 +27,7 @@ import {
 import { loginMoment } from "./claude-code/login";
 import { quotaSnapshot } from "./claude-code/quota";
 import type { ClaudeProfile } from "./config";
+import { isPathExcluded } from "./excluded-dirs";
 import {
   readStatuslineCache,
   statuslineQuotaSnapshot,
@@ -61,6 +62,8 @@ export interface CollectSources {
   claudeProfilesDir?: string | null;
   /** 可选：与 claudeProfilesDir 配合使用，按子目录名匹配 `<dir>/<name>.tsv` 作为状态栏额度缓存。 */
   claudeStatuslineCacheDir?: string | null;
+  /** 可选：需要排除的绝对目录列表（命中默认目录或额外账号目录时跳过）。 */
+  excludedDirs?: readonly string[];
 }
 
 /** 额外账户本轮的结果；默认账户仍使用 CollectReport 顶部字段。 */
@@ -187,6 +190,7 @@ interface ProfileDiscoveryResult {
 function scanClaudeProfiles(
   profilesDir: string,
   statuslineCacheDir?: string | null,
+  excludedDirs?: readonly string[],
 ): ProfileDiscoveryResult {
   const root = resolve(profilesDir);
   let entries;
@@ -210,6 +214,7 @@ function scanClaudeProfiles(
     if (entry.name.startsWith(".") || backupSegmentPattern.test(entry.name))
       continue;
     const configDir = join(root, entry.name);
+    if (isPathExcluded(configDir, excludedDirs)) continue;
     try {
       // 拒绝账号目录软链接，防止指向 profilesDir 之外的账户。
       if (!lstatSync(configDir).isDirectory()) continue;
@@ -258,8 +263,10 @@ function scanClaudeProfiles(
 export function discoverClaudeProfiles(
   profilesDir: string,
   statuslineCacheDir?: string | null,
+  excludedDirs?: readonly string[],
 ): ClaudeProfile[] {
-  return scanClaudeProfiles(profilesDir, statuslineCacheDir).profiles;
+  return scanClaudeProfiles(profilesDir, statuslineCacheDir, excludedDirs)
+    .profiles;
 }
 
 function listSessionFilesWithStatus(root: string): {
@@ -787,16 +794,25 @@ export function collect(
   const modelAccounts = sources.modelAccounts ?? [];
   state.setModelAccounts(modelAccounts);
   const rules = `${attributionRules}:${modelAccountsDigest(modelAccounts)}`;
+  const excludedDirs = sources.excludedDirs;
   const exclusive = Boolean(sources.claudeProfilesDir);
+  const defaultExcluded =
+    !exclusive &&
+    (isPathExcluded(dirname(resolve(sources.projectsDir)), excludedDirs) ||
+      isPathExcluded(sources.projectsDir, excludedDirs));
+  const skipDefault = exclusive || defaultExcluded;
   const discovery = exclusive
     ? scanClaudeProfiles(
         sources.claudeProfilesDir!,
         sources.claudeStatuslineCacheDir ?? null,
+        excludedDirs,
       )
     : null;
   const profiles = discovery
     ? discovery.profiles
-    : (sources.claudeProfiles ?? []);
+    : (sources.claudeProfiles ?? []).filter(
+        (profile) => !isPathExcluded(profile.configDir, excludedDirs),
+      );
   if (discovery) {
     report.profilesRootReadable = discovery.rootReadable;
     report.profilesDiscoveryComplete = discovery.complete;
@@ -804,7 +820,7 @@ export function collect(
     pruneStaleClaudeMeta(state, discovery);
   }
 
-  const snapshot = exclusive ? null : readClaudeJson(sources.claudeJson);
+  const snapshot = skipDefault ? null : readClaudeJson(sources.claudeJson);
   report.claudeJsonRead = snapshot !== null;
   if (snapshot?.account) {
     report.accountUuid = snapshot.account.accountUuid;
@@ -851,7 +867,9 @@ export function collect(
 
   const sessionScan = exclusive
     ? listProfileSessionFiles(profiles)
-    : { files: listSessionFiles(sources.projectsDir), complete: true };
+    : defaultExcluded
+      ? { files: [], complete: true }
+      : { files: listSessionFiles(sources.projectsDir), complete: true };
   const files = sessionScan.files;
   report.files = files.length;
   let earliestLogin: string | null = null;
@@ -861,24 +879,27 @@ export function collect(
       path,
       report,
       (at) => {
-        if (!exclusive && (earliestLogin === null || at < earliestLogin))
+        if (!skipDefault && (earliestLogin === null || at < earliestLogin))
           earliestLogin = at;
       },
-      { recordLoginHints: !exclusive },
+      { recordLoginHints: !skipDefault },
     );
   // 本轮新读到的登录线索可能改变此前文件里空档事件的归属。
-  if (!exclusive && earliestLogin !== null) {
+  if (!skipDefault && earliestLogin !== null) {
     const since = state.gapStart(earliestLogin);
     if (since !== null) report.reattributed += state.reattribute(since);
   }
-  // 独占模式下仅在目录与会话枚举均完整时清理缺失游标，避免临时权限或 IO 失败导致误清。
-  if (!exclusive || (discovery!.complete && sessionScan.complete)) {
+  // 独占模式下仅在目录与会话枚举均完整时清理缺失游标，避免临时权限或 IO 失败导致误清；默认目录被排除时保留既有游标。
+  if (
+    !defaultExcluded &&
+    (!exclusive || (discovery!.complete && sessionScan.complete))
+  ) {
     state.forgetMissingFiles(new Set(files));
   }
 
   // 先读状态栏缓存再确认账户，使采样时刻不晚于确认时刻。
   const cache =
-    !exclusive && sources.statuslineCache
+    !skipDefault && sources.statuslineCache
       ? readStatuslineCache(sources.statuslineCache)
       : undefined;
   if (snapshot?.account) {

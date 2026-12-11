@@ -236,24 +236,20 @@ describe("quota-warmup task script", () => {
       runner,
     });
 
-    // 应只触发 3 个目标：alice 的 3p_weekly、bob 的 gemini_weekly、codex 的 seven-day
+    // 默认 maxPerRound=1：第 1 轮先预热 alice 的 3p_weekly 与 codex 的 seven-day，bob 顺延下一轮；
     // alice 的 gemini_5h 虽然到期，但默认不开启 5h 预热，不应触发
     expect(report.actions.map((a) => a.key)).toEqual([
       "agy:alice:3p",
-      "agy:bob:gemini",
       "codex:default",
     ]);
+    expect(report.deferredAccounts).toEqual(["bob"]);
     expect(report.actions.every((a) => a.succeeded)).toBe(true);
-    expect(chosenPrompts).toEqual([
-      WARMUP_PROMPTS[0]!,
-      WARMUP_PROMPTS[1]!,
-      WARMUP_PROMPTS[2]!,
-    ]);
+    expect(chosenPrompts).toEqual([WARMUP_PROMPTS[0]!, WARMUP_PROMPTS[1]!]);
 
     // 检查命令参数与最廉价模型选择
     // 1. alice 3p prompt + usage --json
     expect(calls[0]!.argv).toContain("--model");
-    expect(calls[0]!.argv).toContain(AGY_POOL_MODELS["3p"][0]!); // gpt-oss-120b-medium
+    expect(calls[0]!.argv).toContain(AGY_POOL_MODELS["3p"][0]!); // claude-sonnet-5-5-low
     expect(calls[0]!.argv).not.toContain("--app_data_dir");
     expect(calls[1]!.argv.slice(-2)).toEqual(["usage", "--json"]);
     expect(calls[1]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
@@ -262,28 +258,16 @@ describe("quota-warmup task script", () => {
     );
     expect(calls[1]!.argv).not.toContain("-p");
 
-    // 2. bob (@work) gemini prompt + usage --json，必须带 WSL_INTEROP=1 与 --app_data_dir antigravity-cli-work
-    expect(calls[2]!.env.WSL_INTEROP).toBe("1");
-    expect(calls[2]!.argv).toContain("--app_data_dir");
-    expect(calls[2]!.argv).toContain("antigravity-cli-work");
-    expect(calls[2]!.argv).toContain(AGY_POOL_MODELS.gemini[0]!); // gemini-3.8-flash-low
-    expect(calls[3]!.argv.slice(-2)).toEqual(["usage", "--json"]);
-    expect(calls[3]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
-    expect(calls[3]!.argv.indexOf("--log-file")).toBeLessThan(
-      calls[3]!.argv.indexOf("usage"),
-    );
-    expect(calls[3]!.argv).not.toContain("-p");
-
-    // 3. codex exec，必须指定 openai 通道、gpt-6-luna 与 low effort，且不带 --ephemeral 以便采集器读取新额度
-    expect(calls[4]!.argv[0]).toBe(sb.codexBin);
-    expect(calls[4]!.argv).toContain("exec");
-    expect(calls[4]!.argv).toContain("--ignore-user-config");
-    expect(calls[4]!.argv).toContain('model_provider="openai"');
-    expect(calls[4]!.argv).toContain(`model="${CODEX_WARMUP_MODEL}"`);
-    expect(calls[4]!.argv).toContain(
+    // 2. codex exec，必须指定 openai 通道、gpt-6-luna 与 low effort，且不带 --ephemeral 以便采集器读取新额度
+    expect(calls[2]!.argv[0]).toBe(sb.codexBin);
+    expect(calls[2]!.argv).toContain("exec");
+    expect(calls[2]!.argv).toContain("--ignore-user-config");
+    expect(calls[2]!.argv).toContain('model_provider="openai"');
+    expect(calls[2]!.argv).toContain(`model="${CODEX_WARMUP_MODEL}"`);
+    expect(calls[2]!.argv).toContain(
       'base_instructions="Reply with one word only and do not call any tools."',
     );
-    expect(calls[4]!.argv).not.toContain("--ephemeral");
+    expect(calls[2]!.argv).not.toContain("--ephemeral");
 
     // 检查状态栏 TSV 已被更新为新周期，且保留了 plan 行
     const updatedAlice = readFileSync(
@@ -293,13 +277,43 @@ describe("quota-warmup task script", () => {
     expect(updatedAlice).toContain(`3p_weekly\t0\t${nowSec + 604800}`);
     expect(updatedAlice).toContain("plan\tGoogle AI Ultra\t-");
 
-    // 紧接着再跑一轮（即使还没刷新 TSV 的 codex），因为 state.json 已记录 handled，不会重复预热
+    // 第 2 轮：codex 已在 state.json 中记为 handled 跳过；顺延的 bob (@work) 本轮完成预热
     const secondReport = await runWarmup(sb.env, {
       now: () => new Date((nowSec + 60) * 1000),
+      pickPrompt: (prompts) => {
+        const p = prompts[promptIdx % prompts.length]!;
+        promptIdx += 1;
+        chosenPrompts.push(p);
+        return p;
+      },
       runner,
     });
-    expect(secondReport.actions).toHaveLength(0);
+    expect(secondReport.actions.map((a) => a.key)).toEqual(["agy:bob:gemini"]);
     expect(secondReport.skippedHandled).toContain("codex:default");
+    expect(chosenPrompts).toEqual([
+      WARMUP_PROMPTS[0]!,
+      WARMUP_PROMPTS[1]!,
+      WARMUP_PROMPTS[2]!,
+    ]);
+    // bob (@work) gemini prompt + usage --json，必须带 WSL_INTEROP=1 与 --app_data_dir antigravity-cli-work
+    expect(calls[3]!.env.WSL_INTEROP).toBe("1");
+    expect(calls[3]!.argv).toContain("--app_data_dir");
+    expect(calls[3]!.argv).toContain("antigravity-cli-work");
+    expect(calls[3]!.argv).toContain(AGY_POOL_MODELS.gemini[0]!); // gemini-4-hydrogen-low
+    expect(calls[4]!.argv.slice(-2)).toEqual(["usage", "--json"]);
+    expect(calls[4]!.argv.indexOf("--log-file")).toBeGreaterThan(-1);
+    expect(calls[4]!.argv.indexOf("--log-file")).toBeLessThan(
+      calls[4]!.argv.indexOf("usage"),
+    );
+    expect(calls[4]!.argv).not.toContain("-p");
+
+    // 第 3 轮：全部已处理，不再重复预热
+    const thirdReport = await runWarmup(sb.env, {
+      now: () => new Date((nowSec + 120) * 1000),
+      runner,
+    });
+    expect(thirdReport.actions).toHaveLength(0);
+    expect(thirdReport.skippedHandled).toContain("codex:default");
   });
 
   test("supports --codex-5h for Codex 5h without enabling Agy 5h, and --include-5h with 3p model fallback", async () => {
@@ -333,7 +347,7 @@ describe("quota-warmup task script", () => {
       if (modelIdx !== -1) {
         const model = argv[modelIdx + 1]!;
         attemptedModels.push(model);
-        if (model === "gpt-oss-120b-medium") {
+        if (model === AGY_POOL_MODELS["3p"][0]) {
           return { exitCode: 1, stdout: "", logText: "" };
         }
       }
@@ -350,7 +364,7 @@ describe("quota-warmup task script", () => {
       ["codex:default", ["five-hour"]],
     ]);
 
-    // 开启 METERLEAF_WARMUP_5H=1 时，alice 的 3p_5h 也触发并从 gpt-oss-120b-medium 回退到 claude-sonnet-5-5-low
+    // 开启 METERLEAF_WARMUP_5H=1 时，alice 的 3p_5h 也触发并从 claude-sonnet-5-5-low 回退到 claude-opus-5-5-low
     const report = await runWarmup(
       { ...sb.env, METERLEAF_WARMUP_5H: "1" },
       {
@@ -362,10 +376,10 @@ describe("quota-warmup task script", () => {
     expect(report.actions).toHaveLength(1);
     expect(report.actions[0]!.windows).toEqual(["3p_5h"]);
     expect(report.actions[0]!.succeeded).toBe(true);
-    expect(report.actions[0]!.model).toBe("claude-sonnet-5-5-low");
+    expect(report.actions[0]!.model).toBe(AGY_POOL_MODELS["3p"][1]);
     expect(attemptedModels).toEqual([
-      "gpt-oss-120b-medium",
-      "claude-sonnet-5-5-low",
+      AGY_POOL_MODELS["3p"][0],
+      AGY_POOL_MODELS["3p"][1],
     ]);
   });
 
@@ -393,7 +407,7 @@ describe("quota-warmup task script", () => {
     });
     expect(first.actions).toHaveLength(1);
     expect(first.actions[0]!.succeeded).toBe(false);
-    expect(runCount).toBe(1);
+    expect(runCount).toBe(AGY_POOL_MODELS.gemini.length);
 
     // 下一轮任务运行网络恢复：立即重试成功并记录 handled
     shouldFail = false;
@@ -403,7 +417,7 @@ describe("quota-warmup task script", () => {
     });
     expect(second.actions).toHaveLength(1);
     expect(second.actions[0]!.succeeded).toBe(true);
-    expect(runCount).toBe(2);
+    expect(runCount).toBe(AGY_POOL_MODELS.gemini.length + 1);
   });
 
   test("parseUsageBuckets treats a reset a full window ahead of the query as unopened", () => {
@@ -891,6 +905,12 @@ describe("quota-warmup task script", () => {
       return { exitCode: 0, stdout: "ok\n", logText: "" };
     };
 
+    // 显式开启闲置巡检与单轮 2 账号以验证双账号抖动逻辑
+    writeFileSync(
+      join(sb.stateDir, "config.json"),
+      JSON.stringify({ idleUsageRefresh: true, maxPerRound: 2 }),
+    );
+
     // dry-run 不发起任何 /usage 或预热命令
     const dryReport = await runWarmup(sb.env, {
       dryRun: true,
@@ -1012,6 +1032,7 @@ describe("quota-warmup task script", () => {
     };
 
     const report = await runWarmup(sb.env, {
+      idleUsageRefresh: true,
       now: () => new Date(nowSec * 1000),
       random: () => 0,
       runner,
@@ -1042,6 +1063,7 @@ describe("quota-warmup task script", () => {
       new Date((laterSec - 60) * 1000),
     );
     const later = await runWarmup(sb.env, {
+      idleUsageRefresh: true,
       now: () => new Date(laterSec * 1000),
       random: () => 0,
       runner,
@@ -1056,10 +1078,11 @@ describe("quota-warmup task script", () => {
     const nowSec = 1_800_000_000;
     const staleMtime = new Date((nowSec - 7200) * 1000);
 
-    // 自定义抖动区间 20-40 分钟
+    // 显式开启闲置巡检，自定义抖动区间 20-40 分钟
     writeFileSync(
       join(sb.stateDir, "config.json"),
       JSON.stringify({
+        idleUsageRefresh: true,
         usageRefreshMinutes: { min: 20, max: 40 },
       }),
     );
@@ -1185,6 +1208,7 @@ describe("quota-warmup task script", () => {
     writeFileSync(
       customConfigPath,
       JSON.stringify({
+        maxPerRound: 4,
         defaults: { enabled: true, "5h": false, "7d": true },
         accounts: {
           codex: { enabled: true, "5h": false, "7d": true },
@@ -1238,6 +1262,7 @@ describe("quota-warmup task script", () => {
     writeFileSync(
       customConfigPath,
       JSON.stringify({
+        maxPerRound: 4,
         defaults: { enabled: true, "5h": false, "7d": false },
         accounts: {
           codex: { enabled: false },
@@ -1398,5 +1423,200 @@ describe("quota-warmup task script", () => {
     const bobAction = report.actions.find((a) => a.key === "agy:bob:gemini");
     expect(bobAction?.succeeded).toBe(true);
     expect(bobAction?.refreshedQuota).toBe(false);
+  });
+
+  test("defaults to expiration-only mode (no idle /usage polling), skips active CLI, and supports refreshAfterWarmup: false", async () => {
+    const sb = createSandbox();
+    const nowSec = 1_800_000_000;
+    const staleMtime = new Date((nowSec - 7200) * 1000);
+
+    // alice 缓存非常陈旧但未到期；bob 缓存已到期；默认 idleUsageRefresh=false 不应触发任何只读 /usage
+    const aliceQuota = join(sb.statuslineDir, "quota-alice.tsv");
+    writeFileSync(
+      aliceQuota,
+      `gemini_weekly\t10\t${nowSec + 86_400}\n3p_weekly\t10\t${nowSec + 86_400}\n`,
+    );
+    utimesSync(aliceQuota, staleMtime, staleMtime);
+
+    const bobQuota = join(sb.statuslineDir, "quota-bob.tsv");
+    writeFileSync(
+      bobQuota,
+      `gemini_weekly\t90\t${nowSec - 60}\n3p_weekly\t10\t${nowSec + 86_400}\n`,
+    );
+    utimesSync(bobQuota, staleMtime, staleMtime);
+
+    // 让 bob 处于交互式 CLI 活跃（最近 5 分钟内写了 cli-*.log）
+    const workLogDir = join(
+      sb.root,
+      "home",
+      ".gemini",
+      "antigravity-cli-work",
+      "log",
+    );
+    mkdirSync(workLogDir, { recursive: true });
+    const cliLog = join(workLogDir, "cli-1.log");
+    writeFileSync(cliLog, "active\n");
+    const activeTime = new Date((nowSec - 5 * 60) * 1000);
+    utimesSync(cliLog, activeTime, activeTime);
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    const first = await runWarmup(sb.env, {
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(first.refreshedAgyAccounts).toEqual([]);
+    expect(first.skippedActiveCli).toEqual(["bob"]);
+    expect(first.actions).toEqual([]);
+    expect(calls).toHaveLength(0);
+
+    // 较新的 acp-server-*.log 说明已切到无头 ACP，恢复允许预热；同时配置 refreshAfterWarmup: false
+    const acpLog = join(workLogDir, "acp-server-1.log");
+    writeFileSync(acpLog, "acp\n");
+    const newerTime = new Date((nowSec - 60) * 1000);
+    utimesSync(acpLog, newerTime, newerTime);
+    writeFileSync(
+      join(sb.stateDir, "config.json"),
+      JSON.stringify({
+        refreshAfterWarmup: false,
+      }),
+    );
+
+    const second = await runWarmup(sb.env, {
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(second.skippedActiveCli).toEqual([]);
+    expect(second.actions).toHaveLength(1);
+    expect(second.actions[0]).toMatchObject({
+      key: "agy:bob:gemini",
+      succeeded: true,
+      refreshedQuota: false,
+    });
+    // 仅发了一次模型预热，未紧跟 agy usage --json
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.includes("usage")).toBe(false);
+
+    // 下一轮即便 TSV 还没更新，state.handled 已记录，不会重复预热
+    const third = await runWarmup(sb.env, {
+      now: () => new Date((nowSec + 60) * 1000),
+      runner,
+    });
+    expect(third.actions).toHaveLength(0);
+    expect(third.skippedHandled).toContain("agy:bob:gemini");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("honors excludedDirs from env, parent collector config, and supports agy:default rule", async () => {
+    const sb = createSandbox();
+    const nowSec = 1_800_000_000;
+    const freshMtime = new Date((nowSec - 60) * 1000);
+
+    for (const name of ["quota-alice.tsv", "quota-bob.tsv"]) {
+      const file = join(sb.statuslineDir, name);
+      writeFileSync(file, `gemini_weekly\t90\t${nowSec - 60}\n`);
+      utimesSync(file, freshMtime, freshMtime);
+    }
+    writeCodexRollout(join(sb.codexSessions, "rollout-1.jsonl"), {
+      timestamp: new Date((nowSec - 10) * 1000).toISOString(),
+      fiveHourReset: nowSec + 3600,
+      sevenDayReset: nowSec - 60,
+    });
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    // 通过 METERLEAF_EXCLUDED_DIRS_JSON 排除 work 与 codex，并用 agy:default 关闭默认实例
+    const workDir = join(sb.root, "home", ".gemini", "antigravity-cli-work");
+    const codexDir = join(sb.root, "home", ".codex");
+    writeFileSync(
+      join(sb.stateDir, "config.json"),
+      JSON.stringify({
+        accounts: { "agy:default": { enabled: false } },
+      }),
+    );
+
+    const r1 = await runWarmup(
+      {
+        ...sb.env,
+        METERLEAF_EXCLUDED_DIRS_JSON: JSON.stringify([workDir, codexDir]),
+      },
+      { now: () => new Date(nowSec * 1000), runner },
+    );
+    expect(r1.checkedAgyAccounts).toEqual([]);
+    expect(r1.checkedCodex).toBe(false);
+    expect(r1.actions).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+
+    // 不设 METERLEAF_EXCLUDED_DIRS_JSON 时，自动从上级采集器 config.json 继承 excludedDirs
+    const collectorDataDir = join(sb.root, "collector-data");
+    const nestedStateDir = join(collectorDataDir, "tasks", "quota-warmup");
+    mkdirSync(nestedStateDir, { recursive: true });
+    writeFileSync(
+      join(collectorDataDir, "config.json"),
+      JSON.stringify({ excludedDirs: [workDir] }),
+    );
+    const r2 = await runWarmup(
+      { ...sb.env, METERLEAF_TASK_STATE_DIR: nestedStateDir },
+      { dryRun: true, now: () => new Date(nowSec * 1000), runner },
+    );
+    expect(r2.checkedAgyAccounts).toEqual(["alice"]);
+    expect(r2.checkedCodex).toBe(true);
+    expect(r2.actions.map((a) => a.key)).toEqual([
+      "agy:alice:gemini",
+      "codex:default",
+    ]);
+  });
+
+  test("supports custom models config and extends unopened cooldown to 90m when refreshAfterWarmup is false", async () => {
+    const sb = createSandbox();
+    const nowSec = 1_800_000_000;
+    const aliceQuota = join(sb.statuslineDir, "quota-alice.tsv");
+    writeFileSync(aliceQuota, "3p_weekly\t0\t0\n");
+    writeFileSync(
+      join(sb.stateDir, "config.json"),
+      JSON.stringify({
+        refreshAfterWarmup: false,
+        models: {
+          "3p": ["claude-sonnet-5-5-medium"],
+        },
+      }),
+    );
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    const first = await runWarmup(sb.env, {
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(first.actions).toHaveLength(1);
+    expect(first.actions[0]!.model).toBe("claude-sonnet-5-5-medium");
+    expect(calls).toHaveLength(1);
+
+    // 45 分钟后（超过普通 30 分钟冷却，但仍在无刷新 90 分钟冷却期内）：不重复预热
+    const mid = await runWarmup(sb.env, {
+      now: () => new Date((nowSec + 45 * 60) * 1000),
+      runner,
+    });
+    expect(mid.actions).toHaveLength(0);
+    expect(mid.skippedHandled).toContain("agy:alice:3p");
+
+    // 90 分钟后若 TSV 仍为 0\t0 才允许再次重试
+    const after = await runWarmup(sb.env, {
+      now: () => new Date((nowSec + 90 * 60) * 1000),
+      runner,
+    });
+    expect(after.actions).toHaveLength(1);
   });
 });

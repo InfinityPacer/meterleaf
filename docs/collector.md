@@ -129,6 +129,23 @@ Codex 的 `bo` 等其他通道属于网关后面的账户，读取时跳过并�
   - 显式/池模式下按单个 `.db` 真实路径判定共享关系：凡可被范围外实例访问到的会话库（含共用 `conversations/` 目录、单文件正向或反向 `.db` 软链接，以及指向非范围内会话目录的单文件 `.db` 软链接）均整库跳过，并在同步摘要与 `status` 中显示跳过计数，不做跨范围拆账；如需采集，请将共享方一并纳入范围。仅范围内多个实例共享的库沿用既有日志时间轴归属，同目录下未共享的独立库不受牵连。范围外实例在默认 `.gemini` 与各范围内实例所在父目录下按 `antigravity-cli` / `antigravity-cli-*`（及默认 `conversationsDir`）识别；位于其他未声明路径下的未知实例与范围内实例通过软链共享不在自动识别保证范围内。若合同涵盖的父目录或实例的 `conversations/` 因权限等原因不可读，采集器将保守暂缓范围内会话库入账并在同步报告与 `status` 中提示原因。
 - 采集器解码 `gen_metadata` 表中的 `CortexStepGeneratorMetadata` protobuf，提取每次生成的未缓存输入、缓存读取、缓存写入、输出、属于输出子集的思考 Tokens 以及请求耗时，并关联 `steps` 表中的完成时间。由于 proto3 省略值为 0 的标量字段，输入字段存在时省略的缓存读写按 0 计，输入或输出字段本身缺失时保留未知、不补零。模型名与思考档位从上游响应模型、显示名和模型枚举归一化得到，同一账号的 Gemini、Claude 与 GPT-OSS 模型都记在这个账号的账户下。早于 `2026-09-20` 的记录在读取时丢弃，已读取记录按会话、步骤与执行标识幂等去重。
 
+## 排除目录（可选）
+
+需要在保留各来源自动发现的同时跳过某些已停用账号或本地目录时，可在采集器 `config.json` 顶层配置 `excludedDirs`（绝对目录路径数组，最多 50 项）：
+
+```json
+{
+  "excludedDirs": [
+    "/Users/you/.gemini/antigravity-cli-dove",
+    "/Users/you/.claude-profiles/old"
+  ]
+}
+```
+
+- 按规范路径及真实路径边界匹配（`/a/b` 会排除 `/a/b` 与 `/a/b/...`，不会误伤 `/a/b2`）。
+- 统一作用于全部目录型来源：Claude Code（默认 `~/.claude`、`claudeProfiles` 与 `claude.profilesDir` 子目录）、Antigravity（默认 `~/.gemini/antigravity-cli`、额外实例与显式/池模式）、Codex（`home`）、omp（`sessionsDir`）与 OpenCode（`database` 所在目录）。
+- 命中的 Antigravity 实例同时跳过额度缓存上报与 `agy usage --json` 刷新，并清理该实例遗留的刷新状态；额外任务通过环境变量 `METERLEAF_EXCLUDED_DIRS_JSON` 接收同一份列表。
+
 ## omp 来源
 
 采集器默认读取本机 omp（oh-my-pi）的会话记录，目录不存在时本轮为空，不报错。需要停用或修改目录时，在采集器 `config.json` 中配置 `omp` 的 `enabled` 和 `sessionsDir`，默认目录是 `~/.omp/agent/sessions`。
