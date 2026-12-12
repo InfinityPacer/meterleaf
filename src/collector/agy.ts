@@ -1202,14 +1202,25 @@ function computeInstanceId(
   return `${profileName}.${fullHash ? digest : digest.slice(0, 12)}`;
 }
 
-/** 额外实例必须存在非空普通文件 antigravity-oauth-token，避免在 macOS 触发 agy 弹浏览器登录。 */
+/** 新版 agy 优先读写 antigravity-oauth-token-unified，旧版使用 antigravity-oauth-token。 */
+const AGY_OAUTH_TOKEN_FILES = [
+  "antigravity-oauth-token-unified",
+  "antigravity-oauth-token",
+] as const;
+
+/** 额外实例必须存在非空普通文件 antigravity-oauth-token-unified 或 antigravity-oauth-token，避免在 macOS 触发 agy 弹浏览器登录。 */
 function hasNonEmptyOAuthTokenFile(appDataDir: string): boolean {
-  try {
-    const stat = lstatSync(join(appDataDir, "antigravity-oauth-token"));
-    return stat.isFile() && stat.size > 0;
-  } catch {
-    return false;
+  for (const name of AGY_OAUTH_TOKEN_FILES) {
+    try {
+      const stat = lstatSync(join(appDataDir, name));
+      if (!stat.isSymbolicLink() && stat.isFile() && stat.size > 0) {
+        return true;
+      }
+    } catch {
+      // 文件不存在或不可访问，继续检查下一个候选文件名。
+    }
   }
+  return false;
 }
 
 export interface AgyTier {
@@ -1769,7 +1780,7 @@ function discoverRawAgyInstances(
     } catch {
       continue;
     }
-    // 跳过备份快照目录以及尚未完成登录（缺少非空普通文件 antigravity-oauth-token）的目录。
+    // 跳过备份快照目录以及尚未完成登录（缺少非空普通 OAuth 令牌文件）的目录。
     if (
       /(?:^|[-_])(backup|bak)(?:$|[-_])/i.test(profileName) ||
       !hasNonEmptyOAuthTokenFile(profileAppDataDir)
@@ -1817,38 +1828,45 @@ function discoverAgyInstances(
   return raw.filter((instance) => !isInstanceExcluded(instance, excludedDirs));
 }
 
-/** 从额外实例的 antigravity-oauth-token 文件（id_token_email 或 id_token JWT）提取账号标签，不保存完整邮箱或令牌。 */
+/** 从额外实例的 OAuth 令牌文件（优先 unified，其次 legacy；id_token_email 或 id_token JWT）提取账号标签，不保存完整邮箱或令牌。 */
 function labelFromOAuthTokenFile(appDataDir: string): string | null {
-  let raw: string;
-  try {
-    raw = readFileSync(join(appDataDir, "antigravity-oauth-token"), "utf8");
-  } catch {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as {
-      id_token_email?: unknown;
-      id_token?: unknown;
-    } | null;
-    if (
-      typeof parsed?.id_token_email === "string" &&
-      parsed.id_token_email.length > 0
-    ) {
-      const label = agyLabelFromEmail(parsed.id_token_email);
-      if (label) return label;
+  for (const name of AGY_OAUTH_TOKEN_FILES) {
+    let raw: string;
+    try {
+      const tokenPath = join(appDataDir, name);
+      const stat = lstatSync(tokenPath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) continue;
+      raw = readFileSync(tokenPath, "utf8");
+    } catch {
+      continue;
     }
-    if (typeof parsed?.id_token !== "string") return null;
-    const parts = parsed.id_token.split(".");
-    if (parts.length < 2 || !parts[1]) return null;
-    const claims = JSON.parse(
-      Buffer.from(parts[1], "base64url").toString("utf8"),
-    ) as { email?: unknown } | null;
-    return typeof claims?.email === "string"
-      ? agyLabelFromEmail(claims.email)
-      : null;
-  } catch {
-    return null;
+    try {
+      const parsed = JSON.parse(raw) as {
+        id_token_email?: unknown;
+        id_token?: unknown;
+      } | null;
+      if (
+        typeof parsed?.id_token_email === "string" &&
+        parsed.id_token_email.length > 0
+      ) {
+        const label = agyLabelFromEmail(parsed.id_token_email);
+        if (label) return label;
+      }
+      if (typeof parsed?.id_token !== "string") continue;
+      const parts = parsed.id_token.split(".");
+      if (parts.length < 2 || !parts[1]) continue;
+      const claims = JSON.parse(
+        Buffer.from(parts[1], "base64url").toString("utf8"),
+      ) as { email?: unknown } | null;
+      if (typeof claims?.email === "string") {
+        const label = agyLabelFromEmail(claims.email);
+        if (label) return label;
+      }
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 /** 从实例目录最近几份 log/acp-server-*.log、log/cli-*.log 或 cli.log 中提取最近一次登录成功的账号标签。 */

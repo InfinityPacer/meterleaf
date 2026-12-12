@@ -770,37 +770,49 @@ function labelFromAgyLog(log: string): string | null {
   return email ? agyLabelFromEmail(email) : null;
 }
 
+const AGY_OAUTH_TOKEN_FILES = [
+  "antigravity-oauth-token-unified",
+  "antigravity-oauth-token",
+] as const;
+
 function labelFromOAuthTokenFile(appDataDir: string): string | null {
-  let raw: string;
-  try {
-    raw = readFileSync(join(appDataDir, "antigravity-oauth-token"), "utf8");
-  } catch {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as {
-      id_token_email?: unknown;
-      id_token?: unknown;
-    } | null;
-    if (
-      typeof parsed?.id_token_email === "string" &&
-      parsed.id_token_email.length > 0
-    ) {
-      const label = agyLabelFromEmail(parsed.id_token_email);
-      if (label) return label;
+  for (const name of AGY_OAUTH_TOKEN_FILES) {
+    let raw: string;
+    try {
+      const tokenPath = join(appDataDir, name);
+      const stat = lstatSync(tokenPath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) continue;
+      raw = readFileSync(tokenPath, "utf8");
+    } catch {
+      continue;
     }
-    if (typeof parsed?.id_token !== "string") return null;
-    const parts = parsed.id_token.split(".");
-    if (parts.length < 2 || !parts[1]) return null;
-    const claims = JSON.parse(
-      Buffer.from(parts[1], "base64url").toString("utf8"),
-    ) as { email?: unknown } | null;
-    return typeof claims?.email === "string"
-      ? agyLabelFromEmail(claims.email)
-      : null;
-  } catch {
-    return null;
+    try {
+      const parsed = JSON.parse(raw) as {
+        id_token_email?: unknown;
+        id_token?: unknown;
+      } | null;
+      if (
+        typeof parsed?.id_token_email === "string" &&
+        parsed.id_token_email.length > 0
+      ) {
+        const label = agyLabelFromEmail(parsed.id_token_email);
+        if (label) return label;
+      }
+      if (typeof parsed?.id_token !== "string") continue;
+      const parts = parsed.id_token.split(".");
+      if (parts.length < 2 || !parts[1]) continue;
+      const claims = JSON.parse(
+        Buffer.from(parts[1], "base64url").toString("utf8"),
+      ) as { email?: unknown } | null;
+      if (typeof claims?.email === "string") {
+        const label = agyLabelFromEmail(claims.email);
+        if (label) return label;
+      }
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 function labelFromAppDataLogs(appDataDir: string): string | null {
@@ -922,16 +934,23 @@ export function discoverAgyInstances(
   });
 }
 
-/** 额外实例目录必须存在非空普通文件 antigravity-oauth-token（不跟随符号链接），否则严禁拉起 agy。 */
+/** 额外实例目录必须存在非空普通文件 antigravity-oauth-token-unified 或 antigravity-oauth-token（不跟随符号链接），否则严禁拉起 agy。 */
 function hasNonEmptyOAuthTokenFile(appDataDir: string): boolean {
-  try {
-    const tokenStat = lstatSync(join(appDataDir, "antigravity-oauth-token"));
-    return (
-      !tokenStat.isSymbolicLink() && tokenStat.isFile() && tokenStat.size > 0
-    );
-  } catch {
-    return false;
+  for (const name of AGY_OAUTH_TOKEN_FILES) {
+    try {
+      const tokenStat = lstatSync(join(appDataDir, name));
+      if (
+        !tokenStat.isSymbolicLink() &&
+        tokenStat.isFile() &&
+        tokenStat.size > 0
+      ) {
+        return true;
+      }
+    } catch {
+      // 文件不存在或不可访问，继续检查下一个候选文件名。
+    }
   }
+  return false;
 }
 
 export interface ParsedAgyQuota {

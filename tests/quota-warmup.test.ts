@@ -1682,4 +1682,44 @@ describe("quota-warmup task script", () => {
       ["codex:default", ["five-hour"]],
     ]);
   });
+
+  test("discovers and warms extra AGY profile signed in with antigravity-oauth-token-unified", async () => {
+    const sb = createSandbox();
+    const nowSec = 1_800_000_000;
+    const expiredSec = nowSec - 600;
+    const freshMtime = new Date((nowSec - 120) * 1000);
+
+    // 移除旧文件名，仅保留新版 antigravity-oauth-token-unified
+    rmSync(join(sb.workAppData, "antigravity-oauth-token"), { force: true });
+    writeFileSync(
+      join(sb.workAppData, "antigravity-oauth-token-unified"),
+      JSON.stringify({
+        auth_method: "consumer",
+        unified: true,
+        id_token_email: "bob@example.com",
+      }),
+    );
+    writeFileSync(
+      join(sb.statuslineDir, "quota-bob.tsv"),
+      `gemini_weekly\t100\t${expiredSec}\n`,
+    );
+    utimesSync(join(sb.statuslineDir, "quota-bob.tsv"), freshMtime, freshMtime);
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    const report = await runWarmup(sb.env, {
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(calls.some((argv) => argv.includes("antigravity-cli-work"))).toBe(
+      true,
+    );
+    expect(
+      report.actions.find((a) => a.key === "agy:bob:gemini")?.succeeded,
+    ).toBe(true);
+  });
 });
