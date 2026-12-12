@@ -221,3 +221,36 @@ test("resolveExclusiveClaudeLogins preserves only uncertain managed profiles and
   writeFileSync(brokenPath, "{bad json");
   expect(() => readExistingClaudeQuotaSummaryLogins(brokenPath)).toThrow();
 });
+
+test("localLogins maps omp accounts and refreshClaudeQuotaSummaryLogins preserves logins.omp", () => {
+  const logins = localLogins("mac", {
+    claude: [{ configDir: "/h/.claude", accountUuid: "uuid-1" }],
+    agy: [],
+    codexChannels: [],
+    ompChannels: [{ channel: "google-ai-ultra", id: "omp-google-ultra-tern" }],
+  });
+  expect(logins.omp).toEqual([
+    { channel: "google-ai-ultra", account: "mac:omp-google-ultra-tern" },
+  ]);
+
+  const dir = mkdtempSync(join(tmpdir(), "meterleaf-summary-omp-"));
+  const path = join(dir, "quota-summary.json");
+  writeQuotaSummary(path, {
+    schemaVersion: 1,
+    fetchedAt: "2026-12-13T03:00:00Z",
+    logins,
+    summary,
+  });
+  expect(
+    refreshClaudeQuotaSummaryLogins(path, [
+      { configDir: "/h/.claude-profiles/work", account: "mac:uuid-2" },
+    ]),
+  ).toBe(true);
+  const updated = JSON.parse(readFileSync(path, "utf8")) as LocalQuotaSummary;
+  expect(updated.logins.claude).toEqual([
+    { configDir: "/h/.claude-profiles/work", account: "mac:uuid-2" },
+  ]);
+  expect(updated.logins.omp).toEqual([
+    { channel: "google-ai-ultra", account: "mac:omp-google-ultra-tern" },
+  ]);
+});

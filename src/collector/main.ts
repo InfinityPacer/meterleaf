@@ -74,7 +74,7 @@ import {
 import { acquireLock } from "./lock";
 import type { OpenCodeReaderSources } from "./opencode";
 import { readOpenCode } from "./opencode";
-import { readOmp, type OmpReaderSources } from "./omp";
+import { ompLoginAccounts, readOmp, type OmpReaderSources } from "./omp";
 import { startOtelRelay, type OtelRelay } from "./otel-relay";
 import { resolvePaths, type CollectorPaths } from "./paths";
 import { COLLECTOR_VERSION, pushOutbox } from "./push";
@@ -1660,6 +1660,7 @@ async function refreshQuotaSummary(
   let issue = "";
   if ("summary" in result) {
     const agy = agyReaderConfig(config);
+    const omp = ompReaderConfig(config);
     const computed = localLogins(config.sourceId, {
       claude: [
         ...(config.claude?.profilesDir
@@ -1676,6 +1677,7 @@ async function refreshQuotaSummary(
       codexChannels: effectiveChannelAccounts(config).filter(
         (rule) => rule.source === "codex",
       ),
+      ompChannels: omp ? ompLoginAccounts(omp) : [],
     });
     try {
       // 独占目录枚举不完整时（如临时 EACCES 或账户文件不可读），仅保留当前 profilesDir 范围内无法确认的既有映射，

@@ -1,6 +1,11 @@
 import Decimal from "decimal.js";
 import type { LedgerView } from "./ledger-view";
-import type { AccountCredits, AccountWindow, LedgerAccount } from "./report";
+import type {
+  AccountCredits,
+  AccountLifetime,
+  AccountWindow,
+  LedgerAccount,
+} from "./report";
 
 /**
  * 采集器用写入密钥读取的额度与今日用量摘要，供本机会话与原生菜单栏应用展示。
@@ -41,6 +46,12 @@ export interface QuotaSummaryWindow {
   estimated?: boolean;
 }
 
+/** 单账户的当日与全历史累计用量，供无额度窗口的账户在菜单栏展示。 */
+export interface QuotaSummaryAccountUsage {
+  today?: AccountLifetime;
+  lifetime?: AccountLifetime;
+}
+
 export interface QuotaSummaryAccount {
   id: string;
   name: string;
@@ -54,6 +65,8 @@ export interface QuotaSummaryAccount {
   windows: Partial<Record<QuotaSummaryWindowKey, QuotaSummaryWindow>>;
   /** 上游账户额外 Credits 余额（例如 Codex）；无可用余额时省略。 */
   credits?: AccountCredits;
+  /** 账户当日与全历史累计用量；未提供时省略。 */
+  usage?: QuotaSummaryAccountUsage;
 }
 
 /** 上海自然日（Asia/Shanghai）的当日累计摘要；缺值保持 null，绝不补零。 */
@@ -91,6 +104,7 @@ export interface QuotaSummaryOptions {
   reportAsOf?: string;
   reportStatus?: QuotaSummaryReportStatus;
   today?: QuotaSummaryToday;
+  accountToday?: Readonly<Record<string, AccountLifetime>>;
   order?: readonly string[];
   grouping?: boolean;
 }
@@ -208,6 +222,15 @@ export function buildQuotaSummary(
             : {}),
         };
       }
+      const todayUsage = options?.accountToday?.[account.id];
+      const lifetimeUsage = account.lifetime;
+      const usage: QuotaSummaryAccountUsage | undefined =
+        todayUsage || lifetimeUsage
+          ? {
+              ...(todayUsage ? { today: todayUsage } : {}),
+              ...(lifetimeUsage ? { lifetime: lifetimeUsage } : {}),
+            }
+          : undefined;
       return {
         id: account.id,
         name: display.aliases[account.id] ?? account.name,
@@ -221,6 +244,7 @@ export function buildQuotaSummary(
         members: [...(members[account.id] ?? [account.id])],
         windows,
         ...(account.credits ? { credits: account.credits } : {}),
+        ...(usage ? { usage } : {}),
       };
     });
 

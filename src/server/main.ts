@@ -296,6 +296,7 @@ async function main() {
               reportAsOf: view.asOf,
               reportStatus: view.reportStatus,
               today: buildTodaySummary(todayDate, view.view),
+              accountToday: view.view.accountUsage,
               order: store!.accountOrder(),
               grouping: store!.accountGrouping(),
             },

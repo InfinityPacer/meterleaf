@@ -271,6 +271,7 @@ export function MobileHome({
             >
               <AccountAvatarMark
                 platform={account.platform}
+                accountId={account.id}
                 name={account.name}
               />
             </span>

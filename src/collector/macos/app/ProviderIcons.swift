@@ -11,14 +11,30 @@ enum ProviderBrand: String, Sendable {
   case commandcode
   case deepseek
 
-  static func resolve(platform: String?) -> ProviderBrand? {
+  private static func isOmpGoogleUltraAccountId(_ accountId: String?) -> Bool {
+    guard let raw = accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return false
+    }
+    let suffix: String
+    if let colon = raw.firstIndex(of: ":") {
+      suffix = String(raw[raw.index(after: colon)...])
+    } else {
+      suffix = raw
+    }
+    let decoded = (suffix.removingPercentEncoding ?? suffix).lowercased()
+    return decoded == "omp-google-ultra" || decoded.hasPrefix("omp-google-ultra-")
+  }
+
+  static func resolve(platform: String?, accountId: String? = nil) -> ProviderBrand? {
     let key = (platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch key {
     case "anthropic", "claude":
       return .anthropic
     case "openai", "chatgpt", "codex":
       return .openai
-    case "google", "antigravity":
+    case "google":
+      return isOmpGoogleUltraAccountId(accountId) ? .gemini : .antigravity
+    case "antigravity":
       return .antigravity
     case "gemini":
       return .gemini
@@ -88,11 +104,19 @@ private enum ProviderVectorPaths {
 /// 账户头像内容：已知厂商渲染单色矢量简标，未知或自定义平台回退首字母。
 struct AccountAvatarMark: View {
   let platform: String?
+  let accountId: String?
   let initial: String
   let iconSize: CGFloat
 
+  init(platform: String?, accountId: String? = nil, initial: String, iconSize: CGFloat) {
+    self.platform = platform
+    self.accountId = accountId
+    self.initial = initial
+    self.iconSize = iconSize
+  }
+
   var body: some View {
-    if let brand = ProviderBrand.resolve(platform: platform) {
+    if let brand = ProviderBrand.resolve(platform: platform, accountId: accountId) {
       brandGlyph(brand)
         .frame(width: iconSize, height: iconSize)
     } else {

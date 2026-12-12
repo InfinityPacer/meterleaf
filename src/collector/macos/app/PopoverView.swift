@@ -455,9 +455,15 @@ struct PopoverView: View {
   ) -> some View {
     let isDragging = store.isEditingOrder && draggingAccountId == account.id
     let lifted = isDragging && !isSettlingDrag
+    let todaySummary = store.quotaSummary?.summary.today
+    let todayLabel: String = {
+      guard let todaySummary else { return "今日" }
+      return store.isTodaySummaryCurrent ? "今日" : MeterleafFormat.shanghaiDayShort(todaySummary.date)
+    }()
     let card = AccountCardView(
       account: account,
       isLocal: store.isLocalAccount(account),
+      todayLabel: todayLabel,
       expanded: !store.isEditingOrder && store.expandedAccounts.contains(account.id),
       editingOrder: store.isEditingOrder,
       isDragging: lifted,
@@ -944,6 +950,7 @@ private struct GlassCircleButton: View {
 private struct AccountCardView: View {
   let account: QuotaSummaryAccount
   let isLocal: Bool
+  let todayLabel: String
   let expanded: Bool
   let editingOrder: Bool
   let isDragging: Bool
@@ -974,6 +981,7 @@ private struct AccountCardView: View {
 
           AccountAvatarMark(
             platform: account.platform,
+            accountId: account.id,
             initial: account.initialLetter,
             iconSize: 13.5
           )
@@ -1003,7 +1011,9 @@ private struct AccountCardView: View {
               Text("本机")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(colors.muted)
+                .lineLimit(1)
             }
+            .fixedSize()
           }
         }
         .frame(minWidth: 0, alignment: .leading)
@@ -1047,12 +1057,20 @@ private struct AccountCardView: View {
         }
       }
 
-      // Primary Windows or Empty Fallback (1:1 Aligned with Web)
+      // Primary Windows, No-Quota Usage Summary, or Empty Fallback (Aligned with Web)
       if parts.primary.isEmpty && !hasCredits {
-        Text(account.emptyQuotaMessage(now: now))
-          .font(.system(size: 11.5))
-          .foregroundStyle(colors.muted)
-          .padding(.vertical, 2)
+        if account.windows.isEmpty, let usage = account.usage {
+          AccountUsageBodyView(
+            usage: usage,
+            todayLabel: todayLabel,
+            colors: colors
+          )
+        } else {
+          Text(account.emptyQuotaMessage(now: now))
+            .font(.system(size: 11.5))
+            .foregroundStyle(colors.muted)
+            .padding(.vertical, 2)
+        }
       } else {
         VStack(spacing: 0) {
           ForEach(Array(parts.primary.enumerated()), id: \.element.id) { index, item in
@@ -1187,6 +1205,89 @@ private struct AccountCardView: View {
   private func sampledFooterText() -> String {
     guard let latest = account.latestSampledAt else { return "" }
     return "额度更新于 \(MeterleafFormat.shanghaiMonthDayTime(latest))"
+  }
+}
+
+// MARK: - No-Quota Account Usage Body (Aligned with Web No-Quota Account Row)
+
+private struct AccountUsageBodyView: View {
+  let usage: QuotaSummaryAccountUsage
+  let todayLabel: String
+  let colors: MeterleafColors
+
+  var body: some View {
+    let today = usage.today
+    let lifetime = usage.lifetime
+    let hasToday = (today?.count ?? 0) > 0
+    let hasLifetime = (lifetime?.count ?? 0) > 0
+
+    if hasToday, let today {
+      VStack(spacing: 0) {
+        usageRow(label: todayLabel, item: today)
+        if hasLifetime, let lifetime {
+          Divider()
+            .overlay(colors.lineSoft)
+            .padding(.vertical, 6)
+          usageRow(label: "累计", item: lifetime)
+        }
+      }
+    } else if hasLifetime, let lifetime {
+      let usdText = MeterleafFormat.formatUsd(lifetime.usd)
+      let note = MeterleafFormat.accountUsageIncompleteNote(lifetime)
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text("累计用量")
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(colors.muted)
+          Spacer(minLength: 6)
+          if today != nil {
+            Text("\(todayLabel)无请求")
+              .font(.system(size: 11))
+              .foregroundStyle(colors.faint)
+          }
+        }
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(usdText)
+            .font(.system(size: 12, weight: usdText == "—" ? .regular : .semibold).monospacedDigit())
+            .foregroundStyle(usdText == "—" ? colors.muted : colors.ink)
+          Spacer(minLength: 6)
+          Text(MeterleafFormat.accountUsageVolumeText(lifetime))
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(colors.muted)
+            .lineLimit(1)
+            .minimumScaleFactor(0.9)
+        }
+      }
+      .help(note ?? "")
+    } else {
+      Text("暂无用量数据")
+        .font(.system(size: 11.5))
+        .foregroundStyle(colors.muted)
+        .padding(.vertical, 2)
+    }
+  }
+
+  private func usageRow(label: String, item: AccountUsageSummary) -> some View {
+    let usdText = MeterleafFormat.formatUsd(item.usd)
+    let note = MeterleafFormat.accountUsageIncompleteNote(item)
+    return HStack(alignment: .firstTextBaseline, spacing: 6) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Text(label)
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(colors.muted)
+          .frame(minWidth: 34, alignment: .leading)
+        Text(usdText)
+          .font(.system(size: 12, weight: usdText == "—" ? .regular : .semibold).monospacedDigit())
+          .foregroundStyle(usdText == "—" ? colors.muted : colors.ink)
+      }
+      Spacer(minLength: 6)
+      Text(MeterleafFormat.accountUsageVolumeText(item))
+        .font(.system(size: 11).monospacedDigit())
+        .foregroundStyle(colors.muted)
+        .lineLimit(1)
+        .minimumScaleFactor(0.9)
+    }
+    .help(note ?? "")
   }
 }
 

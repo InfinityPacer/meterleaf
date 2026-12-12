@@ -25,6 +25,7 @@ export interface LocalLogins {
   claude: { configDir: string; account: string }[];
   agy: { appDataDir: string; profile: string | null; account: string }[];
   codex: { channel: string; account: string }[];
+  omp?: { channel: string; account: string }[];
 }
 
 /** 写给本机会话读取的文件；fetchedAt 是摘要取回时间，读取方据此判断是否过旧。 */
@@ -45,6 +46,7 @@ export function localLogins(
       account: string | null;
     }[];
     codexChannels: { channel: string; id: string }[];
+    ompChannels?: { channel: string; id: string }[];
   },
 ): LocalLogins {
   const own = (externalId: string) => ref(sourceId, externalId);
@@ -59,6 +61,14 @@ export function localLogins(
       channel,
       account: own(id),
     })),
+    ...(input.ompChannels !== undefined
+      ? {
+          omp: input.ompChannels.map(({ channel, id }) => ({
+            channel,
+            account: own(id),
+          })),
+        }
+      : {}),
   };
 }
 

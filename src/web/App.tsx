@@ -449,7 +449,11 @@ function AccountRow({
           data-kind={account.kind}
           aria-hidden="true"
         >
-          <AccountAvatarMark platform={account.platform} name={account.name} />
+          <AccountAvatarMark
+            platform={account.platform}
+            accountId={account.id}
+            name={account.name}
+          />
         </span>
         <span className="account-name">
           {/*

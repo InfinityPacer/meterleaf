@@ -71,13 +71,51 @@ test.skipIf(process.platform !== "darwin")(
           sevenDay: roughView,
           sevenDayThirdParty: view,
         },
+        {
+          id: "mac:omp-google-ultra-tern",
+          name: "Google Tern",
+          plan: "Google AI Ultra",
+          platform: "google",
+          kind: "subscription",
+          sampledAt: null,
+          fiveHour: null,
+          sevenDay: null,
+          lifetime: {
+            count: 247,
+            tokens: 36_150_000,
+            usd: "48.9",
+            incompleteTokens: 0,
+            incompleteUsd: 0,
+          },
+        },
+        {
+          id: "mac:omp-google-ultra",
+          name: "Google Ultra",
+          plan: "Google AI Ultra",
+          platform: "google",
+          kind: "subscription",
+          sampledAt: null,
+          fiveHour: null,
+          sevenDay: null,
+          lifetime: {
+            count: 2,
+            tokens: null,
+            usd: null,
+            incompleteTokens: 2,
+            incompleteUsd: 2,
+          },
+        },
       ];
 
       const summary = buildQuotaSummary(
         "2026-12-03T09:21:00.000Z",
         accounts,
         { archived: [], hidden: [], aliases: {} },
-        { "mac:agy-tern": ["mac:agy-tern"] },
+        {
+          "mac:agy-tern": ["mac:agy-tern"],
+          "mac:omp-google-ultra-tern": ["mac:omp-google-ultra-tern"],
+          "mac:omp-google-ultra": ["mac:omp-google-ultra"],
+        },
         {
           reportAsOf: "2026-12-03T09:20:55.000Z",
           reportStatus: {
@@ -94,7 +132,27 @@ test.skipIf(process.platform !== "darwin")(
             requests: 42,
             cacheRate: 88.5,
           },
-          order: ["mac:agy-tern"],
+          accountToday: {
+            "mac:omp-google-ultra-tern": {
+              count: 0,
+              tokens: 0,
+              usd: "0",
+              incompleteTokens: 0,
+              incompleteUsd: 0,
+            },
+            "mac:omp-google-ultra": {
+              count: 1,
+              tokens: null,
+              usd: null,
+              incompleteTokens: 1,
+              incompleteUsd: 1,
+            },
+          },
+          order: [
+            "mac:agy-tern",
+            "mac:omp-google-ultra-tern",
+            "mac:omp-google-ultra",
+          ],
           grouping: false,
         },
       );
@@ -112,6 +170,12 @@ test.skipIf(process.platform !== "darwin")(
             },
           ],
           codex: [],
+          omp: [
+            {
+              channel: "google-ai-ultra",
+              account: "mac:omp-google-ultra-tern",
+            },
+          ],
         },
         summary,
       };
@@ -119,6 +183,7 @@ test.skipIf(process.platform !== "darwin")(
       const fixtureDir = join(workDir, "data");
       const validFile = join(workDir, "valid.json");
       const extraKeyPayload = structuredClone(validPayload) as {
+        logins: { omp?: unknown };
         summary: {
           accounts: {
             windows: {
@@ -127,7 +192,8 @@ test.skipIf(process.platform !== "darwin")(
           }[];
         };
       };
-      // 模拟服务端在 methods 中新增未知字段，确认解码仍向前兼容。
+      // 模拟旧格式缓存省略 logins.omp 且 methods 包含未来新增字段，确认解码保持前后兼容。
+      delete extraKeyPayload.logins.omp;
       extraKeyPayload.summary.accounts[0]!.windows.sevenDay!.estimate!.methods!.extra = 123;
       const extraFile = join(workDir, "extra.json");
       const brokenFile = join(workDir, "broken.json");
@@ -175,11 +241,44 @@ struct DecodeRegressionDriver {
       fputs("expected .loaded for valid.json, got \\(validRes)\\n", stderr)
       exit(1)
     }
-    guard decoded.summary.accounts.count == 1 else {
-      fputs("expected 1 account\\n", stderr)
+    guard decoded.summary.accounts.count == 3 else {
+      fputs("expected 3 accounts\\n", stderr)
       exit(1)
     }
     let acc = decoded.summary.accounts[0]
+    let ompAcc = decoded.summary.accounts[1]
+    let unpricedAcc = decoded.summary.accounts[2]
+    guard ProviderBrand.resolve(platform: acc.platform, accountId: acc.id) == .antigravity else {
+      fputs("expected agy-tern to resolve to .antigravity\\n", stderr)
+      exit(1)
+    }
+    guard ProviderBrand.resolve(platform: ompAcc.platform, accountId: ompAcc.id) == .gemini else {
+      fputs("expected omp-google-ultra-tern to resolve to .gemini\\n", stderr)
+      exit(1)
+    }
+    guard ProviderBrand.resolve(platform: unpricedAcc.platform, accountId: unpricedAcc.id) == .gemini else {
+      fputs("expected omp-google-ultra to resolve to .gemini\\n", stderr)
+      exit(1)
+    }
+    guard decoded.logins.allAccounts.contains(ompAcc.id) else {
+      fputs("expected logins.omp to mark omp-google-ultra-tern as local\\n", stderr)
+      exit(1)
+    }
+    guard let ompLifetime = ompAcc.usage?.lifetime,
+          ompLifetime.count == 247,
+          MeterleafFormat.formatUsd(ompLifetime.usd) == "$48.90",
+          MeterleafFormat.accountUsageVolumeText(ompLifetime) == "36.15M Tokens · 247 次",
+          MeterleafFormat.accountUsageIncompleteNote(ompLifetime) == nil else {
+      fputs("unexpected omp lifetime formatting\\n", stderr)
+      exit(1)
+    }
+    guard let unpricedToday = unpricedAcc.usage?.today,
+          MeterleafFormat.formatUsd(unpricedToday.usd) == "—",
+          MeterleafFormat.accountUsageVolumeText(unpricedToday) == "N/A Tokens · 1 次",
+          MeterleafFormat.accountUsageIncompleteNote(unpricedToday) == "含 1 次未计价请求 · 含 1 次缺 Token 记录" else {
+      fputs("unexpected unpriced usage formatting\\n", stderr)
+      exit(1)
+    }
     guard let w3p = acc.windows["sevenDayThirdParty"], w3p.estimate?.methods?.usd == nil else {
       fputs("expected sevenDayThirdParty methods.usd == nil\\n", stderr)
       exit(1)
@@ -213,14 +312,18 @@ struct DecodeRegressionDriver {
     try Data(contentsOf: validURL).write(to: targetURL)
     let bridge = CollectorBridge(dataDir: fixtureDir, isDevBundle: true)
     let store = AppStore(bridge: bridge)
-    guard store.quotaSummary?.summary.accounts.count == 1, store.quotaSummaryLoadError == nil else {
+    guard store.quotaSummary?.summary.accounts.count == 3, store.quotaSummaryLoadError == nil else {
       fputs("expected initial load to succeed\\n", stderr)
+      exit(1)
+    }
+    guard store.isLocalAccount(ompAcc) else {
+      fputs("expected AppStore.isLocalAccount to recognize logins.omp\\n", stderr)
       exit(1)
     }
 
     try Data(contentsOf: brokenURL).write(to: targetURL)
     store.loadLocalFiles()
-    guard store.quotaSummary?.summary.accounts.count == 1 else {
+    guard store.quotaSummary?.summary.accounts.count == 3 else {
       fputs("expected cached quotaSummary to be preserved on decode failure\\n", stderr)
       exit(1)
     }
@@ -231,7 +334,7 @@ struct DecodeRegressionDriver {
 
     try Data(contentsOf: validURL).write(to: targetURL)
     store.loadLocalFiles()
-    guard store.quotaSummary?.summary.accounts.count == 1, store.quotaSummaryLoadError == nil else {
+    guard store.quotaSummary?.summary.accounts.count == 3, store.quotaSummaryLoadError == nil else {
       fputs("expected recovery to clear quotaSummaryLoadError\\n", stderr)
       exit(1)
     }
@@ -274,6 +377,7 @@ struct DecodeRegressionDriver {
           "ServiceManagement",
           join(appDir, "Models.swift"),
           join(appDir, "Theme.swift"),
+          join(appDir, "ProviderIcons.swift"),
           join(appDir, "CollectorBridge.swift"),
           join(appDir, "AppStore.swift"),
           driverSource,

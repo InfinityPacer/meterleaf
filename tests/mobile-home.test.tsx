@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AccountWindow, LedgerAccount } from "../src/shared/report";
+import { AccountAvatarMark } from "../src/web/components/AccountAvatar";
 import { AccountHeadingActions } from "../src/web/components/AccountHeadingActions";
 import {
   MobileHome,
@@ -581,4 +582,31 @@ test("AccountHeadingActions toggles compact and labeled platform grouping button
     />,
   );
   expect(sortingHtml).not.toContain("按平台分组");
+});
+
+test("AccountAvatarMark uses Gemini glyph for omp-google-ultra and Antigravity glyph for agy accounts", () => {
+  const ompHtml = renderToStaticMarkup(
+    <AccountAvatarMark
+      platform="google"
+      accountId="claude-code-mac:omp-google-ultra-tern"
+      name="Google Tern"
+    />,
+  );
+  const ompDefaultHtml = renderToStaticMarkup(
+    <AccountAvatarMark
+      platform="google"
+      accountId="claude-code-mac:omp-google-ultra"
+      name="Google Ultra"
+    />,
+  );
+  const agyHtml = renderToStaticMarkup(
+    <AccountAvatarMark
+      platform="google"
+      accountId="claude-code-mac:agy-tern"
+      name="Google Tern"
+    />,
+  );
+  expect(ompHtml).toContain('data-provider="gemini"');
+  expect(ompDefaultHtml).toContain('data-provider="gemini"');
+  expect(agyHtml).toContain('data-provider="antigravity"');
 });

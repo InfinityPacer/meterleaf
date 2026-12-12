@@ -19,6 +19,7 @@ import {
   OMP_RULES_DIGEST_META,
   OMP_RULES_PENDING_META,
   ompGoogleUltraAccount,
+  ompLoginAccounts,
   ompMessage,
   readOmp,
   readOmpGoogleUltraLabels,
@@ -697,4 +698,59 @@ test("sole google-ai-ultra account catches leading model_usage and rule-change b
   });
   expect(rerun).toMatchObject({ filesRead: 1, read: 1, recorded: 0 });
   expect(usages(state)).toHaveLength(1);
+});
+
+test("ompLoginAccounts returns sorted deduplicated google-ai-ultra accounts and respects channel override", () => {
+  const dirs = workspace();
+  expect(
+    ompLoginAccounts({
+      credentialsDb: dirs.credentialsDb,
+      channelAccounts: DEFAULT_CHANNEL_ACCOUNTS,
+    }),
+  ).toEqual([]);
+
+  writeGoogleUltraCredentials(dirs.credentialsDb, [
+    {
+      id: 1,
+      identityKey: bobKey,
+      data: JSON.stringify({ email: "Bob@example.com" }),
+    },
+    {
+      id: 2,
+      identityKey: aliceKey,
+      data: JSON.stringify({ email: "Alice@example.com" }),
+    },
+    {
+      id: 3,
+      identityKey: "account:dup",
+      data: JSON.stringify({ email: "alice@example.com" }),
+    },
+  ]);
+
+  expect(
+    ompLoginAccounts({
+      credentialsDb: dirs.credentialsDb,
+      channelAccounts: DEFAULT_CHANNEL_ACCOUNTS,
+    }),
+  ).toEqual([
+    { channel: "google-ai-ultra", id: "omp-google-ultra-alice" },
+    { channel: "google-ai-ultra", id: "omp-google-ultra-bob" },
+  ]);
+
+  expect(
+    ompLoginAccounts({
+      credentialsDb: dirs.credentialsDb,
+      channelAccounts: [
+        {
+          source: "omp",
+          channel: "google-ai-ultra",
+          id: "custom-ultra",
+          name: "Custom Ultra",
+          platform: "google",
+          kind: "subscription",
+          plan: "ultra-20x",
+        },
+      ],
+    }),
+  ).toEqual([{ channel: "google-ai-ultra", id: "custom-ultra" }]);
 });

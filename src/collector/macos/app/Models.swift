@@ -13,6 +13,7 @@ struct LocalLogins: Codable, Equatable, Sendable {
   let claude: [ClaudeLogin]
   let agy: [AgyLogin]
   let codex: [CodexLogin]
+  let omp: [OmpLogin]?
 
   struct ClaudeLogin: Codable, Equatable, Sendable {
     let configDir: String
@@ -30,11 +31,17 @@ struct LocalLogins: Codable, Equatable, Sendable {
     let account: String
   }
 
+  struct OmpLogin: Codable, Equatable, Sendable {
+    let channel: String
+    let account: String
+  }
+
   var allAccounts: Set<String> {
     var set = Set<String>()
     for item in claude { set.insert(item.account) }
     for item in agy { set.insert(item.account) }
     for item in codex { set.insert(item.account) }
+    for item in omp ?? [] { set.insert(item.account) }
     return set
   }
 }
@@ -71,6 +78,19 @@ struct QuotaSummaryToday: Codable, Equatable, Sendable {
   let cacheRate: Double?
 }
 
+struct AccountUsageSummary: Codable, Equatable, Sendable {
+  let count: Int
+  let tokens: Double?
+  let usd: String?
+  let incompleteTokens: Int?
+  let incompleteUsd: Int?
+}
+
+struct QuotaSummaryAccountUsage: Codable, Equatable, Sendable {
+  let today: AccountUsageSummary?
+  let lifetime: AccountUsageSummary?
+}
+
 struct QuotaSummaryAccount: Codable, Equatable, Identifiable, Sendable {
   let id: String
   let name: String
@@ -82,6 +102,7 @@ struct QuotaSummaryAccount: Codable, Equatable, Identifiable, Sendable {
   let members: [String]
   let windows: [String: QuotaSummaryWindow]
   let credits: AccountCredits?
+  let usage: QuotaSummaryAccountUsage?
 }
 
 struct AccountCredits: Codable, Equatable, Sendable {
@@ -976,6 +997,25 @@ enum MeterleafFormat {
     let tokensStr = window.periodTokens.map { formatTokens($0) } ?? "N/A"
     let reqsStr = window.periodRequests.map { formatInteger($0) } ?? "N/A"
     return "\(tokensStr) Tokens · \(reqsStr) 次"
+  }
+
+  /// 无额度窗口账户的用量体积文本；缺少 Token 计数时保持 N/A，不补零。
+  static func accountUsageVolumeText(_ usage: AccountUsageSummary) -> String {
+    let tokensStr = usage.tokens.map { formatTokens($0) } ?? "N/A"
+    let reqsStr = formatInteger(usage.count)
+    return "\(tokensStr) Tokens · \(reqsStr) 次"
+  }
+
+  /// 存在未计价或缺失 Token 桶记录时的说明文案；全部完整返回 nil。
+  static func accountUsageIncompleteNote(_ usage: AccountUsageSummary) -> String? {
+    var parts: [String] = []
+    if let missingUsd = usage.incompleteUsd, missingUsd > 0 {
+      parts.append("含 \(formatInteger(missingUsd)) 次未计价请求")
+    }
+    if let missingTokens = usage.incompleteTokens, missingTokens > 0 {
+      parts.append("含 \(formatInteger(missingTokens)) 次缺 Token 记录")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 }
 

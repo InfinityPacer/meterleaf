@@ -29,7 +29,28 @@ const PROVIDER_PATHS: Readonly<
   },
 };
 
-function resolveProviderKey(platform?: string | null): string | null {
+function isOmpGoogleUltraAccountId(accountId?: string | null): boolean {
+  const raw = accountId?.trim();
+  if (!raw) return false;
+  const sep = raw.indexOf(":");
+  const suffix = sep >= 0 ? raw.slice(sep + 1) : raw;
+  let externalId = suffix;
+  try {
+    externalId = decodeURIComponent(suffix);
+  } catch {
+    // 保留原值继续匹配。
+  }
+  const normalized = externalId.toLowerCase();
+  return (
+    normalized === "omp-google-ultra" ||
+    normalized.startsWith("omp-google-ultra-")
+  );
+}
+
+export function resolveProviderKey(
+  platform?: string | null,
+  accountId?: string | null,
+): string | null {
   const key = platform?.trim().toLowerCase() ?? "";
   switch (key) {
     case "anthropic":
@@ -40,6 +61,7 @@ function resolveProviderKey(platform?: string | null): string | null {
     case "codex":
       return "openai";
     case "google":
+      return isOmpGoogleUltraAccountId(accountId) ? "gemini" : "antigravity";
     case "antigravity":
       return "antigravity";
     case "gemini":
@@ -59,12 +81,14 @@ function resolveProviderKey(platform?: string | null): string | null {
 /** 账户头像内容：已知平台显示单色厂商简标，未知或自定义平台回退账户名首字。 */
 export function AccountAvatarMark({
   platform,
+  accountId,
   name,
 }: {
   platform?: string | null;
+  accountId?: string | null;
   name: string;
 }) {
-  const key = resolveProviderKey(platform);
+  const key = resolveProviderKey(platform, accountId);
   if (key === "commandcode") {
     return (
       <svg

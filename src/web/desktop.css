@@ -911,14 +911,14 @@
   .app-shell .account-row {
     min-height: 0;
     grid-template-columns:
-      minmax(200px, 1.05fr) minmax(0, 1.2fr) minmax(0, 1.2fr)
-      minmax(150px, 0.8fr) 44px;
+      minmax(248px, 1.35fr) minmax(0, 1fr) minmax(0, 1fr)
+      minmax(130px, 0.85fr) 44px;
     gap: 24px;
   }
   .app-shell .account-list-item[data-sorting="true"] > .account-row {
     grid-template-columns:
-      minmax(200px, 1.05fr) minmax(0, 1.2fr) minmax(0, 1.2fr)
-      minmax(150px, 0.8fr) 84px;
+      minmax(248px, 1.35fr) minmax(0, 1fr) minmax(0, 1fr)
+      minmax(130px, 0.85fr) 84px;
   }
   /* 账户 | 额度窗口 | 7d 预估 | 箭头；窗口区列数由宽度决定，见 styles.css 的 .account-windows。 */
   .app-shell .account-row[data-has-quota="true"] {

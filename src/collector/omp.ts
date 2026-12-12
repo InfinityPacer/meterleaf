@@ -265,6 +265,32 @@ export function readOmpGoogleUltraLabels(path: string): Map<number, string> {
   return labels;
 }
 
+/**
+ * 读取本机 omp 账号库里已登录的 Google AI Ultra 账户映射，供额度摘要标出本机账户。
+ * 仅在存在本地登录凭据时输出；若 `channelAccounts` 覆写了该通道，改用自定义账户标识。
+ */
+export function ompLoginAccounts(
+  sources: Pick<OmpReaderSources, "credentialsDb" | "channelAccounts">,
+): { channel: string; id: string }[] {
+  const labels = readOmpGoogleUltraLabels(sources.credentialsDb);
+  if (labels.size === 0) return [];
+  const routed = routeChannel(
+    "omp",
+    googleUltraProvider,
+    sources.channelAccounts,
+  );
+  if (routed) {
+    return [{ channel: googleUltraProvider, id: routed.id }];
+  }
+  const uniqueLabels = [...new Set(labels.values())].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  return uniqueLabels.map((label) => ({
+    channel: googleUltraProvider,
+    id: ompGoogleUltraAccount(label).externalId,
+  }));
+}
+
 /** 恢复读取进度需要确认上次读到的位置没有变化：按偏移前的短片段指纹判断。 */
 function tailFingerprint(fd: number, offset: number): string {
   const size = Math.min(offset, tailBytes);

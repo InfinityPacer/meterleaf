@@ -489,3 +489,91 @@ test("account order & grouping accept long UTF-8 IDs, >500 entries, bump ledger 
   }>();
   expect(after.grouping).toBe(false);
 });
+
+test("buildQuotaSummary attaches per-account today and lifetime usage when available", () => {
+  const summary = buildQuotaSummary(
+    "2026-12-13T03:00:00.000Z",
+    [
+      account({
+        id: "mac:omp-google-ultra-tern",
+        name: "Google Ultra (tern)",
+        plan: "Google AI Ultra",
+        platform: "google",
+        kind: "subscription",
+        lifetime: {
+          count: 247,
+          tokens: 36_150_000,
+          usd: "48.9",
+          incompleteTokens: 0,
+          incompleteUsd: 0,
+        },
+      }),
+      account({
+        id: "mac:unpriced",
+        name: "Unpriced Sub",
+        plan: "pro",
+        platform: "google",
+        kind: "subscription",
+        lifetime: {
+          count: 3,
+          tokens: null,
+          usd: null,
+          incompleteTokens: 3,
+          incompleteUsd: 3,
+        },
+      }),
+    ],
+    { archived: [], hidden: [], aliases: {} },
+    {},
+    {
+      accountToday: {
+        "mac:omp-google-ultra-tern": {
+          count: 0,
+          tokens: 0,
+          usd: "0",
+          incompleteTokens: 0,
+          incompleteUsd: 0,
+        },
+        "mac:unpriced": {
+          count: 1,
+          tokens: null,
+          usd: null,
+          incompleteTokens: 1,
+          incompleteUsd: 1,
+        },
+      },
+    },
+  );
+  expect(summary.accounts[0]?.usage).toEqual({
+    today: {
+      count: 0,
+      tokens: 0,
+      usd: "0",
+      incompleteTokens: 0,
+      incompleteUsd: 0,
+    },
+    lifetime: {
+      count: 247,
+      tokens: 36_150_000,
+      usd: "48.9",
+      incompleteTokens: 0,
+      incompleteUsd: 0,
+    },
+  });
+  expect(summary.accounts[1]?.usage).toEqual({
+    today: {
+      count: 1,
+      tokens: null,
+      usd: null,
+      incompleteTokens: 1,
+      incompleteUsd: 1,
+    },
+    lifetime: {
+      count: 3,
+      tokens: null,
+      usd: null,
+      incompleteTokens: 3,
+      incompleteUsd: 3,
+    },
+  });
+});
