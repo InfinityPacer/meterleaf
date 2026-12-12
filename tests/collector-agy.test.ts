@@ -4106,3 +4106,67 @@ test("readAgy deduplicates forked /btw conversations by upstream response identi
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("extra profile with antigravity-oauth-token-unified is discovered, takes precedence over legacy token, and rejects symlinks or empty files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-unified-token-"));
+  const geminiDir = join(root, ".gemini");
+  const defaultConvDir = join(geminiDir, "antigravity-cli", "conversations");
+  const ternDir = join(geminiDir, "antigravity-cli-tern");
+  const bothDir = join(geminiDir, "antigravity-cli-both");
+  const emptyUnifiedDir = join(geminiDir, "antigravity-cli-empty");
+  const symlinkUnifiedDir = join(geminiDir, "antigravity-cli-symlink");
+  const statusDir = join(root, "statusline");
+  mkdirSync(defaultConvDir, { recursive: true });
+  mkdirSync(join(ternDir, "conversations"), { recursive: true });
+  mkdirSync(join(bothDir, "conversations"), { recursive: true });
+  mkdirSync(join(emptyUnifiedDir, "conversations"), { recursive: true });
+  mkdirSync(join(symlinkUnifiedDir, "conversations"), { recursive: true });
+  mkdirSync(statusDir, { recursive: true });
+  writeFileSync(join(statusDir, "current-account"), "alice\n");
+
+  // 仅存在新版 unified 令牌文件（模拟 agy 1.5.30+ 登录后仅有 antigravity-oauth-token-unified）
+  writeFileSync(
+    join(ternDir, "antigravity-oauth-token-unified"),
+    JSON.stringify({
+      auth_method: "consumer",
+      unified: true,
+      id_token_email: "tern@example.com",
+    }),
+  );
+  // 同时存在新旧两份令牌时，unified 优先于旧文件
+  writeFileSync(
+    join(bothDir, "antigravity-oauth-token"),
+    JSON.stringify({ id_token_email: "old-legacy@example.com" }),
+  );
+  writeFileSync(
+    join(bothDir, "antigravity-oauth-token-unified"),
+    JSON.stringify({ id_token_email: "new-unified@example.com" }),
+  );
+  // 空文件或软链型的 unified 令牌仍不得视为有效登录
+  writeFileSync(join(emptyUnifiedDir, "antigravity-oauth-token-unified"), "");
+  const externalToken = join(root, "external-unified.json");
+  writeFileSync(
+    externalToken,
+    JSON.stringify({ id_token_email: "symlinked@example.com" }),
+  );
+  symlinkSync(
+    externalToken,
+    join(symlinkUnifiedDir, "antigravity-oauth-token-unified"),
+  );
+
+  try {
+    const sources = {
+      conversationsDir: defaultConvDir,
+      statuslineDir: statusDir,
+      start: "2026-09-20T00:00:00.000Z",
+    };
+    const instances = agyInstanceAccounts(sources);
+    expect(instances.map((i) => [i.profile, i.account])).toEqual([
+      [null, "agy-alice"],
+      ["both", "agy-new-unified"],
+      ["tern", "agy-tern"],
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
