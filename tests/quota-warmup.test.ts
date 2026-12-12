@@ -20,6 +20,7 @@ import {
   loadWarmupConfig,
   parseUsageBuckets,
   readAgyQuotaTsv,
+  readLatestCodexLimits,
   runWarmup,
   type CommandRunner,
 } from "../scripts/quota-warmup";
@@ -1618,5 +1619,67 @@ describe("quota-warmup task script", () => {
       runner,
     });
     expect(after.actions).toHaveLength(1);
+  });
+
+  test("reads newer Codex rate limits from archived_sessions and works when only archived_sessions exists", async () => {
+    const sb = createSandbox();
+    const nowSec = 1_800_000_000;
+    const codexHome = join(sb.root, "home", ".codex");
+    const archivedDir = join(codexHome, "archived_sessions");
+    mkdirSync(archivedDir, { recursive: true });
+
+    // sessions 中的旧会话 5h 窗口已到期，但 archived_sessions 中有更新的会话显示新 5h 窗口尚未到期
+    const stalePath = join(sb.codexSessions, "rollout-stale.jsonl");
+    writeCodexRollout(stalePath, {
+      timestamp: new Date((nowSec - 7200) * 1000).toISOString(),
+      fiveHourReset: nowSec - 600,
+      sevenDayReset: nowSec + 500_000,
+    });
+    const staleTime = new Date((nowSec - 7200) * 1000);
+    utimesSync(stalePath, staleTime, staleTime);
+
+    const archivedPath = join(archivedDir, "rollout-archived.jsonl");
+    writeCodexRollout(archivedPath, {
+      timestamp: new Date((nowSec - 300) * 1000).toISOString(),
+      fiveHourReset: nowSec + 14_400,
+      sevenDayReset: nowSec + 500_000,
+    });
+    const freshTime = new Date((nowSec - 300) * 1000);
+    utimesSync(archivedPath, freshTime, freshTime);
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    const activeReport = await runWarmup(sb.env, {
+      includeCodex5h: true,
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(activeReport.checkedCodex).toBe(true);
+    expect(activeReport.actions).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+
+    // 仅存在 archived_sessions 且窗口已到期时，仍可正常识别并触发预热
+    rmSync(join(codexHome, "sessions"), { recursive: true, force: true });
+    writeCodexRollout(archivedPath, {
+      timestamp: new Date((nowSec - 18_600) * 1000).toISOString(),
+      fiveHourReset: nowSec - 60,
+      sevenDayReset: nowSec + 500_000,
+    });
+    const limits = readLatestCodexLimits(codexHome);
+    expect(limits?.windows.get("five-hour")?.resetEpoch).toBe(nowSec - 60);
+
+    const expiredReport = await runWarmup(sb.env, {
+      includeCodex5h: true,
+      now: () => new Date(nowSec * 1000),
+      runner,
+    });
+    expect(expiredReport.checkedCodex).toBe(true);
+    expect(expiredReport.actions.map((a) => [a.key, a.windows])).toEqual([
+      ["codex:default", ["five-hour"]],
+    ]);
   });
 });
