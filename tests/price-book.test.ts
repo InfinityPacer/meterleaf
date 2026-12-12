@@ -38,13 +38,13 @@ const usage: UsageFact = {
 
 test("bundled JSON matches catalog generator and uses unified standard API USD rates", () => {
   expect(defaultPriceBook).toEqual(buildPriceBook());
-  expect(defaultPriceBook.rules).toHaveLength(78);
+  expect(defaultPriceBook.rules).toHaveLength(83);
   expect(defaultPriceBook.rules.every((rule) => rule.currency === "usd")).toBe(
     true,
   );
   const valued = valueUsage(usage, defaultPriceBook);
   expect(valued.usd.amount).toBe("6.075");
-  expect(valued.version).toBe("meterleaf@2026-11-30.1");
+  expect(valued.version).toBe("meterleaf@2026-12-12.1");
   // 0.2 及更早版本的价格表标识为 meterleaf-openai，接替关系让报表缓存跨升级保留。
   expect(defaultPriceBook.supersedes).toEqual(["meterleaf-openai"]);
 });
@@ -232,15 +232,15 @@ function ruleAccepted(rule: unknown) {
 test("bundled book values DeepSeek V4.1 Flash at Go's weekday peak and off-peak prices", () => {
   // Go 的峰时是 UTC 周一至周五 01:00-04:00 与 06:00-10:00，起点包含、终点不包含。
   for (const [occurredAt, amount] of [
-    ["2026-12-04T00:59:00Z", "0.753"],
-    ["2026-12-04T01:00:00Z", "1.506"],
-    ["2026-12-04T03:59:00Z", "1.506"],
-    ["2026-12-04T04:00:00Z", "0.753"],
-    ["2026-12-04T06:00:00Z", "1.506"],
-    ["2026-12-04T09:59:00Z", "1.506"],
-    ["2026-12-04T10:00:00Z", "0.753"],
-    ["2026-12-05T02:00:00Z", "0.753"],
-    ["2026-12-06T07:00:00Z", "0.753"],
+    ["2026-12-18T00:59:00Z", "0.753"],
+    ["2026-12-18T01:00:00Z", "1.506"],
+    ["2026-12-18T03:59:00Z", "1.506"],
+    ["2026-12-18T04:00:00Z", "0.753"],
+    ["2026-12-18T06:00:00Z", "1.506"],
+    ["2026-12-18T09:59:00Z", "1.506"],
+    ["2026-12-18T10:00:00Z", "0.753"],
+    ["2026-12-19T02:00:00Z", "0.753"],
+    ["2026-12-20T07:00:00Z", "0.753"],
   ] as const) {
     const fact = deepseekFact(occurredAt);
     const result = valueUsage(fact, defaultPriceBook);
@@ -702,14 +702,15 @@ test("Antigravity models use their published Google, Anthropic and Model Garden 
   }
 });
 
-test("GPT-6.2 Sol and Astra cover standard and priority tiers without guessing flex", () => {
+test("GPT-6.2 Sol/Astra and GPT-6.3 Astra cover standard and priority tiers without guessing flex", () => {
   for (const [model, inputRate, cacheRate, writeRate, outputRate] of [
     ["gpt-6.2-sol", "2", "0.1", "2.5", "10"],
     ["gpt-6.2-astra", "8", "0.4", "10", "40"],
+    ["gpt-6.3-astra", "8", "0.4", "10", "40"],
   ] as const) {
     const fact: UsageFact = {
       ...usage,
-      occurredAt: "2026-11-30T00:00:00Z",
+      occurredAt: "2026-12-12T00:00:00Z",
       model,
       tier: "standard",
       tokens: {
@@ -732,7 +733,7 @@ test("GPT-6.2 Sol and Astra cover standard and priority tiers without guessing f
     expect(standard.usd.reason).toBeNull();
     expect(
       valueUsage(
-        { ...fact, occurredAt: "2026-11-29T23:59:59Z" },
+        { ...fact, occurredAt: "2026-12-11T23:59:59Z" },
         defaultPriceBook,
       ).usd.reason,
     ).toBe("current-rate-applied-to-history");
@@ -749,14 +750,73 @@ test("GPT-6.2 Sol and Astra cover standard and priority tiers without guessing f
   }
 
   // >272K 长上下文按公布的标准 API 档位加价。
-  const longFact: UsageFact = {
+  const longSol: UsageFact = {
     ...usage,
-    occurredAt: "2026-11-30T00:00:00Z",
+    occurredAt: "2026-12-12T00:00:00Z",
     model: "gpt-6.2-sol",
     tier: "standard",
     tokens: { ...usage.tokens, input: 273_000, cacheRead: 0, output: 1_000 },
   };
-  expect(valueUsage(longFact, defaultPriceBook).usd.amount).toBe("1.107");
+  expect(valueUsage(longSol, defaultPriceBook).usd.amount).toBe("1.107");
+  expect(
+    valueUsage({ ...longSol, model: "gpt-6.3-astra" }, defaultPriceBook).usd
+      .amount,
+  ).toBe("4.428");
+  expect(
+    valueUsage(
+      { ...longSol, model: "gpt-6.3-astra", tier: "priority" },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("8.856");
+});
+
+test("GPT-5.6 Sol transitions from promotional to regular API rates on 2026-12-01", () => {
+  const baseFact: UsageFact = {
+    ...usage,
+    occurredAt: "2026-11-30T23:59:59Z",
+    model: "gpt-5.6-sol",
+    tier: "standard",
+    tokens: {
+      input: 50_000,
+      cacheRead: 50_000,
+      cacheWrite: 50_000,
+      output: 50_000,
+      cacheWrite5m: null,
+      cacheWrite1h: null,
+      reasoning: null,
+    },
+  };
+  // 促销期至 2026-11-30：标准档 $4/$0.4/$5/$20（50k*4 桶合计 $1.47）。
+  expect(valueUsage(baseFact, defaultPriceBook).usd.amount).toBe("1.47");
+  expect(
+    valueUsage({ ...baseFact, tier: "flex" }, defaultPriceBook).usd.amount,
+  ).toBe("0.735");
+
+  // 2026-12-01 起恢复常规价：标准档 $5/$0.5/$6.25/$30（50k*4 桶合计 $2.0875）。
+  const regularFact = { ...baseFact, occurredAt: "2026-12-01T00:00:00Z" };
+  expect(valueUsage(regularFact, defaultPriceBook).usd.amount).toBe("2.0875");
+  expect(
+    valueUsage({ ...regularFact, tier: "priority" }, defaultPriceBook).usd
+      .amount,
+  ).toBe("4.175");
+  expect(
+    valueUsage({ ...regularFact, tier: "flex" }, defaultPriceBook).usd.amount,
+  ).toBe("1.04375");
+  expect(
+    valueUsage(
+      {
+        ...regularFact,
+        tokens: {
+          ...baseFact.tokens,
+          input: 273_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 1_000,
+        },
+      },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("2.775");
 });
 
 test("route-prefix fallback matches trailing official model ID without fuzzy aliasing", () => {
@@ -813,7 +873,7 @@ test("route-prefix fallback matches trailing official model ID without fuzzy ali
   // 精确规则优先于剥离前缀；原名存在规则时缺失档位不回退到末段规则。
   const customBook = priceBookSchema.parse({
     ...defaultPriceBook,
-    version: "2026-11-30.1-custom",
+    version: "2026-12-12.1-custom",
     rules: [
       ...defaultPriceBook.rules,
       {
@@ -868,7 +928,7 @@ test("model aliases overlay prices private groups, applies excludePrefixes, fold
       }),
     );
     const loaded1 = await loadPriceBook(undefined, aliasPath);
-    expect(loaded1.version).toMatch(/^2026-11-30\.1\+aliases-[0-9a-f]{16}$/);
+    expect(loaded1.version).toMatch(/^2026-12-12\.1\+aliases-[0-9a-f]{16}$/);
     expect(loaded1.excludeRoutePrefixes).toEqual(["group/", "pool/"]);
     expect(priceBookKey(loaded1).split("@")).toHaveLength(2);
 
@@ -926,7 +986,7 @@ test("model aliases overlay prices private groups, applies excludePrefixes, fold
     );
     const excludeOnly = await loadPriceBook(undefined, excludeOnlyPath);
     expect(excludeOnly.version).toMatch(
-      /^2026-11-30\.1\+aliases-[0-9a-f]{16}$/,
+      /^2026-12-12\.1\+aliases-[0-9a-f]{16}$/,
     );
     expect(
       valueUsage({ ...groupFact, model: "GROUP/gpt-6.1-sol" }, excludeOnly).usd
