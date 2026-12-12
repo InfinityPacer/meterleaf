@@ -266,7 +266,7 @@ describe("quota-warmup task script", () => {
     expect(calls[2]!.argv).toContain('model_provider="openai"');
     expect(calls[2]!.argv).toContain(`model="${CODEX_WARMUP_MODEL}"`);
     expect(calls[2]!.argv).toContain(
-      'base_instructions="Reply with one word only and do not call any tools."',
+      'developer_instructions="Reply with one word only and do not call any tools."',
     );
     expect(calls[2]!.argv).not.toContain("--ephemeral");
 
@@ -1721,5 +1721,75 @@ describe("quota-warmup task script", () => {
     expect(
       report.actions.find((a) => a.key === "agy:bob:gemini")?.succeeded,
     ).toBe(true);
+  });
+
+  test("defers expired targets across ticks using persistent warmupJitterMinutes without consuming maxPerRound", async () => {
+    const sb = createSandbox();
+    const resetSec = 1_800_000_000;
+    const freshMtime = new Date((resetSec - 120) * 1000);
+
+    // alice 与 bob 的周窗口同时在 resetSec 到期，配置 10 分钟随机延迟且每轮最多 1 个 AGY 账号。
+    writeFileSync(
+      join(sb.statuslineDir, "quota-alice.tsv"),
+      `gemini_weekly\t100\t${resetSec}\n`,
+    );
+    utimesSync(
+      join(sb.statuslineDir, "quota-alice.tsv"),
+      freshMtime,
+      freshMtime,
+    );
+    writeFileSync(
+      join(sb.statuslineDir, "quota-bob.tsv"),
+      `gemini_weekly\t100\t${resetSec}\n`,
+    );
+    utimesSync(join(sb.statuslineDir, "quota-bob.tsv"), freshMtime, freshMtime);
+    writeFileSync(
+      join(sb.stateDir, "config.json"),
+      JSON.stringify({
+        maxPerRound: 1,
+        refreshAfterWarmup: false,
+        warmupJitterMinutes: 10,
+      }),
+    );
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (argv) => {
+      calls.push(argv);
+      return { exitCode: 0, stdout: "ok\n", logText: "" };
+    };
+
+    // 第 1 次检查（到期后 180 秒）：alice 随机到 +480s（未到），bob 随机到 +120s（已到），
+    // alice 等待抖动不占 maxPerRound，bob 立即在本轮完成预热。
+    const rolls = [0.8, 0.2];
+    const random = () => rolls.shift() ?? 0.5;
+    const first = await runWarmup(sb.env, {
+      now: () => new Date((resetSec + 180) * 1000),
+      random,
+      runner,
+    });
+    expect(first.deferredJitter).toEqual(["agy:alice:gemini"]);
+    expect(first.actions.map((a) => a.key)).toEqual(["agy:bob:gemini"]);
+
+    // 第 2 次检查（到期后 360 秒）：alice 沿用已持久化的 +480s 触发时间，不重新掷骰。
+    const second = await runWarmup(sb.env, {
+      now: () => new Date((resetSec + 360) * 1000),
+      random: () => 0.0,
+      runner,
+    });
+    expect(second.deferredJitter).toEqual(["agy:alice:gemini"]);
+    expect(second.actions).toHaveLength(0);
+
+    // 第 3 次检查（到期后 500 秒 >= +480s）：alice 触发预热并清理 scheduledWarmupAt。
+    const third = await runWarmup(sb.env, {
+      now: () => new Date((resetSec + 500) * 1000),
+      random: () => 0.99,
+      runner,
+    });
+    expect(third.deferredJitter).toEqual([]);
+    expect(third.actions.map((a) => a.key)).toEqual(["agy:alice:gemini"]);
+    const saved = JSON.parse(
+      readFileSync(join(sb.stateDir, "state.json"), "utf8"),
+    ) as { scheduledWarmupAt?: Record<string, unknown> };
+    expect(saved.scheduledWarmupAt).toEqual({});
   });
 });

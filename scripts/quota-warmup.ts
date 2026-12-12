@@ -85,6 +85,9 @@ export const DEFAULT_USAGE_REFRESH_MAX_MINUTES = 80;
 /** 单轮最多执行网络探活或预热的 Antigravity 账号数，防止唤醒后同 IP 多号连发。 */
 export const DEFAULT_MAX_PER_ROUND = 1;
 
+/** 窗口到期后随机延迟预热的上限（分钟）；防止误配过大导致窗口长时间不开。 */
+const MAX_WARMUP_JITTER_MINUTES = 60;
+
 /** 交互式 CLI 活跃判定窗口（毫秒），与采集器 agy.ts 保持一致。 */
 const AGY_CLI_ACTIVE_WINDOW_MS = 20 * 60_000;
 
@@ -148,6 +151,7 @@ export interface WarmupReport {
   skippedHandled: string[];
   skippedActiveCli: string[];
   deferredAccounts: string[];
+  deferredJitter: string[];
 }
 
 export interface WindowRuleConfig {
@@ -182,6 +186,8 @@ export interface WarmupConfig {
   refreshAfterWarmup?: boolean;
   /** 是否跳过正在交互式 CLI 中活跃运行的 Antigravity 账号；默认 true。 */
   skipActiveCli?: boolean;
+  /** 窗口到期后随机延迟预热的最大分钟数（0..60，默认 0 表示到期即触发，避免每次都在整点重置秒立即开窗）。 */
+  warmupJitterMinutes?: number;
   /** 可选：覆写各池预热模型列表（上游模型上下线时无需改脚本即可切换）。 */
   models?: WarmupModelsConfig;
   /** 可选：需要排除的绝对目录列表（与采集器 excludedDirs 合并生效，覆盖 Antigravity 实例与 Codex 目录）。 */
@@ -191,6 +197,11 @@ export interface WarmupConfig {
   accounts?: Record<string, AgyAccountRuleConfig>;
 }
 
+interface ScheduledWarmupEntry {
+  resetEpoch: number;
+  readyAt: number;
+}
+
 interface StateFile {
   /** 已成功预热的 `target.key -> resetEpoch`，同一旧周期只触发一次。 */
   handled: Record<string, number>;
@@ -198,6 +209,8 @@ interface StateFile {
   unopenedWarmupAt: Record<string, number>;
   /** 各 Antigravity 账号下次允许执行只读 /usage 刷新的 Unix 秒（含随机抖动与失败退避）。 */
   nextUsageRefreshAt: Record<string, number>;
+  /** 各目标在当前周期的随机延迟触发时间，跨 5 分钟轮次保持稳定直至预热成功。 */
+  scheduledWarmupAt: Record<string, ScheduledWarmupEntry>;
 }
 
 export interface CommandExecution {
@@ -332,6 +345,16 @@ export function loadWarmupConfig(path: string): WarmupConfig {
   }
   if (typeof obj.skipActiveCli === "boolean") {
     config.skipActiveCli = obj.skipActiveCli;
+  }
+  if (
+    typeof obj.warmupJitterMinutes === "number" &&
+    Number.isFinite(obj.warmupJitterMinutes) &&
+    obj.warmupJitterMinutes >= 0
+  ) {
+    config.warmupJitterMinutes = Math.min(
+      Math.floor(obj.warmupJitterMinutes),
+      MAX_WARMUP_JITTER_MINUTES,
+    );
   }
   if (
     obj.models &&
@@ -633,6 +656,33 @@ function readNumberMap(raw: unknown): Record<string, number> {
   return result;
 }
 
+function readScheduledWarmupMap(
+  input: unknown,
+): Record<string, ScheduledWarmupEntry> {
+  const result: Record<string, ScheduledWarmupEntry> = {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return result;
+  }
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const entry = value as Record<string, unknown>;
+    if (
+      typeof entry.resetEpoch === "number" &&
+      Number.isFinite(entry.resetEpoch) &&
+      entry.resetEpoch >= 0 &&
+      typeof entry.readyAt === "number" &&
+      Number.isFinite(entry.readyAt) &&
+      entry.readyAt > 0
+    ) {
+      result[key] = {
+        resetEpoch: Math.floor(entry.resetEpoch),
+        readyAt: Math.floor(entry.readyAt),
+      };
+    }
+  }
+  return result;
+}
+
 function loadState(path: string, legacyRefreshIntervalSec: number): StateFile {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<
@@ -650,9 +700,15 @@ function loadState(path: string, legacyRefreshIntervalSec: number): StateFile {
       handled: readNumberMap(parsed?.handled),
       unopenedWarmupAt: readNumberMap(parsed?.unopenedWarmupAt),
       nextUsageRefreshAt,
+      scheduledWarmupAt: readScheduledWarmupMap(parsed?.scheduledWarmupAt),
     };
   } catch {
-    return { handled: {}, unopenedWarmupAt: {}, nextUsageRefreshAt: {} };
+    return {
+      handled: {},
+      unopenedWarmupAt: {},
+      nextUsageRefreshAt: {},
+      scheduledWarmupAt: {},
+    };
   }
 }
 
@@ -1272,6 +1328,7 @@ export async function runWarmup(
   const maxPerRound = config.maxPerRound ?? DEFAULT_MAX_PER_ROUND;
   const refreshAfterWarmup = config.refreshAfterWarmup ?? true;
   const skipActiveCli = config.skipActiveCli ?? true;
+  const warmupJitterSec = Math.max(0, (config.warmupJitterMinutes ?? 0) * 60);
   const agyPoolModels: Record<"gemini" | "3p", readonly string[]> = {
     gemini: config.models?.gemini ?? AGY_POOL_MODELS.gemini,
     "3p": config.models?.["3p"] ?? AGY_POOL_MODELS["3p"],
@@ -1302,6 +1359,7 @@ export async function runWarmup(
     skippedHandled: [],
     skippedActiveCli: [],
     deferredAccounts: [],
+    deferredJitter: [],
   };
 
   let stateModified = false;
@@ -1514,6 +1572,10 @@ export async function runWarmup(
     // 未开窗目标（resetEpoch === 0）不能与历史 handledEpoch 比较，否则记录一次后就会永久锁死；
     // 改按 30 分钟冷却，避免上游持续返回 0\t0 时每 5 分钟重复预热。
     if (expiredAlreadyHandled && !hasUnopened) {
+      if (state.scheduledWarmupAt[target.key]) {
+        delete state.scheduledWarmupAt[target.key];
+        stateModified = true;
+      }
       report.skippedHandled.push(target.key);
       continue;
     }
@@ -1525,6 +1587,39 @@ export async function runWarmup(
         nowSec - lastUnopenedAt < unopenedCooldownSec
       ) {
         report.skippedHandled.push(target.key);
+        continue;
+      }
+    }
+
+    // 到期后按配置的随机抖动窗口延迟触发，并持久化 readyAt 使跨轮次保持稳定；
+    // 尚在等待随机延迟的目标不占用本轮 maxPerRound 名额。
+    if (warmupJitterSec > 0) {
+      const existing = state.scheduledWarmupAt[target.key];
+      const existingValid =
+        existing !== undefined &&
+        existing.resetEpoch === target.resetEpoch &&
+        (target.resetEpoch > 0
+          ? existing.readyAt >= target.resetEpoch &&
+            existing.readyAt <= target.resetEpoch + warmupJitterSec
+          : existing.readyAt >= nowSec - unopenedCooldownSec &&
+            existing.readyAt <= nowSec + warmupJitterSec);
+      let readyAt: number;
+      if (existingValid) {
+        readyAt = existing.readyAt;
+      } else {
+        const base = target.resetEpoch > 0 ? target.resetEpoch : nowSec;
+        const unit = Math.min(Math.max(random(), 0), 0.999999);
+        readyAt = base + Math.floor(unit * (warmupJitterSec + 1));
+        if (!options.dryRun) {
+          state.scheduledWarmupAt[target.key] = {
+            resetEpoch: target.resetEpoch,
+            readyAt,
+          };
+          stateModified = true;
+        }
+      }
+      if (nowSec < readyAt) {
+        report.deferredJitter.push(target.key);
         continue;
       }
     }
@@ -1582,6 +1677,9 @@ export async function runWarmup(
       }
       if (target.resetEpoch === 0 || hasUnopened) {
         state.unopenedWarmupAt[target.key] = nowSec;
+      }
+      if (state.scheduledWarmupAt[target.key]) {
+        delete state.scheduledWarmupAt[target.key];
       }
       if (target.provider === "agy" && action.refreshedQuota) {
         state.nextUsageRefreshAt[target.account] =
@@ -1908,7 +2006,7 @@ async function warmupCodexTarget(
       "-c",
       'model_reasoning_effort="low"',
       "-c",
-      'base_instructions="Reply with one word only and do not call any tools."',
+      'developer_instructions="Reply with one word only and do not call any tools."',
       prompt,
     ];
     const res = await runner(argv, {
