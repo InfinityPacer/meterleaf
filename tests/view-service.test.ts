@@ -1251,6 +1251,110 @@ test("worker computes quota period and estimate amounts using standard API USD i
   }
 }, 20_000);
 
+test("worker omits >272K long-context uplift for OpenAI subscription accounts across ledger, lifetime and quota estimate", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "meterleaf-view-openai-sub-"));
+  const book = await loadPriceBook();
+  const store = new LedgerStore(join(dir, "test.sqlite"), book);
+  let reports: ViewService | undefined;
+  try {
+    const now = Date.now();
+    const astraUsage = (
+      id: string,
+      accountExternalId: string,
+      occurredAt: string,
+    ): UsageFact => ({
+      ...viewUsage(id, occurredAt, 300_000, 1_000),
+      accountExternalId,
+      model: "gpt-6.3-astra",
+    });
+    const subRecords = [150_000, 90_000, 30_000].map((offset, index) =>
+      astraUsage(
+        `codex-long-${index}`,
+        "codex",
+        new Date(now - offset).toISOString(),
+      ),
+    );
+    const apiRecord = astraUsage(
+      "openai-api-long",
+      "openai-api",
+      new Date(now - 20_000).toISOString(),
+    );
+    const sampleTimes = [120_000, 60_000, 15_000].map((offset) =>
+      new Date(now - offset).toISOString(),
+    );
+    const resetsAt = new Date(
+      now + 6 * 86_400_000 + 23 * 3_600_000,
+    ).toISOString();
+    store.saveAccounts([
+      {
+        sourceId: "test",
+        externalId: "codex",
+        name: "Codex",
+        kind: "subscription",
+        platform: "openai",
+        plan: "plus",
+        parentExternalId: null,
+        subjectKey: null,
+      },
+      {
+        sourceId: "test",
+        externalId: "openai-api",
+        name: "OpenAI API",
+        kind: "api",
+        platform: "openai",
+        plan: null,
+        parentExternalId: null,
+        subjectKey: null,
+      },
+    ]);
+    store.savePage(
+      "test",
+      "incremental",
+      {
+        records: [...subRecords, apiRecord],
+        nextCursor: "4",
+        hasMore: false,
+      },
+      new Date(now).toISOString(),
+    );
+    store.saveQuotas(
+      sampleTimes.map((sampledAt, index) => ({
+        sourceId: "test",
+        externalId: `codex-quota-${index}`,
+        accountExternalId: "codex",
+        window: "seven-day",
+        percent: 60 + index * 10,
+        sampledAt,
+        resetsAt,
+        windowMinutes: 10_080,
+      })),
+      sampleTimes.at(-1)!,
+    );
+    reports = new ViewService(join(dir, "test.sqlite"), book, {
+      refreshIntervalMs: 86_400_000,
+    });
+
+    const result = await reports.read(query, sync);
+    const codexAccount = result.accounts.find(
+      (item) => item.id === "test:codex",
+    )!;
+    const apiAccount = result.accounts.find(
+      (item) => item.id === "test:openai-api",
+    )!;
+    // OpenAI 订阅 300K gpt-6.3-astra 按基础价 $2.44/笔，三笔共 $7.32，每 10% = $2.44 => 整周 $24.4。
+    expect(codexAccount.sevenDay?.periodUsd).toBe("7.32");
+    expect(fullWeekEstimate(codexAccount.sevenDay!)).toBe("24.4");
+    expect(codexAccount.lifetime?.usd).toBe("7.32");
+    // OpenAI API Key 账户同一笔 300K 请求保留 >272K 长上下文价 $4.86。
+    expect(apiAccount.lifetime?.usd).toBe("4.86");
+    expect(result.lifetimeTotals?.usd).toBe("12.18");
+  } finally {
+    await reports?.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("lifetime token totals include known buckets from partial rows", async () => {
   const dir = await mkdtemp(join(tmpdir(), "meterleaf-view-partial-tokens-"));
   const book = await loadPriceBook();

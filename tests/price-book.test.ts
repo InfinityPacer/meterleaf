@@ -38,13 +38,13 @@ const usage: UsageFact = {
 
 test("bundled JSON matches catalog generator and uses unified standard API USD rates", () => {
   expect(defaultPriceBook).toEqual(buildPriceBook());
-  expect(defaultPriceBook.rules).toHaveLength(78);
+  expect(defaultPriceBook.rules).toHaveLength(83);
   expect(defaultPriceBook.rules.every((rule) => rule.currency === "usd")).toBe(
     true,
   );
   const valued = valueUsage(usage, defaultPriceBook);
   expect(valued.usd.amount).toBe("6.075");
-  expect(valued.version).toBe("meterleaf@2026-11-30.1");
+  expect(valued.version).toBe("meterleaf@2026-12-12.1");
   // 0.2 及更早版本的价格表标识为 meterleaf-openai，接替关系让报表缓存跨升级保留。
   expect(defaultPriceBook.supersedes).toEqual(["meterleaf-openai"]);
 });
@@ -232,15 +232,15 @@ function ruleAccepted(rule: unknown) {
 test("bundled book values DeepSeek V4.1 Flash at Go's weekday peak and off-peak prices", () => {
   // Go 的峰时是 UTC 周一至周五 01:00-04:00 与 06:00-10:00，起点包含、终点不包含。
   for (const [occurredAt, amount] of [
-    ["2026-12-04T00:59:00Z", "0.753"],
-    ["2026-12-04T01:00:00Z", "1.506"],
-    ["2026-12-04T03:59:00Z", "1.506"],
-    ["2026-12-04T04:00:00Z", "0.753"],
-    ["2026-12-04T06:00:00Z", "1.506"],
-    ["2026-12-04T09:59:00Z", "1.506"],
-    ["2026-12-04T10:00:00Z", "0.753"],
-    ["2026-12-05T02:00:00Z", "0.753"],
-    ["2026-12-06T07:00:00Z", "0.753"],
+    ["2026-12-18T00:59:00Z", "0.753"],
+    ["2026-12-18T01:00:00Z", "1.506"],
+    ["2026-12-18T03:59:00Z", "1.506"],
+    ["2026-12-18T04:00:00Z", "0.753"],
+    ["2026-12-18T06:00:00Z", "1.506"],
+    ["2026-12-18T09:59:00Z", "1.506"],
+    ["2026-12-18T10:00:00Z", "0.753"],
+    ["2026-12-19T02:00:00Z", "0.753"],
+    ["2026-12-20T07:00:00Z", "0.753"],
   ] as const) {
     const fact = deepseekFact(occurredAt);
     const result = valueUsage(fact, defaultPriceBook);
@@ -702,14 +702,15 @@ test("Antigravity models use their published Google, Anthropic and Model Garden 
   }
 });
 
-test("GPT-6.2 Sol and Astra cover standard and priority tiers without guessing flex", () => {
+test("GPT-6.2 Sol/Astra and GPT-6.3 Astra cover standard and priority tiers without guessing flex", () => {
   for (const [model, inputRate, cacheRate, writeRate, outputRate] of [
     ["gpt-6.2-sol", "2", "0.1", "2.5", "10"],
     ["gpt-6.2-astra", "8", "0.4", "10", "40"],
+    ["gpt-6.3-astra", "8", "0.4", "10", "40"],
   ] as const) {
     const fact: UsageFact = {
       ...usage,
-      occurredAt: "2026-11-30T00:00:00Z",
+      occurredAt: "2026-12-12T00:00:00Z",
       model,
       tier: "standard",
       tokens: {
@@ -732,7 +733,7 @@ test("GPT-6.2 Sol and Astra cover standard and priority tiers without guessing f
     expect(standard.usd.reason).toBeNull();
     expect(
       valueUsage(
-        { ...fact, occurredAt: "2026-11-29T23:59:59Z" },
+        { ...fact, occurredAt: "2026-12-11T23:59:59Z" },
         defaultPriceBook,
       ).usd.reason,
     ).toBe("current-rate-applied-to-history");
@@ -749,14 +750,73 @@ test("GPT-6.2 Sol and Astra cover standard and priority tiers without guessing f
   }
 
   // >272K 长上下文按公布的标准 API 档位加价。
-  const longFact: UsageFact = {
+  const longSol: UsageFact = {
     ...usage,
-    occurredAt: "2026-11-30T00:00:00Z",
+    occurredAt: "2026-12-12T00:00:00Z",
     model: "gpt-6.2-sol",
     tier: "standard",
     tokens: { ...usage.tokens, input: 273_000, cacheRead: 0, output: 1_000 },
   };
-  expect(valueUsage(longFact, defaultPriceBook).usd.amount).toBe("1.107");
+  expect(valueUsage(longSol, defaultPriceBook).usd.amount).toBe("1.107");
+  expect(
+    valueUsage({ ...longSol, model: "gpt-6.3-astra" }, defaultPriceBook).usd
+      .amount,
+  ).toBe("4.428");
+  expect(
+    valueUsage(
+      { ...longSol, model: "gpt-6.3-astra", tier: "priority" },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("8.856");
+});
+
+test("GPT-5.6 Sol transitions from promotional to regular API rates on 2026-12-01", () => {
+  const baseFact: UsageFact = {
+    ...usage,
+    occurredAt: "2026-11-30T23:59:59Z",
+    model: "gpt-5.6-sol",
+    tier: "standard",
+    tokens: {
+      input: 50_000,
+      cacheRead: 50_000,
+      cacheWrite: 50_000,
+      output: 50_000,
+      cacheWrite5m: null,
+      cacheWrite1h: null,
+      reasoning: null,
+    },
+  };
+  // 促销期至 2026-11-30：标准档 $4/$0.4/$5/$20（50k*4 桶合计 $1.47）。
+  expect(valueUsage(baseFact, defaultPriceBook).usd.amount).toBe("1.47");
+  expect(
+    valueUsage({ ...baseFact, tier: "flex" }, defaultPriceBook).usd.amount,
+  ).toBe("0.735");
+
+  // 2026-12-01 起恢复常规价：标准档 $5/$0.5/$6.25/$30（50k*4 桶合计 $2.0875）。
+  const regularFact = { ...baseFact, occurredAt: "2026-12-01T00:00:00Z" };
+  expect(valueUsage(regularFact, defaultPriceBook).usd.amount).toBe("2.0875");
+  expect(
+    valueUsage({ ...regularFact, tier: "priority" }, defaultPriceBook).usd
+      .amount,
+  ).toBe("4.175");
+  expect(
+    valueUsage({ ...regularFact, tier: "flex" }, defaultPriceBook).usd.amount,
+  ).toBe("1.04375");
+  expect(
+    valueUsage(
+      {
+        ...regularFact,
+        tokens: {
+          ...baseFact.tokens,
+          input: 273_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 1_000,
+        },
+      },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("2.775");
 });
 
 test("route-prefix fallback matches trailing official model ID without fuzzy aliasing", () => {
@@ -813,7 +873,7 @@ test("route-prefix fallback matches trailing official model ID without fuzzy ali
   // 精确规则优先于剥离前缀；原名存在规则时缺失档位不回退到末段规则。
   const customBook = priceBookSchema.parse({
     ...defaultPriceBook,
-    version: "2026-11-30.1-custom",
+    version: "2026-12-12.1-custom",
     rules: [
       ...defaultPriceBook.rules,
       {
@@ -868,7 +928,7 @@ test("model aliases overlay prices private groups, applies excludePrefixes, fold
       }),
     );
     const loaded1 = await loadPriceBook(undefined, aliasPath);
-    expect(loaded1.version).toMatch(/^2026-11-30\.1\+aliases-[0-9a-f]{16}$/);
+    expect(loaded1.version).toMatch(/^2026-12-12\.1\+aliases-[0-9a-f]{16}$/);
     expect(loaded1.excludeRoutePrefixes).toEqual(["group/", "pool/"]);
     expect(priceBookKey(loaded1).split("@")).toHaveLength(2);
 
@@ -926,7 +986,7 @@ test("model aliases overlay prices private groups, applies excludePrefixes, fold
     );
     const excludeOnly = await loadPriceBook(undefined, excludeOnlyPath);
     expect(excludeOnly.version).toMatch(
-      /^2026-11-30\.1\+aliases-[0-9a-f]{16}$/,
+      /^2026-12-12\.1\+aliases-[0-9a-f]{16}$/,
     );
     expect(
       valueUsage({ ...groupFact, model: "GROUP/gpt-6.1-sol" }, excludeOnly).usd
@@ -1111,6 +1171,257 @@ test("LedgerStore upgrades stale same-version missing-rate valuations for routed
       expect(row.valuation.pricingModel).toBe("gpt-6.1-sol");
     }
     store2.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("OpenAI subscription accounts omit >272K long-context uplift while API/unknown accounts and Claude Haiku keep it", () => {
+  const longAstra: UsageFact = {
+    ...usage,
+    occurredAt: "2026-12-12T00:00:00Z",
+    model: "gpt-6.3-astra",
+    tier: "standard",
+    tokens: {
+      input: 300_000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 1_000,
+      cacheWrite5m: null,
+      cacheWrite1h: null,
+      reasoning: null,
+    },
+  };
+  const openAiSub = {
+    account: { platform: "openai", kind: "subscription" as const },
+  };
+  const openAiApi = { account: { platform: "openai", kind: "api" as const } };
+  const openAiUnknown = {
+    account: { platform: "openai", kind: "unknown" as const },
+  };
+  const anthropicSub = {
+    account: { platform: "anthropic", kind: "subscription" as const },
+  };
+
+  // OpenAI 订阅免 >272K 长上下文加价：300k * $8 + 1k * $40 = $2.44（Priority 2x = $4.88）。
+  expect(valueUsage(longAstra, defaultPriceBook, openAiSub).usd.amount).toBe(
+    "2.44",
+  );
+  expect(
+    valueUsage({ ...longAstra, tier: "fast" }, defaultPriceBook, openAiSub).usd
+      .amount,
+  ).toBe("4.88");
+
+  // OpenAI API / 未知类型 / 未提供账户上下文仍按标准 API >272K 加价：300k * $16 + 1k * $60 = $4.86。
+  expect(valueUsage(longAstra, defaultPriceBook).usd.amount).toBe("4.86");
+  expect(valueUsage(longAstra, defaultPriceBook, openAiApi).usd.amount).toBe(
+    "4.86",
+  );
+  expect(
+    valueUsage(longAstra, defaultPriceBook, openAiUnknown).usd.amount,
+  ).toBe("4.86");
+
+  // Claude Haiku 5.5 的 >100K 阶梯不受 OpenAI 订阅免除规则影响。
+  const longHaiku: UsageFact = {
+    ...longAstra,
+    model: "claude-haiku-5-5",
+    tokens: {
+      input: 100_001,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 1_000,
+      cacheWrite5m: null,
+      cacheWrite1h: null,
+      reasoning: null,
+    },
+  };
+  expect(valueUsage(longHaiku, defaultPriceBook, anthropicSub).usd.amount).toBe(
+    "0.0525005",
+  );
+  expect(valueUsage(longHaiku, defaultPriceBook, openAiSub).usd.amount).toBe(
+    "0.0525005",
+  );
+});
+
+test("LedgerStore revalues OpenAI >272K facts across ingest order, account updates, manual plan, merge and reopen", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "meterleaf-openai-sub-reval-"));
+  const dbPath = join(dir, "ledger.sqlite");
+  try {
+    const store = new LedgerStore(dbPath, defaultPriceBook);
+    const makeFact = (
+      externalId: string,
+      accountExternalId: string,
+    ): UsageFact => ({
+      ...usage,
+      sourceId: "collector",
+      externalId,
+      accountExternalId,
+      occurredAt: "2026-12-12T10:00:00.000Z",
+      model: "gpt-6.3-astra",
+      tier: "standard",
+      tokens: {
+        input: 300_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 1_000,
+        cacheWrite5m: null,
+        cacheWrite1h: null,
+        reasoning: null,
+      },
+    });
+
+    // 1. 账户先于或同批到达：Codex 订阅直接按基础价 $2.44，API 账户按长上下文 $4.86。
+    store.saveIngestBatch(
+      "collector",
+      {
+        batchId: "b1",
+        collector: { name: "test", version: "1" },
+        accounts: [
+          {
+            sourceId: "collector",
+            externalId: "codex-sub",
+            name: "Codex",
+            platform: "openai",
+            kind: "subscription",
+            plan: "plus",
+            parentExternalId: null,
+            subjectKey: null,
+          },
+          {
+            sourceId: "collector",
+            externalId: "openai-api",
+            name: "OpenAI API",
+            platform: "openai",
+            kind: "api",
+            plan: null,
+            parentExternalId: null,
+            subjectKey: null,
+          },
+        ],
+        usage: [
+          makeFact("f-sub", "codex-sub"),
+          makeFact("f-api", "openai-api"),
+        ],
+        quotas: [],
+      },
+      "2026-12-12T10:01:00.000Z",
+    );
+    const initialById = new Map(
+      store
+        .usage()
+        .map((row) => [row.fact.externalId, row.valuation.usd.amount]),
+    );
+    expect(initialById.get("f-sub")).toBe("2.44");
+    expect(initialById.get("f-api")).toBe("4.86");
+
+    // 2. 用量先于账户到达（或初始为 unknown），随后账户更新为订阅时原地重估为 $2.44，改回 api 时恢复 $4.86。
+    store.savePage(
+      "collector",
+      "incremental",
+      {
+        records: [makeFact("f-late", "late-acct")],
+        nextCursor: "1",
+        hasMore: false,
+      },
+      "2026-12-12T10:02:00.000Z",
+    );
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("4.86");
+
+    store.saveAccounts([
+      {
+        sourceId: "collector",
+        externalId: "late-acct",
+        name: "Late Codex",
+        platform: "openai",
+        kind: "subscription",
+        plan: "pro",
+        parentExternalId: null,
+        subjectKey: null,
+      },
+    ]);
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("2.44");
+
+    store.saveAccounts([
+      {
+        sourceId: "collector",
+        externalId: "late-acct",
+        name: "Late OpenAI",
+        platform: "openai",
+        kind: "unknown",
+        plan: null,
+        parentExternalId: null,
+        subjectKey: null,
+      },
+    ]);
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("4.86");
+
+    // 3. 手动给 openai unknown 账户指定套餐升级为订阅，自动重估为 $2.44；清除套餐恢复 $4.86。
+    store.setAccountPlan("collector:late-acct", "plus");
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("2.44");
+    store.setAccountPlan("collector:late-acct", null);
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("4.86");
+
+    // 4. 合并进 OpenAI 订阅账户后随规范账户免长上下文加价，解除合并后恢复 $4.86。
+    store.setAccountMerge("collector:late-acct", "collector:codex-sub");
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("2.44");
+    store.setAccountMerge("collector:late-acct", null);
+    expect(
+      store.usage().find((row) => row.fact.externalId === "f-late")?.valuation
+        .usd.amount,
+    ).toBe("4.86");
+    store.close();
+
+    // 5. 模拟升级前同版本已落盘的旧 >272K 2x 估值，清除迁移标记后重启原地校正为 $2.44。
+    const { Database } = await import("bun:sqlite");
+    const rawDb = new Database(dbPath);
+    const version = priceBookKey(defaultPriceBook);
+    const staleLongContext = JSON.stringify(
+      valueUsage(makeFact("f-sub", "codex-sub"), defaultPriceBook),
+    );
+    rawDb
+      .query(
+        "UPDATE valuations SET payload=? WHERE source_id='collector' AND external_id='f-sub' AND version=?",
+      )
+      .run(staleLongContext, version);
+    rawDb
+      .query("DELETE FROM sync_state WHERE key=?")
+      .run(`valuation:openai-subscription-long-context-v1:${version}`);
+    rawDb.close();
+
+    const reopened = new LedgerStore(dbPath, defaultPriceBook);
+    const upgradedById = new Map(
+      reopened
+        .usage()
+        .map((row) => [row.fact.externalId, row.valuation.usd.amount]),
+    );
+    expect(upgradedById.get("f-sub")).toBe("2.44");
+    expect(upgradedById.get("f-api")).toBe("4.86");
+
+    // 6. 上游快照删除 OpenAI 订阅账户时保留其历史估值，不回写成 >272K 长上下文价。
+    reopened.saveAccountsSnapshot("collector", []);
+    expect(
+      reopened.usage().find((row) => row.fact.externalId === "f-sub")?.valuation
+        .usd.amount,
+    ).toBe("2.44");
+    reopened.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -19,9 +19,9 @@ Meterleaf 将费率保存在独立 JSON 文件中，内置表由声明式源表 
 
 每条规则匹配 `model`、`tier`、`currency`（固定为 `usd`）和左闭右开的有效时间段 `[effectiveFrom, effectiveUntil)`；`effectiveUntil` 可省略。
 
-内置价格表与界面统一使用标准 API 公开美元费率（包含已公布的长上下文档位），用于估算等价的 API 价值，不是订阅账单。历史 Credits 费率计价分支已移除；上游账户的额外 Credits 余额快照（例如 Codex 订阅额度耗尽后可继续扣减的余额）独立展示原值，不参与价格表估值。
+内置价格表与界面统一使用标准 API 公开美元费率（包含已公布的长上下文档位），用于估算等价的 API 价值，不是订阅账单。其中已证实的 OpenAI 订阅账户（`platform: "openai"` 且 `kind: "subscription"`，例如本机 Codex ChatGPT 登录或 Sub2API OpenAI OAuth/Cookie 订阅）免除 OpenAI 模型超过 `272K` 输入的长上下文加价，使账本估值与 Codex 订阅额度反推与官方订阅/Credits 统一单价保持一致；OpenAI API Key 或未知接入类型账户仍按标准 API 规则应用 `>272K` 长上下文加价。历史 Credits 费率计价分支已移除；上游账户的额外 Credits 余额快照（例如 Codex 订阅额度耗尽后可继续扣减的余额）独立展示原值，不参与价格表估值。
 
-来源中的 API 账户只表示接入方式，其真正上游仍可能是订阅账户。额度与周期依赖实际快照，未提供快照时显示未知，不能据此断言上游没有订阅额度。
+来源中的 API 账户只表示接入方式，其真正上游仍可能是订阅账户，因此 `api` 类型不会自动免除长上下文加价，也不据此断言上游没有订阅额度。额度与周期依赖实际快照，未提供快照时显示未知。
 
 ## Token 与费率
 
@@ -29,11 +29,11 @@ Meterleaf 将费率保存在独立 JSON 文件中，内置表由声明式源表 
 
 可选的 `cacheWrite1h` 是 1 小时缓存写入的费率。配置后，缓存写入中属于 1 小时的部分按它计价，其余按 `cacheWrite` 计价。Claude 的 1 小时写入价是基础输入价的 2 倍，5 分钟写入是 1.25 倍，混用会明显低估费用。记录有缓存写入却没有 1 小时拆分时，已知的 5 分钟部分按 5 分钟价计，其余按 1 小时价计，因为 Claude Code 默认写入 1 小时缓存，且按较高一档不会低估费用；规则没有 `cacheWrite1h` 而记录含 1 小时写入时同样未计价，不按 5 分钟价凑数。
 
-`null` 表示没有可用费率，不是零价。当对应 token 数量为正但费率为 `null` 时，估值保留为未计价。缺少任一基础 token 桶或匹配规则时，也保留为未计价。可选的 `longContext` 指定 `threshold` 和替代 `rates`；只有总输入 Tokens 严格超过阈值才使用该档位，总输入包含普通输入、缓存读取和缓存写入。来源声明 `default` 或 `auto` 档位时归一到 `standard`，声明 `fast` 时归一到 `priority`；未声明档位时按 `standard` 估值并标注为假设，不从其他档位或缺失费率推导。
+`null` 表示没有可用费率，不是零价。当对应 token 数量为正但费率为 `null` 时，估值保留为未计价。缺少任一基础 token 桶或匹配规则时，也保留为未计价。可选的 `longContext` 指定 `threshold` 和替代 `rates`；只有总输入 Tokens 严格超过阈值才使用该档位，总输入包含普通输入、缓存读取和缓存写入（已证实的 OpenAI 订阅账户上的 OpenAI 模型跳过 `>272K` 长上下文加价，其余平台与非订阅账户照常触发）。来源声明 `default` 或 `auto` 档位时归一到 `standard`，声明 `fast` 时归一到 `priority`；未声明档位时按 `standard` 估值并标注为假设，不从其他档位或缺失费率推导。
 
 可选的 `peak` 表示供应商公布的时段价，包含 `days`、`hoursUtc` 和替代的 `rates`。`days` 使用 ISO 星期编号，周一为 1、周日为 7；`hoursUtc` 的每个时段从 `from` 开始，到 `until` 前结束，写成 `HH:MM` 的 UTC 时间。判断记录是否处于峰时只看 `occurredAt` 换算后的 UTC 星期和时刻，与服务器或采集机器的本地时区无关。峰时费率是完整价格，不按倍率从基础费率推导；峰时与 `longContext`、`imageRates` 不能配置在同一条规则里，避免两套替代费率互相覆盖。
 
-带 `promotion` 元数据的规则（当前包括 `gpt-5.6-sol` 以及带分段促销价的 `gemini-4-carbon`、`gemini-4-argon` 与 `gemini-3.8-flash`）已将公布的促销价直接写入规则中，不再额外乘以折扣系数，`promotion.confirmedThrough` 只表示至少确认到该日期。
+带 `promotion` 元数据的规则（当前包括按有效日期分段记录促销期与恢复期费率的 `gpt-5.6-sol`、`gemini-4-carbon`、`gemini-4-argon` 与 `gemini-3.8-flash`）已将公布的促销价直接写入规则中，不再额外乘以折扣系数，`promotion.confirmedThrough` 只表示至少确认到该日期。
 
 图像规则可指定 `imageRates`，分别配置图像输入、缓存读取和输出的费率。图像 Tokens 是现有输入、缓存和输出总量的子集，计价时先拆出，再按各自费率相加，不重复累计 Tokens。
 
@@ -43,7 +43,7 @@ Meterleaf 将费率保存在独立 JSON 文件中，内置表由声明式源表 
 
 Claude 规则使用 Anthropic 公布的 API 价格，它是估值，不是 Claude 订阅账单。只收录官方模型页列出的模型 ID 与别名，其他 Claude 模型保留未计价。Fable 5.2、Opus 5.5、Opus 5、Opus 4.8 与 Opus 4.6 的快速模式记为 `priority` 档，按快速模式基础价再叠加缓存倍率。Haiku 5.5 对超过 100K 总输入的请求套用官方高档费率。仅限美国推理的 1.1 倍加价和网页搜索按次费用不计入。
 
-OpenAI 文本与编码模型覆盖 GPT-5.4 与 Mini、GPT-5.6（Sol / Terra / Luna）、GPT-6（Astra / Sol / Luna）、GPT-6.1（Sol / Terra）以及 GPT-6.2（Sol / Astra），各自使用独立规则，不相互继承长上下文档位，未配置的 Priority、Flex 或缓存写入费率不会从标准档推导。其中 GPT-6.2 Sol 与 Astra 仅包含 Standard 与 Priority（2x）档位，未公布 Flex 档；GPT-5.6 Sol 的促销价已直接写入规则，不假设促销结束后的价格。`codex-auto-review` 没有自己的公布价，OpenAI 把 Codex 自动评审路由到 `gpt-6-luna` 执行，因此按 `gpt-6-luna` 的公布费率估值。
+OpenAI 文本与编码模型覆盖 GPT-5.4 与 Mini、GPT-5.6（Sol / Terra / Luna）、GPT-6（Astra / Sol / Luna）、GPT-6.1（Sol / Terra）、GPT-6.2（Sol / Astra）以及 GPT-6.3（Astra），各自使用独立规则，不相互继承长上下文档位，未配置的 Priority、Flex 或缓存写入费率不会从标准档推导。其中 GPT-6.2 Sol / Astra 与 GPT-6.3 Astra 仅包含 Standard 与 Priority（2x）档位，未公布 Flex 档；GPT-5.6 Sol 按有效日期分段记录至 `2026-11-30` 的促销价及 `2026-12-01` 起的常规费率。`codex-auto-review` 没有自己的公布价，OpenAI 把 Codex 自动评审路由到 `gpt-6-luna` 执行，因此按 `gpt-6-luna` 的公布费率估值。
 
 内置图像模型覆盖 GPT Image 2、GPT Image 2.5 Sunburst 与 Flare、GPT Image 2.6 Sunburst 与 Flare 及已公布的日期快照。各代图像模型共用图像子桶与文本输入/缓存单价；其中 GPT Image 2 的文本输出费率为 `null`（出现文本输出时未计价），GPT Image 2.5 与 2.6 的文本输出费率为 `"0"`。
 

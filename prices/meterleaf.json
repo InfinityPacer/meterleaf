@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "meterleaf",
   "supersedes": ["meterleaf-openai"],
-  "version": "2026-11-30.1",
+  "version": "2026-12-12.1",
   "unit": "per_million_tokens",
-  "publishedAt": "2026-11-30T00:00:00Z",
+  "publishedAt": "2026-12-12T00:00:00Z",
   "sources": [
     "https://developers.openai.com/api/docs/pricing",
     "https://developers.openai.com/api/docs/models/codex-auto-review",
@@ -24,15 +24,15 @@
   ],
   "notes": [
     "Generated from prices/catalog.ts via bun run prices:build. Rates are USD per 1M tokens.",
-    "Valuations use published standard API USD rates, including long-context uplifts (>272K on OpenAI models and >100K on Claude Haiku 5.5).",
+    "Valuations use published standard API USD rates, including long-context uplifts (>272K on OpenAI models and >100K on Claude Haiku 5.5); confirmed OpenAI subscription accounts omit the >272K long-context uplift to match Codex subscription/Credits flat rates.",
     "Historical Credits pricing rules have been retired; upstream extra Credits balances (such as Codex balance snapshots) remain independent of the price book.",
-    "GPT-5.6-Sol promotion is confirmed through 2026-11-30 on the OpenAI API. No unannounced post-promotion price is assumed.",
+    "GPT-5.6-Sol promotional API pricing ($4.00/$0.40/$5.00/$20.00 Standard) applied through 2026-11-30; regular published rates ($5.00/$0.50/$6.25/$30.00 Standard) take effect from 2026-12-01.",
     "Codex auto-review has no separate row on the OpenAI API pricing table; its official model page documents it as fine-tuned from gpt-6-luna, so codex-auto-review uses gpt-6-luna USD rates.",
     "Only documented image model IDs and snapshots are included; generic gpt-image-2.5 and gpt-image-2.6 are not inferred as variant aliases.",
     "Claude fast mode maps to the priority tier for Fable 5.2, Opus 5.5, Opus 5, Opus 4.8 and Opus 4.6 with 2x rates and stacked cache multipliers. US-only inference (1.1x) and web search fees are not applied.",
     "OpenCode Go DeepSeek V4.1 Flash uses Go's published Beijing weekday peak (09:00-12:00 and 14:00-18:00, UTC+8) and off-peak rates. GLM-5.3 and GLM-5.3-Flash match Go and Zhipu published rates with no cache-write rate.",
     "Gemini 4 Neon ($3.00/$0.15/$15.00 Standard, $1.50/$0.075/$7.50 Flex), Gemini 4 Hydrogen ($1.50/$0.075/$7.50 Standard, $0.75/$0.0375/$3.75 Flex) and Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50 Standard) use permanent list rates; Gemini 3.5 Flash-Lite Flex is omitted due to upstream cached-input rounding differences ($0.02 vs $0.015). Promotional pricing applies through 2026-11-30 for Gemini 4 Carbon and Argon and through 2026-12-31 for Gemini 3.8 Flash.",
-    "GPT-6.2 Sol ($2.00/$0.10/$2.50/$10.00) and GPT-6.2 Astra ($8.00/$0.40/$10.00/$40.00) cover Standard and Priority (2x) tiers with >272K long-context rates on the API USD basis; neither model publishes a Flex tier.",
+    "GPT-6.2 Sol ($2.00/$0.10/$2.50/$10.00), GPT-6.2 Astra ($8.00/$0.40/$10.00/$40.00) and GPT-6.3 Astra ($8.00/$0.40/$10.00/$40.00) cover Standard and Priority (2x) tiers with >272K long-context rates on the API USD basis; none of these models publishes a Flex tier.",
     "GPT-OSS 120B uses Google Cloud Vertex AI Model Garden partner pricing ($0.09 input, $0.36 output) with null cache read/write rates."
   ],
   "rules": [
@@ -137,10 +137,11 @@
       "tier": "standard",
       "currency": "usd",
       "promotion": {
-        "description": "Published promotional API pricing",
+        "description": "Published promotional API pricing through 2026-11-30",
         "confirmedThrough": "2026-11-30"
       },
       "effectiveFrom": "1970-01-01T00:00:00Z",
+      "effectiveUntil": "2026-12-01T00:00:00Z",
       "rates": {
         "input": "4",
         "cacheRead": "0.4",
@@ -162,10 +163,11 @@
       "tier": "priority",
       "currency": "usd",
       "promotion": {
-        "description": "Published promotional API pricing",
+        "description": "Published promotional API pricing through 2026-11-30",
         "confirmedThrough": "2026-11-30"
       },
       "effectiveFrom": "1970-01-01T00:00:00Z",
+      "effectiveUntil": "2026-12-01T00:00:00Z",
       "rates": {
         "input": "8",
         "cacheRead": "0.8",
@@ -187,10 +189,11 @@
       "tier": "flex",
       "currency": "usd",
       "promotion": {
-        "description": "Published promotional API pricing",
+        "description": "Published promotional API pricing through 2026-11-30",
         "confirmedThrough": "2026-11-30"
       },
       "effectiveFrom": "1970-01-01T00:00:00Z",
+      "effectiveUntil": "2026-12-01T00:00:00Z",
       "rates": {
         "input": "2",
         "cacheRead": "0.2",
@@ -204,6 +207,69 @@
           "cacheRead": "0.4",
           "cacheWrite": "5",
           "output": "15"
+        }
+      }
+    },
+    {
+      "model": "gpt-5.6-sol",
+      "tier": "standard",
+      "currency": "usd",
+      "effectiveFrom": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "5",
+        "cacheRead": "0.5",
+        "cacheWrite": "6.25",
+        "output": "30"
+      },
+      "longContext": {
+        "threshold": 272000,
+        "rates": {
+          "input": "10",
+          "cacheRead": "1",
+          "cacheWrite": "12.5",
+          "output": "45"
+        }
+      }
+    },
+    {
+      "model": "gpt-5.6-sol",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "10",
+        "cacheRead": "1",
+        "cacheWrite": "12.5",
+        "output": "60"
+      },
+      "longContext": {
+        "threshold": 272000,
+        "rates": {
+          "input": "20",
+          "cacheRead": "2",
+          "cacheWrite": "25",
+          "output": "90"
+        }
+      }
+    },
+    {
+      "model": "gpt-5.6-sol",
+      "tier": "flex",
+      "currency": "usd",
+      "effectiveFrom": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "2.5",
+        "cacheRead": "0.25",
+        "cacheWrite": "3.125",
+        "output": "15"
+      },
+      "longContext": {
+        "threshold": 272000,
+        "rates": {
+          "input": "5",
+          "cacheRead": "0.5",
+          "cacheWrite": "6.25",
+          "output": "22.5"
         }
       }
     },
@@ -713,6 +779,48 @@
     },
     {
       "model": "gpt-6.2-astra",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "16",
+        "cacheRead": "0.8",
+        "cacheWrite": "20",
+        "output": "80"
+      },
+      "longContext": {
+        "threshold": 272000,
+        "rates": {
+          "input": "32",
+          "cacheRead": "1.6",
+          "cacheWrite": "40",
+          "output": "120"
+        }
+      }
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "tier": "standard",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "8",
+        "cacheRead": "0.4",
+        "cacheWrite": "10",
+        "output": "40"
+      },
+      "longContext": {
+        "threshold": 272000,
+        "rates": {
+          "input": "16",
+          "cacheRead": "0.8",
+          "cacheWrite": "20",
+          "output": "60"
+        }
+      }
+    },
+    {
+      "model": "gpt-6.3-astra",
       "tier": "priority",
       "currency": "usd",
       "effectiveFrom": "1970-01-01T00:00:00Z",

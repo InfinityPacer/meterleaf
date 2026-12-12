@@ -46,7 +46,7 @@ export interface UsageFact extends SourceRef {
 export interface SourceAccount extends SourceRef {
   name: string;
   platform: string;
-  /** 来源侧接入类型，不证明真正上游采用订阅或按量付费，不能据此选择费率。 */
+  /** 来源侧接入类型；api 只表示接入方式、不能据此推断上游无订阅额度，仅已证实的 OpenAI 订阅账户免除长上下文加价。 */
   kind: "subscription" | "api" | "unknown";
   plan: string | null;
   parentExternalId: string | null;

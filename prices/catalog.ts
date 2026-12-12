@@ -30,21 +30,50 @@ function scaleRates(
 interface OpenAiTieredOptions {
   apiLongContext?: number;
   flex?: boolean;
+  promo?: {
+    until: string;
+    confirmedThrough: string;
+    description: string;
+    input: string;
+    cacheRead: string;
+    output: string;
+  };
+}
+
+interface OpenAiWindow {
+  from: string;
+  until?: string;
+  base: { input: string; cacheRead: string; output: string };
   promotion?: { description: string; confirmedThrough: string };
 }
 
-/** OpenAI 旗舰与编码模型：展开 Standard / Priority (2x) / 可选 Flex (0.5x)、1.25x 缓存写入及 API 长上下文档。 */
+/** OpenAI 旗舰与编码模型：展开 Standard / Priority (2x) / 可选 Flex (0.5x)、1.25x 缓存写入、API 长上下文档及可选促销分段。 */
 function openaiTiered(
   model: string,
   base: { input: string; cacheRead: string; output: string },
   options: OpenAiTieredOptions = {},
 ): PriceRule[] {
-  const fullBase: RateSet = {
-    input: base.input,
-    cacheRead: base.cacheRead,
-    cacheWrite: mul(base.input, "1.25")!,
-    output: base.output,
-  };
+  const windows: OpenAiWindow[] = options.promo
+    ? [
+        {
+          from: EPOCH,
+          until: options.promo.until,
+          base: {
+            input: options.promo.input,
+            cacheRead: options.promo.cacheRead,
+            output: options.promo.output,
+          },
+          promotion: {
+            description: options.promo.description,
+            confirmedThrough: options.promo.confirmedThrough,
+          },
+        },
+        {
+          from: options.promo.until,
+          base,
+        },
+      ]
+    : [{ from: EPOCH, base }];
   const tiers: Array<[PriceRule["tier"], string]> =
     options.flex === false
       ? [
@@ -56,24 +85,33 @@ function openaiTiered(
           ["priority", "2"],
           ["flex", "0.5"],
         ];
-  return tiers.map(([tier, factor]): PriceRule => {
-    const rates = scaleRates(fullBase, factor);
-    return {
-      model,
-      effectiveFrom: EPOCH,
-      currency: "usd",
-      tier,
-      rates,
-      ...(options.apiLongContext
-        ? {
-            longContext: {
-              threshold: options.apiLongContext,
-              rates: scaleRates(rates, "2", "1.5"),
-            },
-          }
-        : {}),
-      ...(options.promotion ? { promotion: options.promotion } : {}),
+  return windows.flatMap((win) => {
+    const fullBase: RateSet = {
+      input: win.base.input,
+      cacheRead: win.base.cacheRead,
+      cacheWrite: mul(win.base.input, "1.25")!,
+      output: win.base.output,
     };
+    return tiers.map(([tier, factor]): PriceRule => {
+      const rates = scaleRates(fullBase, factor);
+      return {
+        model,
+        effectiveFrom: win.from,
+        ...(win.until ? { effectiveUntil: win.until } : {}),
+        currency: "usd",
+        tier,
+        rates,
+        ...(options.apiLongContext
+          ? {
+              longContext: {
+                threshold: options.apiLongContext,
+                rates: scaleRates(rates, "2", "1.5"),
+              },
+            }
+          : {}),
+        ...(win.promotion ? { promotion: win.promotion } : {}),
+      };
+    });
   });
 }
 
@@ -259,8 +297,8 @@ export function buildPriceBook(): PriceBook {
     schemaVersion: 1,
     id: "meterleaf",
     supersedes: ["meterleaf-openai"],
-    version: "2026-11-30.1",
-    publishedAt: "2026-11-30T00:00:00Z",
+    version: "2026-12-12.1",
+    publishedAt: "2026-12-12T00:00:00Z",
     unit: "per_million_tokens",
     sources: [
       "https://developers.openai.com/api/docs/pricing",
@@ -281,15 +319,15 @@ export function buildPriceBook(): PriceBook {
     ],
     notes: [
       "Generated from prices/catalog.ts via bun run prices:build. Rates are USD per 1M tokens.",
-      "Valuations use published standard API USD rates, including long-context uplifts (>272K on OpenAI models and >100K on Claude Haiku 5.5).",
+      "Valuations use published standard API USD rates, including long-context uplifts (>272K on OpenAI models and >100K on Claude Haiku 5.5); confirmed OpenAI subscription accounts omit the >272K long-context uplift to match Codex subscription/Credits flat rates.",
       "Historical Credits pricing rules have been retired; upstream extra Credits balances (such as Codex balance snapshots) remain independent of the price book.",
-      "GPT-5.6-Sol promotion is confirmed through 2026-11-30 on the OpenAI API. No unannounced post-promotion price is assumed.",
+      "GPT-5.6-Sol promotional API pricing ($4.00/$0.40/$5.00/$20.00 Standard) applied through 2026-11-30; regular published rates ($5.00/$0.50/$6.25/$30.00 Standard) take effect from 2026-12-01.",
       "Codex auto-review has no separate row on the OpenAI API pricing table; its official model page documents it as fine-tuned from gpt-6-luna, so codex-auto-review uses gpt-6-luna USD rates.",
       "Only documented image model IDs and snapshots are included; generic gpt-image-2.5 and gpt-image-2.6 are not inferred as variant aliases.",
       "Claude fast mode maps to the priority tier for Fable 5.2, Opus 5.5, Opus 5, Opus 4.8 and Opus 4.6 with 2x rates and stacked cache multipliers. US-only inference (1.1x) and web search fees are not applied.",
       "OpenCode Go DeepSeek V4.1 Flash uses Go's published Beijing weekday peak (09:00-12:00 and 14:00-18:00, UTC+8) and off-peak rates. GLM-5.3 and GLM-5.3-Flash match Go and Zhipu published rates with no cache-write rate.",
       "Gemini 4 Neon ($3.00/$0.15/$15.00 Standard, $1.50/$0.075/$7.50 Flex), Gemini 4 Hydrogen ($1.50/$0.075/$7.50 Standard, $0.75/$0.0375/$3.75 Flex) and Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50 Standard) use permanent list rates; Gemini 3.5 Flash-Lite Flex is omitted due to upstream cached-input rounding differences ($0.02 vs $0.015). Promotional pricing applies through 2026-11-30 for Gemini 4 Carbon and Argon and through 2026-12-31 for Gemini 3.8 Flash.",
-      "GPT-6.2 Sol ($2.00/$0.10/$2.50/$10.00) and GPT-6.2 Astra ($8.00/$0.40/$10.00/$40.00) cover Standard and Priority (2x) tiers with >272K long-context rates on the API USD basis; neither model publishes a Flex tier.",
+      "GPT-6.2 Sol ($2.00/$0.10/$2.50/$10.00), GPT-6.2 Astra ($8.00/$0.40/$10.00/$40.00) and GPT-6.3 Astra ($8.00/$0.40/$10.00/$40.00) cover Standard and Priority (2x) tiers with >272K long-context rates on the API USD basis; none of these models publishes a Flex tier.",
       "GPT-OSS 120B uses Google Cloud Vertex AI Model Garden partner pricing ($0.09 input, $0.36 output) with null cache read/write rates.",
     ],
     rules: [
@@ -312,12 +350,16 @@ export function buildPriceBook(): PriceBook {
       ),
       ...openaiTiered(
         "gpt-5.6-sol",
-        { input: "4", cacheRead: "0.4", output: "20" },
+        { input: "5", cacheRead: "0.5", output: "30" },
         {
           apiLongContext: 272000,
-          promotion: {
-            description: "Published promotional API pricing",
+          promo: {
+            until: "2026-12-01T00:00:00Z",
             confirmedThrough: "2026-11-30",
+            description: "Published promotional API pricing through 2026-11-30",
+            input: "4",
+            cacheRead: "0.4",
+            output: "20",
           },
         },
       ),
@@ -363,6 +405,11 @@ export function buildPriceBook(): PriceBook {
       ),
       ...openaiTiered(
         "gpt-6.2-astra",
+        { input: "8", cacheRead: "0.4", output: "40" },
+        { apiLongContext: 272000, flex: false },
+      ),
+      ...openaiTiered(
+        "gpt-6.3-astra",
         { input: "8", cacheRead: "0.4", output: "40" },
         { apiLongContext: 272000, flex: false },
       ),
