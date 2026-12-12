@@ -77,7 +77,8 @@ test("live snapshot preserves full quota periods across report ranges", async ()
     const snapshot = liveSnapshot(store, sync, 1, now);
     expect(snapshot.records).toHaveLength(0);
     expect(snapshot.accounts).toHaveLength(1);
-    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("6.075");
+    // OpenAI 订阅账户免除 >272K 长上下文加价：300k * $10 + 1k * $50 = $3.05。
+    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("3.05");
     expect(snapshot.accounts[0]!.sevenDay!.periodRequests).toBe(1);
     expect(snapshot.accounts[0]!.sevenDay!.periodTokens).toBe(
       fact.tokens.input! +
@@ -197,7 +198,7 @@ test("custom ranges include early current and comparison requests without trunca
     expect(snapshot.records.some((row) => row.id === "test:current-end")).toBe(
       false,
     );
-    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("6.075");
+    expect(snapshot.accounts[0]!.sevenDay!.periodUsd).toBe("3.05");
   } finally {
     await sync.stop();
     store.close();

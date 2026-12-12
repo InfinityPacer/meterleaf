@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import Decimal from "decimal.js";
 import { z } from "zod";
-import type { UsageFact } from "./connector";
+import type { SourceAccount, UsageFact } from "./connector";
 
 const rate = z.string().regex(/^\d+(\.\d+)?$/);
 const rates = z
@@ -279,6 +279,21 @@ export interface Valuation {
   usd: Charge;
 }
 
+export interface ValuationContext {
+  /** 事实所属的规范账户资料；仅用于已证实的平台订阅计价差异（如 OpenAI 订阅无长上下文加价）。 */
+  account?: Pick<SourceAccount, "platform" | "kind"> | null;
+}
+
+/**
+ * 仅当账户明确是 OpenAI 订阅账户（例如 Codex ChatGPT 登录或 Sub2API OpenAI OAuth/Cookie 订阅）时
+ * 跳过 OpenAI 的 >272K 长上下文加价；API 接入与未知类型保持标准 API 阶梯价。
+ */
+export function isOpenAiSubscriptionAccount(
+  account: Pick<SourceAccount, "platform" | "kind"> | null | undefined,
+): boolean {
+  return account?.platform === "openai" && account.kind === "subscription";
+}
+
 const ruleModelIndex = new WeakMap<PriceBook, Set<string>>();
 const excludePrefixIndex = new WeakMap<PriceBook, readonly string[]>();
 
@@ -345,7 +360,11 @@ function withinPeak(
 }
 
 /** 先使用可证实的上游计量金额，否则按标准公开 API 费率独立估值；网关扣款从不充当上游金额。 */
-export function valueUsage(fact: UsageFact, book: PriceBook): Valuation {
+export function valueUsage(
+  fact: UsageFact,
+  book: PriceBook,
+  context?: ValuationContext,
+): Valuation {
   const assumedStandard = fact.tier === null;
   const tier =
     fact.tier === null || fact.tier === "default" || fact.tier === "auto"
@@ -396,10 +415,15 @@ export function valueUsage(fact: UsageFact, book: PriceBook): Valuation {
     const rule = matches[0]!;
     const totalInput =
       fact.tokens.input! + fact.tokens.cacheRead! + fact.tokens.cacheWrite!;
+    const skipLongContext =
+      isOpenAiSubscriptionAccount(context?.account) &&
+      !pricingModel.startsWith("claude-");
     const prices =
       rule.peak && withinPeak(rule.peak, fact.occurredAt)
         ? rule.peak.rates
-        : rule.longContext && totalInput > rule.longContext.threshold
+        : rule.longContext &&
+            !skipLongContext &&
+            totalInput > rule.longContext.threshold
           ? rule.longContext.rates
           : rule.rates;
     const keys = ["input", "cacheRead", "cacheWrite", "output"] as const;

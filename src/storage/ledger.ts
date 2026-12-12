@@ -23,10 +23,12 @@ import type {
   UsagePage,
 } from "../domain/connector";
 import {
+  isOpenAiSubscriptionAccount,
   priceBookKey,
   valueUsage,
   type PriceBook,
   type Valuation,
+  type ValuationContext,
 } from "../domain/pricing";
 import { withSub2ApiImageUsage } from "../connectors/sub2api-usage";
 import {
@@ -103,6 +105,9 @@ function canonicalJson(value: unknown): string {
  * 必须与这里保持一致。
  */
 export const CHANGE_LOG_SUPPRESSION_KEY = "maintenance:suppressChangeLog";
+const OPENAI_SUBSCRIPTION_VALUATION_CONTEXT: ValuationContext = {
+  account: { platform: "openai", kind: "subscription" },
+};
 /** 每批删除的估值行数；事务保持短小，避免长时间占住写锁。 */
 const VALUATION_DELETE_BATCH = 5_000;
 /** 每批删除的变更日志行数。 */
@@ -564,6 +569,7 @@ export class LedgerStore {
     this.ensureRequestAccountTimingColumns();
     this.ensureSessionBracketIndexes();
     this.revalueRoutedMissingRates(book);
+    this.revalueOpenAiSubscriptionLongContext(book);
   }
 
   /**
@@ -629,6 +635,7 @@ export class LedgerStore {
             AND instr(json_extract(u.payload, '$.model'), '/') > 0`,
       )
       .all(version);
+    const openAiSubscriptions = this.openAiSubscriptionSourceAccounts();
     const updates: {
       sourceId: string;
       externalId: string;
@@ -637,7 +644,11 @@ export class LedgerStore {
     for (const row of candidates) {
       const fact = JSON.parse(row.fact_payload) as UsageFact;
       const next = JSON.stringify(
-        valueUsage(withSub2ApiImageUsage(fact), book),
+        valueUsage(
+          withSub2ApiImageUsage(fact),
+          book,
+          this.valuationContextFor(fact, openAiSubscriptions),
+        ),
       );
       if (next !== row.valuation_payload) {
         updates.push({
@@ -659,6 +670,200 @@ export class LedgerStore {
       }
       this.setState(doneKey, true);
     })();
+  }
+
+  /**
+   * 升级到 OpenAI 订阅免长上下文加价规则后，同一价格表版本（例如自定义价格表）下可能
+   * 残留按 >272K 翻倍写入的旧估值；启动时为现存 OpenAI 订阅账户做一次幂等就地校正。
+   */
+  private revalueOpenAiSubscriptionLongContext(book: PriceBook) {
+    const version = priceBookKey(book);
+    const doneKey = `valuation:openai-subscription-long-context-v1:${version}`;
+    if (this.getState<boolean>(doneKey)) return;
+    const openAiSubscriptions = this.openAiSubscriptionSourceAccounts();
+    this.db.transaction(() => {
+      if (openAiSubscriptions.size > 0) {
+        const updated = this.revalueOpenAiSubscriptionAccounts(
+          book,
+          [...openAiSubscriptions.values()].map((item) => ({
+            ...item,
+            wasOpenAiSub: false,
+            isOpenAiSub: true,
+          })),
+        );
+        if (updated) this.bumpRevision();
+      }
+      this.setState(doneKey, true);
+    })();
+  }
+
+  /** 解析所有规范账户为 OpenAI 订阅的来源账户集合，键为 `ref(sourceId, externalId)`。 */
+  private openAiSubscriptionSourceAccounts(): Map<
+    string,
+    { sourceId: string; externalId: string }
+  > {
+    const accounts = this.accounts();
+    const result = new Map<string, { sourceId: string; externalId: string }>();
+    if (accounts.length === 0) return result;
+    const byKey = new Map(
+      accounts.map((account) => [
+        ref(account.sourceId, account.externalId),
+        account,
+      ]),
+    );
+    const merges = this.accountMerges();
+    const root = createAccountResolver(accounts, merges);
+    for (const account of accounts) {
+      const sourceKey = ref(account.sourceId, account.externalId);
+      const canonical =
+        byKey.get(root(account.sourceId, account.externalId)) ?? account;
+      if (isOpenAiSubscriptionAccount(canonical)) {
+        result.set(sourceKey, {
+          sourceId: account.sourceId,
+          externalId: account.externalId,
+        });
+      }
+    }
+    for (const sourceKey of Object.keys(merges)) {
+      if (byKey.has(sourceKey)) continue;
+      const separator = sourceKey.indexOf(":");
+      if (separator < 0) continue;
+      try {
+        const sourceId = decodeURIComponent(sourceKey.slice(0, separator));
+        const externalId = decodeURIComponent(sourceKey.slice(separator + 1));
+        const canonical = byKey.get(root(sourceId, externalId));
+        if (isOpenAiSubscriptionAccount(canonical)) {
+          result.set(sourceKey, { sourceId, externalId });
+        }
+      } catch {
+        // 忽略非法编码键。
+      }
+    }
+    return result;
+  }
+
+  private valuationContextFor(
+    fact: Pick<UsageFact, "sourceId" | "accountExternalId">,
+    openAiSubscriptions: ReadonlyMap<
+      string,
+      { sourceId: string; externalId: string }
+    >,
+  ): ValuationContext | undefined {
+    return openAiSubscriptions.has(ref(fact.sourceId, fact.accountExternalId))
+      ? OPENAI_SUBSCRIPTION_VALUATION_CONTEXT
+      : undefined;
+  }
+
+  /**
+   * 仅对仍存在且 OpenAI 订阅身份发生变化的账户重估当前价格表下可能命中长上下文的事实，
+   * 通过 valuations 触发器同步驱动 ReportIndex 与 LifetimeIndex 增量更新；上游已删除账户
+   * 保留历史估值不回写。调用方负责事务与 revision。
+   */
+  private syncOpenAiSubscriptionValuations(
+    before: ReadonlyMap<string, { sourceId: string; externalId: string }>,
+    after: ReadonlyMap<string, { sourceId: string; externalId: string }>,
+    existingSourceKeys?: ReadonlySet<string>,
+  ): boolean {
+    const changed: {
+      sourceId: string;
+      externalId: string;
+      wasOpenAiSub: boolean;
+      isOpenAiSub: boolean;
+    }[] = [];
+    for (const [key, item] of before) {
+      if (after.has(key)) continue;
+      if (existingSourceKeys && !existingSourceKeys.has(key)) continue;
+      changed.push({ ...item, wasOpenAiSub: true, isOpenAiSub: false });
+    }
+    for (const [key, item] of after) {
+      if (!before.has(key))
+        changed.push({ ...item, wasOpenAiSub: false, isOpenAiSub: true });
+    }
+    if (changed.length === 0) return false;
+    return this.revalueOpenAiSubscriptionAccounts(this.book, changed);
+  }
+
+  private revalueOpenAiSubscriptionAccounts(
+    book: PriceBook,
+    entries: readonly {
+      sourceId: string;
+      externalId: string;
+      wasOpenAiSub: boolean;
+      isOpenAiSub: boolean;
+    }[],
+  ): boolean {
+    let minThreshold = Infinity;
+    for (const rule of book.rules) {
+      if (rule.longContext && rule.longContext.threshold < minThreshold)
+        minThreshold = rule.longContext.threshold;
+    }
+    if (!Number.isFinite(minThreshold)) return false;
+    const version = priceBookKey(book);
+    const select = this.db.query<
+      {
+        external_id: string;
+        fact_payload: string;
+        valuation_payload: string | null;
+      },
+      [string, string, string, number]
+    >(
+      `SELECT u.external_id,
+              u.payload AS fact_payload,
+              v.payload AS valuation_payload
+         FROM usage_facts u
+         LEFT JOIN valuations v
+           ON v.source_id = u.source_id
+          AND v.external_id = u.external_id
+          AND v.version = ?
+        WHERE u.source_id = ?
+          AND u.account_id = ?
+          AND (
+            COALESCE(json_extract(u.payload, '$.tokens.input'), 0) +
+            COALESCE(json_extract(u.payload, '$.tokens.cacheRead'), 0) +
+            COALESCE(json_extract(u.payload, '$.tokens.cacheWrite'), 0)
+          ) > ?`,
+    );
+    const upsert = this.db.query(
+      `INSERT INTO valuations VALUES (?, ?, ?, ?)
+       ON CONFLICT(source_id, external_id, version) DO UPDATE SET payload=excluded.payload
+       WHERE valuations.payload<>excluded.payload`,
+    );
+    let updated = false;
+    for (const entry of entries) {
+      const beforeContext = entry.wasOpenAiSub
+        ? OPENAI_SUBSCRIPTION_VALUATION_CONTEXT
+        : undefined;
+      const afterContext = entry.isOpenAiSub
+        ? OPENAI_SUBSCRIPTION_VALUATION_CONTEXT
+        : undefined;
+      for (const row of select.all(
+        version,
+        entry.sourceId,
+        entry.externalId,
+        minThreshold,
+      )) {
+        const fact = withSub2ApiImageUsage(
+          JSON.parse(row.fact_payload) as UsageFact,
+        );
+        const next = JSON.stringify(valueUsage(fact, book, afterContext));
+        if (row.valuation_payload !== null) {
+          if (row.valuation_payload === next) continue;
+        } else {
+          const previous = JSON.stringify(
+            valueUsage(fact, book, beforeContext),
+          );
+          if (previous === next) continue;
+        }
+        const write = upsert.run(
+          entry.sourceId,
+          row.external_id,
+          version,
+          next,
+        );
+        if (write.changes > 0) updated = true;
+      }
+    }
+    return updated;
   }
 
   /** 账本记录过的价格表原文；只用于标注旧结果，不参与重新计价。 */
@@ -808,7 +1013,12 @@ export class LedgerStore {
         merges[id] = targetId;
       }
       if (JSON.stringify(merges) !== JSON.stringify(this.accountMerges())) {
+        const beforeOpenAiSubs = this.openAiSubscriptionSourceAccounts();
         this.setState("local:account-merges", merges);
+        this.syncOpenAiSubscriptionValuations(
+          beforeOpenAiSubs,
+          this.openAiSubscriptionSourceAccounts(),
+        );
         this.setState(
           "local:account-merge-version",
           this.accountMergeVersion() + 1,
@@ -853,7 +1063,12 @@ export class LedgerStore {
       if (plan === null) delete plans[id];
       else plans[id] = plan;
       if (previous[id] !== plans[id]) {
+        const beforeOpenAiSubs = this.openAiSubscriptionSourceAccounts();
         this.setState("local:account-plans", plans);
+        this.syncOpenAiSubscriptionValuations(
+          beforeOpenAiSubs,
+          this.openAiSubscriptionSourceAccounts(),
+        );
         this.bumpAccountDisplayVersion();
         this.bumpRevision();
       }
@@ -1182,6 +1397,7 @@ export class LedgerStore {
     now: string,
   ): boolean {
     let changed = false;
+    const openAiSubscriptions = this.openAiSubscriptionSourceAccounts();
     const requestAccounts = new Map<
       string,
       {
@@ -1313,7 +1529,13 @@ export class LedgerStore {
           sourceId,
           fact.externalId,
           priceBookKey(this.book),
-          JSON.stringify(valueUsage(withSub2ApiImageUsage(fact), this.book)),
+          JSON.stringify(
+            valueUsage(
+              withSub2ApiImageUsage(fact),
+              this.book,
+              this.valuationContextFor(fact, openAiSubscriptions),
+            ),
+          ),
         );
       if (factWrite.changes > 0 || valuationWrite.changes > 0) {
         changed = true;
@@ -1431,10 +1653,16 @@ export class LedgerStore {
     observedAt = new Date().toISOString(),
   ) {
     this.db.transaction(() => {
+      const beforeOpenAiSubs = this.openAiSubscriptionSourceAccounts();
       let changed = false;
       for (const account of accounts) {
         changed = this.writeAccount(account, observedAt) || changed;
       }
+      changed =
+        this.syncOpenAiSubscriptionValuations(
+          beforeOpenAiSubs,
+          this.openAiSubscriptionSourceAccounts(),
+        ) || changed;
       if (changed) this.bumpRevision();
     })();
   }
@@ -1454,6 +1682,7 @@ export class LedgerStore {
       "CREATE TEMP TABLE IF NOT EXISTS account_snapshot_ids (external_id TEXT PRIMARY KEY)",
     );
     this.db.transaction(() => {
+      const beforeOpenAiSubs = this.openAiSubscriptionSourceAccounts();
       this.db.query("DELETE FROM account_snapshot_ids").run();
       let changed = false;
       for (const account of accounts) {
@@ -1473,6 +1702,17 @@ export class LedgerStore {
         )
         .run(sourceId);
       changed ||= removed.changes > 0;
+      const existingSourceKeys = new Set(
+        this.sourceAccounts().map((account) =>
+          ref(account.sourceId, account.externalId),
+        ),
+      );
+      changed =
+        this.syncOpenAiSubscriptionValuations(
+          beforeOpenAiSubs,
+          this.openAiSubscriptionSourceAccounts(),
+          existingSourceKeys,
+        ) || changed;
       if (changed) this.bumpRevision();
     })();
   }
@@ -1627,6 +1867,7 @@ export class LedgerStore {
       );
     }
     this.db.transaction(() => {
+      const beforeOpenAiSubs = this.openAiSubscriptionSourceAccounts();
       let changed = false;
       const guard = this.commandCodeIngestGuard(sourceId, batch);
       for (const account of batch.accounts) {
@@ -1656,6 +1897,11 @@ export class LedgerStore {
         changed = this.writeAccount(next, now, authoritativePlan) || changed;
       }
       for (const [key, digest] of guard.bind) this.setState(key, digest);
+      changed =
+        this.syncOpenAiSubscriptionValuations(
+          beforeOpenAiSubs,
+          this.openAiSubscriptionSourceAccounts(),
+        ) || changed;
       changed = this.writeFacts(sourceId, batch.usage, now) || changed;
       changed =
         this.writeQuotas(
@@ -2550,6 +2796,8 @@ export class LedgerStore {
 
   /** 时间下界包含周期起点；缺少新价格版本时读取估值，不覆盖已有版本账单。 */
   usage(from?: string, to?: string): StoredUsage[] {
+    let openAiSubscriptions:
+      ReadonlyMap<string, { sourceId: string; externalId: string }> | undefined;
     return this.db
       .query<
         { payload: string; valuation: string | null },
@@ -2564,13 +2812,23 @@ export class LedgerStore {
           fact,
           valuation: row.valuation
             ? (JSON.parse(row.valuation) as Valuation)
-            : valueUsage(withSub2ApiImageUsage(fact), this.book),
+            : valueUsage(
+                withSub2ApiImageUsage(fact),
+                this.book,
+                this.valuationContextFor(
+                  fact,
+                  (openAiSubscriptions ??=
+                    this.openAiSubscriptionSourceAccounts()),
+                ),
+              ),
         };
       });
   }
 
   /** 初次构建派生索引逐行解析，调用者在只读事务内消费以固定事实与游标边界。 */
   *reportUsages(): Generator<StoredUsage> {
+    let openAiSubscriptions:
+      ReadonlyMap<string, { sourceId: string; externalId: string }> | undefined;
     const statement = this.db.prepare<
       { payload: string; valuation: string | null },
       [string]
@@ -2582,23 +2840,39 @@ export class LedgerStore {
     `,
     );
     try {
-      for (const row of statement.iterate(priceBookKey(this.book)))
-        yield this.storedUsage(row);
+      for (const row of statement.iterate(priceBookKey(this.book))) {
+        if (!row.valuation)
+          openAiSubscriptions ??= this.openAiSubscriptionSourceAccounts();
+        yield this.storedUsage(row, openAiSubscriptions);
+      }
     } finally {
       statement.finalize();
     }
   }
 
-  private storedUsage(row: {
-    payload: string;
-    valuation: string | null;
-  }): StoredUsage {
+  private storedUsage(
+    row: {
+      payload: string;
+      valuation: string | null;
+    },
+    openAiSubscriptions?: ReadonlyMap<
+      string,
+      { sourceId: string; externalId: string }
+    >,
+  ): StoredUsage {
     const fact = JSON.parse(row.payload) as UsageFact;
     return {
       fact,
       valuation: row.valuation
         ? (JSON.parse(row.valuation) as Valuation)
-        : valueUsage(withSub2ApiImageUsage(fact), this.book),
+        : valueUsage(
+            withSub2ApiImageUsage(fact),
+            this.book,
+            this.valuationContextFor(
+              fact,
+              openAiSubscriptions ?? this.openAiSubscriptionSourceAccounts(),
+            ),
+          ),
     };
   }
 
@@ -2637,23 +2911,32 @@ export class LedgerStore {
     return {
       ...state,
       changes: (function* () {
+        let openAiSubscriptions:
+          | ReadonlyMap<string, { sourceId: string; externalId: string }>
+          | undefined;
         try {
           for (const row of statement.iterate(
             afterSequence,
             state.lastSequence,
             priceBookKey(store.book),
-          ))
+          )) {
+            if (row.payload !== null && !row.valuation)
+              openAiSubscriptions ??= store.openAiSubscriptionSourceAccounts();
             yield {
               sourceId: row.source_id,
               externalId: row.external_id,
               usage:
                 row.payload === null
                   ? null
-                  : store.storedUsage({
-                      payload: row.payload,
-                      valuation: row.valuation,
-                    }),
+                  : store.storedUsage(
+                      {
+                        payload: row.payload,
+                        valuation: row.valuation,
+                      },
+                      openAiSubscriptions,
+                    ),
             };
+          }
         } finally {
           statement.finalize();
         }
@@ -2674,12 +2957,25 @@ export class LedgerStore {
     return this.reportChangeLogAvailable;
   }
 
-  private reportMetricFromRow(row: ReportMetricRow): ReportUsageMetric {
+  private reportMetricFromRow(
+    row: ReportMetricRow,
+    openAiSubscriptions?: ReadonlyMap<
+      string,
+      { sourceId: string; externalId: string }
+    >,
+  ): ReportUsageMetric {
     let usd = reportAmount(row.usd);
     // 自定义价格版本可能还没有为历史事实落盘估值，只解析这条缺失估值的事实。
     if (!row.has_valuation && row.payload) {
       const fact = JSON.parse(row.payload) as UsageFact;
-      const valuation = valueUsage(withSub2ApiImageUsage(fact), this.book);
+      const valuation = valueUsage(
+        withSub2ApiImageUsage(fact),
+        this.book,
+        this.valuationContextFor(
+          fact,
+          openAiSubscriptions ?? this.openAiSubscriptionSourceAccounts(),
+        ),
+      );
       usd = valuation.usd.amount;
     }
     return {
@@ -2720,6 +3016,8 @@ export class LedgerStore {
 
   /** 计量行按来源快照逐条返回，允许累计索引边读取边累加和落盘。 */
   *reportUsageMetricStream(): Generator<ReportUsageMetric> {
+    let openAiSubscriptions:
+      ReadonlyMap<string, { sourceId: string; externalId: string }> | undefined;
     const version = priceBookKey(this.book);
     const statement = this.db.prepare<ReportMetricRow, [string]>(
       `SELECT ${this.reportMetricSelect()}
@@ -2731,8 +3029,11 @@ export class LedgerStore {
          ORDER BY u.occurred_at, u.source_id, u.external_id`,
     );
     try {
-      for (const row of statement.iterate(version))
-        yield this.reportMetricFromRow(row);
+      for (const row of statement.iterate(version)) {
+        if (!row.has_valuation && row.payload)
+          openAiSubscriptions ??= this.openAiSubscriptionSourceAccounts();
+        yield this.reportMetricFromRow(row, openAiSubscriptions);
+      }
     } finally {
       statement.finalize();
     }
@@ -2800,18 +3101,26 @@ export class LedgerStore {
     return {
       ...state,
       changes: (function* () {
+        let openAiSubscriptions:
+          | ReadonlyMap<string, { sourceId: string; externalId: string }>
+          | undefined;
         try {
           for (const row of statement.iterate(
             afterSequence,
             state.lastSequence,
             priceBookKey(store.book),
-          ))
+          )) {
+            if (row.has_fact && !row.has_valuation && row.payload)
+              openAiSubscriptions ??= store.openAiSubscriptionSourceAccounts();
             yield {
               sequence: row.change_id,
               sourceId: row.source_id,
               externalId: row.external_id,
-              metric: row.has_fact ? store.reportMetricFromRow(row) : null,
+              metric: row.has_fact
+                ? store.reportMetricFromRow(row, openAiSubscriptions)
+                : null,
             };
+          }
         } finally {
           statement.finalize();
         }
