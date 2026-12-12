@@ -1097,14 +1097,16 @@ export interface CodexLatestLimits {
 }
 
 /**
- * 从 `~/.codex/sessions` 最近修改的 JSONL 会话文件中提取最新一份属于 openai 通道的
- * `codex` 额度快照。按修改时间从新到旧最多检查前 15 个未压缩会话文件。
+ * 从 `$CODEX_HOME/sessions` 与 `$CODEX_HOME/archived_sessions` 最近修改的 JSONL 会话文件中
+ * 提取最新一份属于 openai 通道的 `codex` 额度快照。按修改时间从新到旧最多检查前 15 个未压缩会话文件。
  */
 export function readLatestCodexLimits(
   homeDir: string,
 ): CodexLatestLimits | null {
-  const sessionsRoot = join(homeDir, "sessions");
-  if (!existsSync(sessionsRoot)) return null;
+  const roots = ["sessions", "archived_sessions"]
+    .map((dir) => join(homeDir, dir))
+    .filter((dir) => existsSync(dir));
+  if (roots.length === 0) return null;
   const files: { path: string; mtimeMs: number }[] = [];
   const walk = (dir: string) => {
     let names: string[];
@@ -1127,7 +1129,7 @@ export function readLatestCodexLimits(
       }
     }
   };
-  walk(sessionsRoot);
+  for (const root of roots) walk(root);
   files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
 
   let best: CodexLatestLimits | null = null;
