@@ -4229,6 +4229,9 @@ test("poolAccountsFile collects enabled default account without token file, reus
     const poolDir = join(root, "antigravity-pool");
     mkdirSync(poolDir, { recursive: true });
     const poolAccountsFile = join(poolDir, "accounts.json");
+    // 畸形 default 条目指向非默认目录或外部目录的 antigravity-cli 时都必须被拒绝，不能借 kind=default 绕过令牌校验。
+    const foreignDefaultDir = join(root, "other-gemini", "antigravity-cli");
+    mkdirSync(join(foreignDefaultDir, "conversations"), { recursive: true });
     writeFileSync(
       poolAccountsFile,
       JSON.stringify({
@@ -4241,11 +4244,17 @@ test("poolAccountsFile collects enabled default account without token file, reus
             enabled: true,
             status: "ready",
           },
-          // 畸形 default 条目指向非默认目录时必须被拒绝，不能借 kind=default 绕过令牌校验。
           {
             id: "acct-sneaky",
             kind: "default",
             appDataDir: "antigravity-cli-sneaky",
+            enabled: true,
+            status: "ready",
+          },
+          {
+            id: "acct-foreign-default",
+            kind: "default",
+            appDataDir: foreignDefaultDir,
             enabled: true,
             status: "ready",
           },
@@ -4409,6 +4418,196 @@ test("poolAccountsFile collects enabled default account without token file, reus
         inactiveAccountExternalIds: ["agy-defaultpool", "agy-pausedmember"],
       },
     ]);
+  } finally {
+    state.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("single-instance auth timeline splits historical account switches and backfills misattributed records once", () => {
+  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-auth-timeline-"));
+  const state = new CollectorState(join(root, "state.sqlite"));
+  try {
+    const geminiDir = join(root, ".gemini");
+    const defaultDir = join(geminiDir, "antigravity-cli");
+    const convDir = join(defaultDir, "conversations");
+    const logDir = join(defaultDir, "log");
+    const statusDir = join(root, "statusline");
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+    mkdirSync(statusDir, { recursive: true });
+
+    // 用本地时钟构造精确的时间戳，确保 glog 解析跨时区一致。
+    const localGlogTime = (ms: number) => {
+      const d = new Date(ms);
+      const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+      return `${pad(d.getMonth() + 1)}${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.000000`;
+    };
+    const tAliceAuth = new Date(2026, 11, 13, 9, 0, 0).getTime();
+    const tAliceReq1 = new Date(2026, 11, 13, 10, 0, 0).getTime();
+    const tAliceReq2 = new Date(2026, 11, 15, 11, 0, 0).getTime();
+    const tBobAuth = new Date(2026, 11, 16, 14, 0, 0).getTime();
+    const tBobReq = new Date(2026, 11, 16, 16, 0, 0).getTime();
+
+    const convOld1Id = "11111111-1111-4111-8111-111111111111";
+    const convOld2Id = "22222222-2222-4222-8222-222222222222";
+    const convNew1Id = "33333333-3333-4333-8333-333333333333";
+
+    writeFileSync(
+      join(logDir, "acp-server-20261213_090000-1.log"),
+      [
+        `I${localGlogTime(tAliceAuth)} 1 oauth.go:1] authenticated successfully as alice@example.com`,
+        `I${localGlogTime(tAliceReq1 - 2000)} 1 handler.go:1] Sending user message to conversation ${convOld1Id}`,
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(logDir, "acp-server-20261216_140000-2.log"),
+      `I${localGlogTime(tBobAuth)} 1 oauth.go:1] authenticated successfully as bob@example.com\n`,
+    );
+
+    const writeConv = (name: string, tsMs: number, execId: string) => {
+      const db = new Database(join(convDir, `${name}.db`));
+      db.exec(
+        "CREATE TABLE gen_metadata (idx INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER, data BLOB);",
+      );
+      db.query("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)").run(
+        buildGenMetadataFixture({
+          responseModel: "gemini-4-neon",
+          inputTokens: 1500,
+          outputTokens: 300,
+          createdAtSeconds: Math.floor(tsMs / 1000),
+          executionId: execId,
+        }),
+      );
+      db.close();
+    };
+    writeConv(convOld1Id, tAliceReq1, "exec-alice-1");
+    writeConv(convOld2Id, tAliceReq2, "exec-alice-2");
+    writeConv(convNew1Id, tBobReq, "exec-bob-1");
+
+    const poolDir = join(root, "pool");
+    mkdirSync(poolDir, { recursive: true });
+    const poolAccountsFile = join(poolDir, "accounts.json");
+    writeFileSync(
+      poolAccountsFile,
+      JSON.stringify({
+        version: 1,
+        accounts: [
+          {
+            id: "acct-1",
+            kind: "default",
+            appDataDir: "antigravity-cli",
+            enabled: true,
+            status: "ready",
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(poolDir, "quota-cache.json"),
+      JSON.stringify({
+        version: 1,
+        entries: {
+          "acct-1": {
+            accountId: "acct-1",
+            appDataDir: "antigravity-cli",
+            email: "bob@example.com",
+            sampledAt: new Date(tBobReq).toISOString(),
+            quota: {
+              sampledAt: new Date(tBobReq).toISOString(),
+              gemini: {
+                fiveHourUsedPct: 3,
+                fiveHourResetsAt: new Date(tBobReq + 3600_000).toISOString(),
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const sources = {
+      conversationsDir: convDir,
+      statuslineDir: statusDir,
+      start: "2026-09-20T00:00:00.000Z",
+      poolAccountsFile,
+    };
+    const now = new Date(tBobReq + 60_000);
+
+    // 1. 全新状态库首次读取：直接按日志轮次与认证时间线精准拆分历史账号。
+    const firstReport = readAgy(state, sources, now);
+    expect(firstReport.recorded).toBe(3);
+    const firstUsages = state
+      .pending<IngestUsage>("usage", 10)
+      .map((item) => [
+        item.payload.occurredAt.slice(0, 19),
+        item.payload.accountExternalId,
+      ])
+      .sort();
+    expect(firstUsages).toEqual([
+      [new Date(tAliceReq1).toISOString().slice(0, 19), "agy-alice"],
+      [new Date(tAliceReq2).toISOString().slice(0, 19), "agy-alice"],
+      [new Date(tBobReq).toISOString().slice(0, 19), "agy-bob"],
+    ]);
+
+    // 2. 模拟旧版本已把全部 3 条错归为 agy-bob 的状态库：升级后首次运行自动纠偏并仅重推发生变更的 2 条。
+    const legacyState = new CollectorState(join(root, "legacy.sqlite"));
+    try {
+      for (const item of state.pending<IngestUsage>("usage", 10)) {
+        legacyState.recordSourceUsage("agy", {
+          ...item.payload,
+          accountExternalId: "agy-bob",
+        });
+      }
+      const initialOutbox = legacyState.pending<IngestUsage>("usage", 10);
+      legacyState.acknowledge(initialOutbox.map((row) => row.seq));
+      expect(legacyState.pending("usage", 10)).toHaveLength(0);
+
+      // 首轮回填纠偏：只把原本属于 alice 的 2 条重新入队，bob 自己的 1 条不重复入队。
+      readAgy(legacyState, sources, now);
+      const reattributed = legacyState
+        .pending<IngestUsage>("usage", 10)
+        .map((item) => [
+          item.payload.occurredAt.slice(0, 19),
+          item.payload.accountExternalId,
+        ])
+        .sort();
+      expect(reattributed).toEqual([
+        [new Date(tAliceReq1).toISOString().slice(0, 19), "agy-alice"],
+        [new Date(tAliceReq2).toISOString().slice(0, 19), "agy-alice"],
+      ]);
+      expect(legacyState.getMeta("agy_log_attribution_v1")).toBe("1");
+
+      // 清空 outbox 后再次运行，不再重复推送。
+      legacyState.acknowledge(
+        legacyState.pending<IngestUsage>("usage", 10).map((row) => row.seq),
+      );
+      readAgy(legacyState, sources, new Date(now.getTime() + 60_000));
+      expect(legacyState.pending("usage", 10)).toHaveLength(0);
+    } finally {
+      legacyState.close();
+    }
+
+    // 3. 若最新换号后的日志缺失（最后一条认证日志仍停在旧账号 alice，但当前账号已为 bob），
+    //    晚于最后认证时刻的新请求应安全回退到当前账号 bob，不把过时日志延续给新账号。
+    rmSync(join(logDir, "acp-server-20261216_140000-2.log"));
+    const staleLogState = new CollectorState(join(root, "stale-log.sqlite"));
+    try {
+      readAgy(staleLogState, sources, now);
+      const fallbackUsages = staleLogState
+        .pending<IngestUsage>("usage", 10)
+        .map((item) => [
+          item.payload.occurredAt.slice(0, 19),
+          item.payload.accountExternalId,
+        ])
+        .sort();
+      expect(fallbackUsages).toEqual([
+        [new Date(tAliceReq1).toISOString().slice(0, 19), "agy-alice"],
+        [new Date(tAliceReq2).toISOString().slice(0, 19), "agy-bob"],
+        [new Date(tBobReq).toISOString().slice(0, 19), "agy-bob"],
+      ]);
+    } finally {
+      staleLogState.close();
+    }
   } finally {
     state.close();
     rmSync(root, { recursive: true, force: true });

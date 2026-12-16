@@ -167,6 +167,10 @@ CREATE TABLE IF NOT EXISTS agy_shared_logs (
 );
 CREATE TABLE IF NOT EXISTS source_usage (external_id TEXT PRIMARY KEY, source TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agy_seen_responses (response_key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS agy_usage_accounts (
+  external_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS usage_observed_at (
   external_id TEXT PRIMARY KEY,
   observed_at TEXT NOT NULL
@@ -412,7 +416,55 @@ export class CollectorState {
         .run(responseKey);
       if (seen.changes === 0) return false;
     }
-    return this.recordSourceUsage("agy", usage);
+    const recorded = this.recordSourceUsage("agy", usage);
+    if (recorded) {
+      this.db
+        .query(
+          "INSERT OR REPLACE INTO agy_usage_accounts (external_id, account_id) VALUES (?, ?)",
+        )
+        .run(usage.externalId, usage.accountExternalId);
+    }
+    return recorded;
+  }
+
+  /**
+   * 修正已入账 Antigravity 用量的归属账户（例如单实例启用日志认证时间线回填后纠正历史换号串账）：
+   * 仅对已经入账的 external_id 生效，且仅当新账户与上次记录账户（或旧版本未建表时的推算原账户）不同时
+   * 重新入队推送，幂等且不复活被跨会话去重拦截的分叉副本。
+   */
+  reattributeAgyUsage(
+    usage: IngestUsage,
+    responseKey: string | null,
+    assumedPreviousAccountId: string | null,
+  ): boolean {
+    const alreadyRecorded =
+      this.db
+        .query<{ 1: number }, [string]>(
+          "SELECT 1 FROM source_usage WHERE external_id = ? AND source = 'agy'",
+        )
+        .get(usage.externalId) !== null;
+    if (!alreadyRecorded) return false;
+    if (responseKey) {
+      this.db
+        .query(
+          "INSERT OR IGNORE INTO agy_seen_responses (response_key) VALUES (?)",
+        )
+        .run(responseKey);
+    }
+    const prev =
+      this.db
+        .query<{ account_id: string }, [string]>(
+          "SELECT account_id FROM agy_usage_accounts WHERE external_id = ?",
+        )
+        .get(usage.externalId)?.account_id ?? assumedPreviousAccountId;
+    this.db
+      .query(
+        "INSERT OR REPLACE INTO agy_usage_accounts (external_id, account_id) VALUES (?, ?)",
+      )
+      .run(usage.externalId, usage.accountExternalId);
+    if (!prev || prev === usage.accountExternalId) return false;
+    this.enqueueRow("usage", usage.externalId, usage);
+    return true;
   }
 
   /** 新来源的待上传条数；按 external_id 与 outbox 的用量条目对应。 */

@@ -1388,10 +1388,14 @@ function inspectPoolAccountsFile(
       : resolve(geminiDir, record.appDataDir);
     const isDefault = record.kind === "default";
     if (isDefault) {
-      // 默认账号条目必须指向 antigravity-cli，防止畸形清单绕过额外实例的令牌校验。
+      // 默认账号条目必须指向当前 geminiDir 下的 antigravity-cli，防止畸形清单绕过额外实例的令牌校验或引入外部路径。
+      const expectedDefaultRealDir = canonicalDir(
+        resolve(geminiDir, "antigravity-cli"),
+      );
       if (
         basename(resolved) !== "antigravity-cli" ||
-        basename(canonicalDir(resolved)) !== "antigravity-cli"
+        basename(canonicalDir(resolved)) !== "antigravity-cli" ||
+        canonicalDir(resolved) !== expectedDefaultRealDir
       ) {
         continue;
       }
@@ -1834,7 +1838,14 @@ function discoverRawAgyInstances(
           continue;
         }
         const realDir = canonicalDir(resolved);
-        if (basename(realDir) !== "antigravity-cli") continue;
+        if (
+          basename(realDir) !== "antigravity-cli" ||
+          (realDir !== defaultRealAppDataDir &&
+            (homeDefaultRealAppDataDir === null ||
+              realDir !== homeDefaultRealAppDataDir))
+        ) {
+          continue;
+        }
         if (seenRealDirs.has(realDir)) continue;
         seenRealDirs.add(realDir);
         // 默认实例在 macOS 上可通过系统 Keychain 登录，目录下没有 OAuth 令牌文件也允许采集。
@@ -2053,8 +2064,8 @@ interface AgyTurnAttribution {
   label: string;
   profileName: string | null;
   instanceId: string | null;
-  /** 2 = 实际发送用户消息（轮次级），1 = 创建/加载会话（会话级）。 */
-  priority: 1 | 2;
+  /** 2 = 实际发送用户消息（轮次级），1 = 创建/加载会话（会话级），0 = 实例认证登录事件（时间线级）。 */
+  priority: 0 | 1 | 2;
 }
 
 const glogLineRe = /^[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3,6})\s/;
@@ -2208,7 +2219,12 @@ interface CachedSharedLogEvent {
   label: string;
   profileName: string | null;
   instanceId?: string | null;
-  priority: 1 | 2;
+  priority: 0 | 1 | 2;
+}
+
+interface IndexedConversationLogs {
+  byConv: Map<string, AgyTurnAttribution[]>;
+  authByInstance: Map<string | null, AgyTurnAttribution[]>;
 }
 
 /** 轻量枚举实例当前存在的日志文件路径（不读取正文），用于共享日志缓存裁剪。 */
@@ -2262,9 +2278,10 @@ function indexSharedConversationLogs(
   conversationIds: ReadonlySet<string>,
   presentLogPaths: Set<string>,
   logFileOps?: Partial<SharedLogFileOps>,
-): Map<string, AgyTurnAttribution[]> {
+): IndexedConversationLogs {
   const index = new Map<string, AgyTurnAttribution[]>();
-  if (conversationIds.size === 0) return index;
+  const authByInstance = new Map<string | null, AgyTurnAttribution[]>();
+  if (conversationIds.size === 0) return { byConv: index, authByInstance };
   const ops: SharedLogFileOps = {
     openSync,
     fstatSync,
@@ -2304,7 +2321,8 @@ function indexSharedConversationLogs(
       }
     }
 
-    const defaultLabelKey = `${instance.id ?? ""}\0${defaultLabel ?? ""}`;
+    // v2 缓存格式包含 priority=0 的实例认证时间线事件，带前缀自动平滑刷新旧缓存。
+    const defaultLabelKey = `v2\0${instance.id ?? ""}\0${defaultLabel ?? ""}`;
     for (const candidate of candidateFiles) {
       const filePath = candidate.path;
       presentLogPaths.add(filePath);
@@ -2319,9 +2337,7 @@ function indexSharedConversationLogs(
         try {
           const parsed = JSON.parse(cached.events) as CachedSharedLogEvent[];
           for (const ev of parsed) {
-            if (!conversationIds.has(ev.convId)) continue;
-            const list = index.get(ev.convId) ?? [];
-            list.push({
+            const attribution: AgyTurnAttribution = {
               minAtMs: ev.minAtMs,
               maxAtMs: ev.maxAtMs,
               label: ev.label,
@@ -2329,7 +2345,16 @@ function indexSharedConversationLogs(
               instanceId:
                 ev.instanceId !== undefined ? ev.instanceId : instance.id,
               priority: ev.priority,
-            });
+            };
+            if (ev.priority === 0) {
+              const authList = authByInstance.get(instance.id) ?? [];
+              authList.push(attribution);
+              authByInstance.set(instance.id, authList);
+              continue;
+            }
+            if (!conversationIds.has(ev.convId)) continue;
+            const list = index.get(ev.convId) ?? [];
+            list.push(attribution);
             index.set(ev.convId, list);
           }
           continue;
@@ -2385,7 +2410,7 @@ function indexSharedConversationLogs(
         lineIdx: number;
         convId: string;
         label: string;
-        priority: 1 | 2;
+        priority: 0 | 1 | 2;
         cands: number[];
       }[] = [];
       let hasAmbiguous = false;
@@ -2395,7 +2420,25 @@ function indexSharedConversationLogs(
         const auth = oauthLineRe.exec(line);
         if (auth?.[1]) {
           const parsedLabel = agyLabelFromEmail(auth[1]);
-          if (parsedLabel) currentLabel = parsedLabel;
+          if (parsedLabel) {
+            currentLabel = parsedLabel;
+            const cands = parseGlogTimestampCandidatesMs(
+              line,
+              anchorYear,
+              anchorMonth,
+              anchorFromStart,
+            );
+            if (cands && cands.length > 0) {
+              if (cands.length > 1) hasAmbiguous = true;
+              pending.push({
+                lineIdx,
+                convId: "",
+                label: parsedLabel,
+                priority: 0,
+                cands,
+              });
+            }
+          }
           continue;
         }
         if (!currentLabel) continue;
@@ -2444,16 +2487,23 @@ function indexSharedConversationLogs(
           priority: item.priority,
         };
         fileEvents.push(ev);
-        if (!conversationIds.has(item.convId)) continue;
-        const list = index.get(item.convId) ?? [];
-        list.push({
+        const attribution: AgyTurnAttribution = {
           minAtMs: ev.minAtMs,
           maxAtMs: ev.maxAtMs,
           label: ev.label,
           profileName: ev.profileName,
           instanceId: instance.id,
           priority: ev.priority,
-        });
+        };
+        if (ev.priority === 0) {
+          const authList = authByInstance.get(instance.id) ?? [];
+          authList.push(attribution);
+          authByInstance.set(instance.id, authList);
+          continue;
+        }
+        if (!conversationIds.has(item.convId)) continue;
+        const list = index.get(item.convId) ?? [];
+        list.push(attribution);
         index.set(item.convId, list);
       }
       pendingCacheWrites.push({
@@ -2481,7 +2531,10 @@ function indexSharedConversationLogs(
         a.priority - b.priority,
     );
   }
-  return index;
+  for (const list of authByInstance.values()) {
+    list.sort((a, b) => a.maxAtMs - b.maxAtMs || a.minAtMs - b.minAtMs);
+  }
+  return { byConv: index, authByInstance };
 }
 
 /**
@@ -2522,6 +2575,42 @@ function resolveSharedTurnAttribution(
         instanceId: matched.instanceId,
       }
     : null;
+}
+
+/**
+ * 单实例（例如默认 ~/.gemini/antigravity-cli）历史上可能先后登录过多个 Google 账号：
+ * 取 `maxAtMs <= occurredAtMs` 的最近一次认证事件作为归属依据。
+ * 若最后一条认证日志早于请求时刻且其账号已不等于当前登录账号（说明最新换号后的日志缺失），
+ * 不将过期日志延续到新请求，返回 null 回退到当前登录账号。
+ */
+function resolveAuthTimelineAttribution(
+  authEvents: readonly AgyTurnAttribution[] | undefined,
+  occurredAtMs: number,
+  currentLabel: string | null,
+): string | null {
+  if (
+    !authEvents ||
+    authEvents.length === 0 ||
+    !Number.isFinite(occurredAtMs)
+  ) {
+    return null;
+  }
+  let matched: AgyTurnAttribution | null = null;
+  for (const event of authEvents) {
+    if (event.maxAtMs > occurredAtMs) break;
+    matched = event;
+  }
+  if (!matched) return null;
+  const lastAuth = authEvents[authEvents.length - 1]!;
+  if (
+    matched === lastAuth &&
+    currentLabel &&
+    lastAuth.label !== currentLabel &&
+    occurredAtMs > lastAuth.maxAtMs
+  ) {
+    return null;
+  }
+  return matched.label;
 }
 
 function canonicalDir(path: string): string {
@@ -2932,6 +3021,7 @@ function agyResponseIdentity(decoded: DecodedAgyGenMetadata): string | null {
 }
 
 const agyResponseDedupMetaKey = "agy_response_dedup_v1";
+const agyLogAttributionMetaKey = "agy_log_attribution_v1";
 
 /**
  * 读取一轮 Antigravity 状态栏额度缓存与本地会话数据库。
@@ -3223,6 +3313,9 @@ export function readAgy(
   const needsResponseBackfill =
     state.getMeta(agyResponseDedupMetaKey) !== "1" &&
     state.hasSourceUsage("agy");
+  const needsAttributionBackfill =
+    state.getMeta(agyLogAttributionMetaKey) !== "1" &&
+    state.hasSourceUsage("agy");
 
   for (const group of groups.values()) {
     group.dbPaths.sort();
@@ -3275,6 +3368,7 @@ export function readAgy(
       const saved = state.agyFile(path);
       if (
         !needsResponseBackfill &&
+        !needsAttributionBackfill &&
         saved &&
         saved.inode === inode &&
         saved.size === stat.size &&
@@ -3373,26 +3467,27 @@ export function readAgy(
     }
 
     let sharedTurnIndex: Map<string, AgyTurnAttribution[]> | null = null;
-    if (isShared) {
-      if (loadedDbs.length > 0) {
-        const dirtyConvIds = new Set(
-          loadedDbs.map((entry) => entry.item.conversationId),
-        );
-        sharedTurnIndex = indexSharedConversationLogs(
-          state,
-          group.members,
-          dirtyConvIds,
-          allSharedLogPaths,
-          logFileOps,
-        );
-      } else {
-        // 即使本轮 DB 无变化，也轻量收集当前活跃共享成员的日志路径，确保已移出成员的共享日志缓存立即清理。
-        for (const { instance: memberInstance } of group.members) {
-          for (const logPath of listInstanceLogPaths(
-            memberInstance.appDataDir,
-          )) {
-            allSharedLogPaths.add(logPath);
-          }
+    let instanceAuthEvents: AgyTurnAttribution[] | undefined;
+    if (loadedDbs.length > 0) {
+      const dirtyConvIds = new Set(
+        loadedDbs.map((entry) => entry.item.conversationId),
+      );
+      const indexed = indexSharedConversationLogs(
+        state,
+        group.members,
+        dirtyConvIds,
+        allSharedLogPaths,
+        logFileOps,
+      );
+      sharedTurnIndex = indexed.byConv;
+      if (!isShared) {
+        instanceAuthEvents = indexed.authByInstance.get(instance.id);
+      }
+    } else {
+      // 即使本轮 DB 无变化，也轻量收集当前活跃成员的日志路径，确保缓存只清理已移出成员的日志。
+      for (const { instance: memberInstance } of group.members) {
+        for (const logPath of listInstanceLogPaths(memberInstance.appDataDir)) {
+          allSharedLogPaths.add(logPath);
         }
       }
     }
@@ -3457,10 +3552,21 @@ export function readAgy(
             continue;
           }
 
-          const sharedHit = isShared
-            ? resolveSharedTurnAttribution(turnEvents, Date.parse(occurredAt))
-            : null;
-          const resolvedLabel = sharedHit?.label ?? instanceAccount;
+          const occurredAtMs = Date.parse(occurredAt);
+          const sharedHit = resolveSharedTurnAttribution(
+            turnEvents,
+            occurredAtMs,
+          );
+          const timelineLabel =
+            !isShared && !sharedHit
+              ? resolveAuthTimelineAttribution(
+                  instanceAuthEvents,
+                  occurredAtMs,
+                  instanceAccount,
+                )
+              : null;
+          const resolvedLabel =
+            sharedHit?.label ?? timelineLabel ?? instanceAccount;
           const resolvedInstanceId = sharedHit
             ? sharedHit.instanceId
             : instance.id;
@@ -3474,6 +3580,22 @@ export function readAgy(
           }
 
           const accountExternalId = agyAccountId(resolvedLabel);
+          if (
+            resolvedLabel !== instanceAccount &&
+            !state.account(accountExternalId)
+          ) {
+            const historicalAccounts = agyAccountsForLabel(
+              resolvedLabel,
+              effectiveAgyPlan(
+                plans[resolvedLabel] ?? null,
+                sources.defaultPlan,
+              ),
+            );
+            state.upsertAccount(historicalAccounts.account);
+            for (const legacy of historicalAccounts.legacy) {
+              state.upsertAccount(legacy);
+            }
+          }
           const uniqueKey = JSON.stringify([
             conversationId,
             row.idx,
@@ -3507,9 +3629,16 @@ export function readAgy(
             tokens: extracted.tokens,
             metadata,
           };
-          if (state.recordAgyUsage(usage, agyResponseIdentity(decoded))) {
+          const responseKey = agyResponseIdentity(decoded);
+          if (state.recordAgyUsage(usage, responseKey)) {
             report.recorded += 1;
             dirtyProfiles.add(resolvedInstanceId);
+          } else if (needsAttributionBackfill) {
+            state.reattributeAgyUsage(
+              usage,
+              responseKey,
+              instanceAccount ? agyAccountId(instanceAccount) : null,
+            );
           }
         }
 
@@ -3535,6 +3664,15 @@ export function readAgy(
     !report.skipped["(缺失账户)"]
   ) {
     state.setMeta(agyResponseDedupMetaKey, "1");
+  }
+  if (
+    state.getMeta(agyLogAttributionMetaKey) !== "1" &&
+    instances.length > 0 &&
+    !preserveCursorsOnUnreadable &&
+    report.unreadable === 0 &&
+    !report.skipped["(缺失账户)"]
+  ) {
+    state.setMeta(agyLogAttributionMetaKey, "1");
   }
 
   if (!preserveCursorsOnUnreadable) {
