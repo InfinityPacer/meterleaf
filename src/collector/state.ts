@@ -5,6 +5,10 @@ import type {
   IngestUsage,
 } from "../shared/ingest";
 import type { CodexOtelEvent, OtelRequestAccount } from "../shared/otel";
+import type {
+  AttributionIssueEntry,
+  AttributionIssues,
+} from "../shared/quota-summary";
 import {
   attribute,
   type AccountSegment,
@@ -48,6 +52,30 @@ export type OutboxKind = "usage" | "account" | "quota" | "otel" | "scope";
 
 /** Command Code 套餐缓存（账户 id → planId），只在规则未写死套餐时采用。 */
 export const COMMAND_CODE_PLANS_META = "commandcode_plans";
+
+/** Codex 动态观察到的套餐缓存（账户 id → { plan, sampledAt }），实测 plan_type 优先于规则值。 */
+export const CODEX_PLANS_META = "codex_plans";
+
+export interface CodexPlanSample {
+  plan: string;
+  sampledAt: string;
+}
+
+export interface ClaudeSessionSpanInput {
+  sessionId: string;
+  pid: number;
+  configDir: string;
+  accountUuid: string;
+  tsMs: number;
+}
+
+export interface ClaudeSessionFileCursor {
+  offset: number;
+  identity: string;
+  mtimeMs: number;
+}
+
+export type LocalAttribution = "model" | "timeline" | "local_session";
 
 /** 某个 Command Code 账户已绑定的主体摘要（sha256:<hex>），不含明文组织或登录名。 */
 export function commandCodeIdentityMetaKey(accountId: string) {
@@ -205,6 +233,27 @@ CREATE TABLE IF NOT EXISTS codex_recent_usage (
 );
 CREATE INDEX IF NOT EXISTS codex_recent_usage_session_time
   ON codex_recent_usage (session_id, occurred_ms);
+CREATE TABLE IF NOT EXISTS claude_session_spans (
+  session_id TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  config_dir TEXT NOT NULL,
+  account_uuid TEXT NOT NULL,
+  first_seen_ms INTEGER NOT NULL,
+  last_seen_ms INTEGER NOT NULL,
+  PRIMARY KEY (session_id, pid)
+);
+CREATE INDEX IF NOT EXISTS idx_claude_session_spans_session
+  ON claude_session_spans (session_id, first_seen_ms);
+CREATE TABLE IF NOT EXISTS claude_session_files (
+  path TEXT PRIMARY KEY,
+  offset INTEGER NOT NULL,
+  identity TEXT NOT NULL,
+  mtime_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_otel_requests (
+  request_id TEXT PRIMARY KEY,
+  received_ms INTEGER NOT NULL
+);
 `;
 
 /**
@@ -266,24 +315,204 @@ export class CollectorState {
   private accountFor(
     model: string,
     occurredAt: string,
-  ): { account: string; attribution: "model" | "timeline" } {
+    sessionId?: string | null,
+  ): { account: string; attribution: LocalAttribution } {
     const routed = routeModel(model, this.modelAccounts);
-    if (!routed)
-      return {
-        account: attribute(
-          occurredAt,
-          this.segments(),
-          this.binding(),
-          this.loginHints(),
-        ),
-        attribution: "timeline",
-      };
-    this.upsertAccount(routed);
-    return { account: routed.externalId, attribution: "model" };
+    if (routed) {
+      this.upsertAccount(routed);
+      return { account: routed.externalId, attribution: "model" };
+    }
+    const byTimeline = attribute(
+      occurredAt,
+      this.segments(),
+      this.binding(),
+      this.loginHints(),
+    );
+    if (byTimeline !== UNATTRIBUTED_ACCOUNT_ID) {
+      return { account: byTimeline, attribution: "timeline" };
+    }
+    if (sessionId) {
+      const bySpan = this.attributeBySessionSpan(sessionId, occurredAt);
+      if (bySpan) {
+        return { account: bySpan, attribution: "local_session" };
+      }
+    }
+    return { account: UNATTRIBUTED_ACCOUNT_ID, attribution: "timeline" };
   }
 
-  private attributionOf(model: string): "model" | "timeline" {
-    return routeModel(model, this.modelAccounts) ? "model" : "timeline";
+  private effectiveAttribution(
+    model: string,
+    existingAttribution: string | null,
+  ): LocalAttribution {
+    if (routeModel(model, this.modelAccounts)) return "model";
+    if (existingAttribution === "local_session") return "local_session";
+    return "timeline";
+  }
+
+  claudeSessionFile(path: string): ClaudeSessionFileCursor | null {
+    const row = this.db
+      .query<{ offset: number; identity: string; mtime_ms: number }, [string]>(
+        "SELECT offset, identity, mtime_ms FROM claude_session_files WHERE path = ?",
+      )
+      .get(path);
+    return row
+      ? {
+          offset: row.offset,
+          identity: row.identity,
+          mtimeMs: row.mtime_ms,
+        }
+      : null;
+  }
+
+  saveClaudeSessionFile(row: {
+    path: string;
+    offset: number;
+    identity: string;
+    mtimeMs: number;
+  }) {
+    this.db
+      .query(
+        `INSERT INTO claude_session_files (path, offset, identity, mtime_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (path) DO UPDATE SET
+           offset = excluded.offset,
+           identity = excluded.identity,
+           mtime_ms = excluded.mtime_ms`,
+      )
+      .run(row.path, row.offset, row.identity, row.mtimeMs);
+  }
+
+  forgetMissingClaudeSessionFiles(present: ReadonlySet<string>): number {
+    let removed = 0;
+    const rows = this.db
+      .query<{ path: string }, []>("SELECT path FROM claude_session_files")
+      .all();
+    const remove = this.db.query(
+      "DELETE FROM claude_session_files WHERE path = ?",
+    );
+    for (const { path } of rows) {
+      if (!present.has(path)) {
+        remove.run(path);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /** 写入运行期会话 Span（按 session_id + pid 合并时间边界），并惰性清理超过 30 天的旧 Span。 */
+  upsertClaudeSessionSpans(
+    spans: readonly ClaudeSessionSpanInput[],
+    nowMs: number = Date.now(),
+  ): number {
+    if (spans.length === 0) return 0;
+    const retentionMs = 30 * 24 * 60 * 60 * 1000;
+    const upsert = this.db.query(
+      `INSERT INTO claude_session_spans
+         (session_id, pid, config_dir, account_uuid, first_seen_ms, last_seen_ms)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (session_id, pid) DO UPDATE SET
+         config_dir = excluded.config_dir,
+         account_uuid = excluded.account_uuid,
+         first_seen_ms = MIN(claude_session_spans.first_seen_ms, excluded.first_seen_ms),
+         last_seen_ms = MAX(claude_session_spans.last_seen_ms, excluded.last_seen_ms)`,
+    );
+    for (const span of spans) {
+      upsert.run(
+        span.sessionId,
+        span.pid,
+        span.configDir,
+        span.accountUuid,
+        span.tsMs,
+        span.tsMs,
+      );
+    }
+    this.db
+      .query("DELETE FROM claude_session_spans WHERE last_seen_ms < ?")
+      .run(nowMs - retentionMs);
+    return spans.length;
+  }
+
+  /**
+   * 按运行期会话 Span 推断归属账户：
+   * - 每条 Span 的有效窗口为 [first_seen_ms - 30s, last_seen_ms + 60s]，但夹紧在相邻异号 Span 的真实边界之外；
+   * - 同一时刻命中超过 1 个不同账户时保守返回 null（保持未归属）。
+   */
+  attributeBySessionSpan(sessionId: string, occurredAt: string): string | null {
+    const occurredMs = Date.parse(occurredAt);
+    if (!Number.isFinite(occurredMs)) return null;
+    const spans = this.db
+      .query<
+        {
+          account_uuid: string;
+          first_seen_ms: number;
+          last_seen_ms: number;
+        },
+        [string]
+      >(
+        `SELECT account_uuid, first_seen_ms, last_seen_ms
+         FROM claude_session_spans
+         WHERE session_id = ?
+         ORDER BY first_seen_ms ASC, last_seen_ms ASC`,
+      )
+      .all(sessionId);
+    if (spans.length === 0) return null;
+    const matched = new Set<string>();
+    for (const span of spans) {
+      let winStart = span.first_seen_ms - 30_000;
+      let winEnd = span.last_seen_ms + 60_000;
+      for (const other of spans) {
+        if (other.account_uuid === span.account_uuid) continue;
+        if (other.last_seen_ms < span.first_seen_ms) {
+          winStart = Math.max(winStart, other.last_seen_ms + 1);
+        }
+        if (other.first_seen_ms > span.last_seen_ms) {
+          winEnd = Math.min(winEnd, other.first_seen_ms - 1);
+        }
+      }
+      if (occurredMs >= winStart && occurredMs <= winEnd) {
+        matched.add(span.account_uuid);
+        if (matched.size > 1) return null;
+      }
+    }
+    return matched.size === 1 ? [...matched][0]! : null;
+  }
+
+  /** 本轮末尾补归属：扫描近期未归属事件，按最新会话 Span 升级为 local_session 并重新入队。 */
+  backfillUnattributedBySessionSpans(sinceIso: string): number {
+    const rows = this.db
+      .query<EventRow, [string, string]>(
+        `SELECT key, occurred_at, total, account, observation, attribution
+         FROM events
+         WHERE account = ?
+           AND (attribution IS NULL OR attribution != 'model')
+           AND occurred_at >= ?`,
+      )
+      .all(UNATTRIBUTED_ACCOUNT_ID, sinceIso);
+    if (rows.length === 0) return 0;
+    let changed = 0;
+    this.write(() => {
+      for (const row of rows) {
+        const fact = JSON.parse(row.observation) as UsageFact;
+        if (routeModel(fact.model, this.modelAccounts)) continue;
+        const sessionId =
+          typeof fact.metadata.session_id === "string"
+            ? fact.metadata.session_id
+            : null;
+        if (!sessionId) continue;
+        const account = this.attributeBySessionSpan(sessionId, row.occurred_at);
+        if (!account) continue;
+        this.db
+          .query(
+            "UPDATE events SET account = ?, attribution = 'local_session' WHERE key = ?",
+          )
+          .run(account, row.key);
+        if (row.total > 0) {
+          this.enqueueUsage(fact, row.occurred_at, account, "local_session");
+          changed += 1;
+        }
+      }
+    });
+    return changed;
   }
 
   getMeta(key: string): string | null {
@@ -880,9 +1109,14 @@ export class CollectorState {
       .get(observation.key);
     const serialized = JSON.stringify(observation.fact);
     if (!existing) {
+      const sessionId =
+        typeof observation.fact.metadata.session_id === "string"
+          ? observation.fact.metadata.session_id
+          : null;
       const { account, attribution } = this.accountFor(
         observation.fact.model,
         observation.firstTimestamp,
+        sessionId,
       );
       this.db
         .query(
@@ -946,7 +1180,7 @@ export class CollectorState {
           updatedFact,
           existing.occurred_at,
           existing.account,
-          this.attributionOf(updatedFact.model),
+          this.effectiveAttribution(updatedFact.model, existing.attribution),
         );
         return true;
       }
@@ -964,7 +1198,7 @@ export class CollectorState {
       observation.fact,
       existing.occurred_at,
       existing.account,
-      this.attributionOf(observation.fact.model),
+      this.effectiveAttribution(observation.fact.model, existing.attribution),
     );
     return true;
   }
@@ -1000,7 +1234,7 @@ export class CollectorState {
     fact: UsageFact,
     occurredAt: string,
     account: string,
-    attribution: "model" | "timeline",
+    attribution: LocalAttribution,
   ) {
     // 只保存资料、不单独入队：推送时由引用它的用量带上。同一轮内被重新归属的事件
     // 会替换待发送条目，未归属账户就不会因短暂的中间状态出现在服务端。
@@ -1041,14 +1275,35 @@ export class CollectorState {
    * 由中继返回 503。同一请求 ID 尚未送出时与队列中的旧项合并：与服务端一致，每个字段
    * 先到的非空值优先、空缺由新记录补齐，因此成功请求的耗时不会被随后的失败事件冲掉。
    */
-  enqueueOtel(records: readonly OtelRequestAccount[]): {
+  enqueueOtel(
+    records: readonly OtelRequestAccount[],
+    nowMs: number = Date.now(),
+  ): {
     queued: number;
     dropped: number;
   } {
     if (records.length === 0) return { queued: 0, dropped: 0 };
+    const localOtelRetentionMs = 7 * 24 * 60 * 60 * 1000;
     return this.write(() => {
-      for (const record of records)
+      const recordLocalOtel = this.db.query(
+        `INSERT INTO local_otel_requests (request_id, received_ms)
+         VALUES (?, ?)
+         ON CONFLICT (request_id) DO UPDATE SET
+           received_ms = MAX(local_otel_requests.received_ms, excluded.received_ms)`,
+      );
+      let recordedLocal = false;
+      for (const record of records) {
         this.enqueueRow("otel", record.requestId, this.mergeQueuedOtel(record));
+        if (record.accountUuid) {
+          recordLocalOtel.run(record.requestId, nowMs);
+          recordedLocal = true;
+        }
+      }
+      if (recordedLocal) {
+        this.db
+          .query("DELETE FROM local_otel_requests WHERE received_ms < ?")
+          .run(nowMs - localOtelRetentionMs);
+      }
       // 服务端长期收不到时队列不能无限增长：只保留最新的一批，更早的请求
       // 退回按登录时间线归属。上限约合数周的请求量，库内占用十几 MB。
       const dropped = this.db
@@ -1370,9 +1625,50 @@ export class CollectorState {
       : { ...account, plan, subjectKey };
   }
 
+  /** Codex 动态观察到的套餐缓存；损坏或缺失时为空表。使用无原型对象防原型污染。 */
+  codexPlans(): Record<string, CodexPlanSample> {
+    const result: Record<string, CodexPlanSample> = Object.create(null);
+    try {
+      const raw = JSON.parse(this.getMeta(CODEX_PLANS_META) ?? "{}") as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return result;
+      for (const [id, value] of Object.entries(raw)) {
+        if (typeof value === "string" && value.length > 0) {
+          result[id] = { plan: value, sampledAt: "" };
+          continue;
+        }
+        if (
+          value &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          typeof (value as { plan?: unknown }).plan === "string" &&
+          (value as { plan: string }).plan.length > 0 &&
+          typeof (value as { sampledAt?: unknown }).sampledAt === "string"
+        ) {
+          result[id] = {
+            plan: (value as { plan: string }).plan,
+            sampledAt: (value as { sampledAt: string }).sampledAt,
+          };
+        }
+      }
+      return result;
+    } catch {
+      return result;
+    }
+  }
+
+  /**
+   * 模型映射与通道路由都会写入 openai 平台账户（例如 codex），但实测 plan_type 仅来自 Codex 会话
+   * 额度通知。此处确保实测套餐优先于规则值，防止模型映射重归属把已知套餐冲成 null。
+   */
+  private withCodexProfile(account: IngestAccount): IngestAccount {
+    if (account.platform !== "openai") return account;
+    const plan = this.codexPlans()[account.externalId]?.plan ?? account.plan;
+    return plan === account.plan ? account : { ...account, plan };
+  }
+
   /** 账户资料变化才进入待发送；返回是否有变化。 */
   upsertAccount(input: IngestAccount): boolean {
-    const account = this.withCommandCodeProfile(input);
+    const account = this.withCodexProfile(this.withCommandCodeProfile(input));
     const serialized = JSON.stringify(account);
     const existing = this.db
       .query<{ payload: string }, [string]>(
@@ -1620,11 +1916,17 @@ export class CollectorState {
         const fact = JSON.parse(row.observation) as UsageFact;
         const routed = routeModel(fact.model, this.modelAccounts);
         let account: string;
-        let attribution: "model" | "timeline";
+        let attribution: LocalAttribution;
         if (routed) {
           this.upsertAccount(routed);
           account = routed.externalId;
           attribution = "model";
+        } else if (
+          row.attribution === "local_session" &&
+          row.account !== UNATTRIBUTED_ACCOUNT_ID
+        ) {
+          // 已冻结的运行期会话 Span 归属即使 30 天后 Span 清理也绝不回退到 unattributed。
+          continue;
         } else if (options.preserveTimelineAttribution) {
           if (
             row.account !== UNATTRIBUTED_ACCOUNT_ID &&
@@ -1632,16 +1934,46 @@ export class CollectorState {
           ) {
             continue;
           }
-          account = UNATTRIBUTED_ACCOUNT_ID;
-          attribution = "timeline";
+          const sessionId =
+            typeof fact.metadata.session_id === "string"
+              ? fact.metadata.session_id
+              : null;
+          const bySpan = sessionId
+            ? this.attributeBySessionSpan(sessionId, row.occurred_at)
+            : null;
+          if (bySpan) {
+            account = bySpan;
+            attribution = "local_session";
+          } else {
+            account = UNATTRIBUTED_ACCOUNT_ID;
+            attribution = "timeline";
+          }
         } else {
-          account = attribute(
+          const byTimeline = attribute(
             row.occurred_at,
             this.segments(),
             this.binding(),
             this.loginHints(),
           );
-          attribution = "timeline";
+          if (byTimeline !== UNATTRIBUTED_ACCOUNT_ID) {
+            account = byTimeline;
+            attribution = "timeline";
+          } else {
+            const sessionId =
+              typeof fact.metadata.session_id === "string"
+                ? fact.metadata.session_id
+                : null;
+            const bySpan = sessionId
+              ? this.attributeBySessionSpan(sessionId, row.occurred_at)
+              : null;
+            if (bySpan) {
+              account = bySpan;
+              attribution = "local_session";
+            } else {
+              account = UNATTRIBUTED_ACCOUNT_ID;
+              attribution = "timeline";
+            }
+          }
         }
         if (account === row.account && row.attribution === attribution)
           continue;
@@ -1666,7 +1998,7 @@ export class CollectorState {
     this.write(() => {
       for (const row of this.db
         .query<EventRow, []>(
-          "SELECT key, occurred_at, total, account, observation FROM events WHERE total > 0",
+          "SELECT key, occurred_at, total, account, observation, attribution FROM events WHERE total > 0",
         )
         .all()) {
         const fact = JSON.parse(row.observation) as UsageFact;
@@ -1674,7 +2006,7 @@ export class CollectorState {
           fact,
           row.occurred_at,
           row.account,
-          this.attributionOf(fact.model),
+          this.effectiveAttribution(fact.model, row.attribution),
         );
         queued += 1;
       }
@@ -1814,5 +2146,56 @@ export class CollectorState {
         "SELECT account, COUNT(*) AS events FROM events WHERE total > 0 GROUP BY account ORDER BY account",
       )
       .all();
+  }
+
+  /**
+   * 离线/无服务端摘要时的本地归属异常诊断：
+   * - otherModels：统计所有归入 other-models 的非零事件，按模型聚合；
+   * - unattributed24h：仅统计最近 24 小时且已超过 30 秒暂扣期的未归属事件，并严格排除
+   *   已命中 local_otel_requests 的 request_id，确保正常走 OTEL 的会话 0 误报。
+   */
+  localAttributionIssues(nowMs: number = Date.now()): AttributionIssues {
+    const sinceIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const holdCutoffIso = new Date(nowMs - 30_000).toISOString();
+    const otherModels = this.db
+      .query<AttributionIssueEntry, []>(
+        `SELECT json_extract(observation, '$.model') AS model,
+                COUNT(*) AS count,
+                MAX(occurred_at) AS latestAt
+         FROM events
+         WHERE total > 0 AND account = 'other-models'
+         GROUP BY model
+         ORDER BY count DESC, latestAt DESC, model ASC
+         LIMIT 20`,
+      )
+      .all();
+    const unattributed24h = this.db
+      .query<AttributionIssueEntry, [string, string, string]>(
+        `SELECT json_extract(observation, '$.model') AS model,
+                COUNT(*) AS count,
+                MAX(occurred_at) AS latestAt
+         FROM events
+         WHERE total > 0
+           AND account = ?
+           AND occurred_at >= ?
+           AND COALESCE(
+             (SELECT uo.observed_at FROM usage_observed_at uo
+              WHERE uo.external_id = json_extract(events.observation, '$.externalId')),
+             events.occurred_at
+           ) <= ?
+           AND (
+             key LIKE 'nr:%'
+             OR INSTR(key, ':') = 0
+             OR NOT EXISTS (
+               SELECT 1 FROM local_otel_requests r
+               WHERE r.request_id = SUBSTR(events.key, 1, INSTR(events.key, ':') - 1)
+             )
+           )
+         GROUP BY model
+         ORDER BY count DESC, latestAt DESC, model ASC
+         LIMIT 20`,
+      )
+      .all(UNATTRIBUTED_ACCOUNT_ID, sinceIso, holdCutoffIso);
+    return { otherModels, unattributed24h };
   }
 }

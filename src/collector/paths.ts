@@ -7,6 +7,7 @@ export interface CollectorPaths {
   stateFile: string;
   lockFile: string;
   logDir: string;
+  claudeSessionsDir: string;
   claudeRoot: string;
   projectsDir: string;
   claudeJson: string;
@@ -60,6 +61,7 @@ export function resolvePaths(
     stateFile: join(dataDir, "state.sqlite"),
     lockFile: join(dataDir, "sync.lock"),
     logDir: join(dataDir, "logs"),
+    claudeSessionsDir: join(dataDir, "claude-sessions"),
     claudeRoot,
     projectsDir: join(claudeRoot, "projects"),
     claudeJson,

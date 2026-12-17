@@ -43,6 +43,10 @@ import {
 } from "../domain/quota-plan";
 import { quotaHistoryStart } from "../domain/quota";
 import { isManualPlanPlatform } from "../shared/account-plan";
+import type {
+  AttributionIssueEntry,
+  AttributionIssues,
+} from "../shared/quota-summary";
 import { isValidSha256SubjectKey } from "../shared/commandcode";
 import type { IngestManagedScope } from "../shared/ingest";
 
@@ -1636,9 +1640,12 @@ export class LedgerStore {
         }),
         true);
     if (historyChanged) this.setState(key, history);
-    // 更笼统的同一套餐不覆盖已知的具体套餐，例如凭据缺少倍数时徽标仍显示 Max 20x。
+    // 未知套餐不能证明套餐变了，更笼统的同一套餐也不覆盖已知的具体套餐（例如凭据缺少倍数时仍显示 Max 20x）。
     const known = history.at(-1)?.plan ?? null;
-    if (planRelation(known, account.plan) === "coarser")
+    if (
+      (account.plan === null && known !== null) ||
+      planRelation(known, account.plan) === "coarser"
+    )
       account = { ...account, plan: known };
     const write = this.db
       .query(
@@ -3126,6 +3133,66 @@ export class LedgerStore {
         }
       })(),
     };
+  }
+
+  /**
+   * 按来源查询服务端的真实归属异常残留（排除已被用户隐藏、归档或合并到其他账户的条目）：
+   * - otherModels：全量归入 other-models 的记录，按模型聚合取前 20；
+   * - unattributed24h：最近 24 小时且已超过 30 秒暂扣期的未归属记录，按模型聚合取前 20。
+   */
+  sourceAttributionIssues(sourceId: string, nowIso: string): AttributionIssues {
+    const nowMs = Date.parse(nowIso);
+    const currentMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const sinceIso = new Date(currentMs - 24 * 60 * 60 * 1000).toISOString();
+    const holdCutoffIso = new Date(currentMs - 30_000).toISOString();
+    const root = createAccountResolver(
+      this.sourceAccounts(),
+      this.accountMerges(),
+    );
+    const excluded = new Set([
+      ...this.archivedAccounts(),
+      ...this.hiddenAccounts(),
+    ]);
+    const isSuppressed = (externalId: string) => {
+      const accountRef = ref(sourceId, externalId);
+      const resolved = root(sourceId, externalId);
+      return resolved !== accountRef || excluded.has(resolved);
+    };
+
+    const otherModels = isSuppressed("other-models")
+      ? []
+      : this.db
+          .query<AttributionIssueEntry, [string]>(
+            `SELECT json_extract(payload, '$.model') AS model,
+                    COUNT(*) AS count,
+                    MAX(occurred_at) AS latestAt
+             FROM usage_facts
+             WHERE source_id = ? AND account_id = 'other-models'
+             GROUP BY model
+             ORDER BY count DESC, latestAt DESC, model ASC
+             LIMIT 20`,
+          )
+          .all(sourceId);
+
+    const unattributed24h = isSuppressed(UNATTRIBUTED_ACCOUNT)
+      ? []
+      : this.db
+          .query<AttributionIssueEntry, [string, string, string, string]>(
+            `SELECT json_extract(payload, '$.model') AS model,
+                    COUNT(*) AS count,
+                    MAX(occurred_at) AS latestAt
+             FROM usage_facts
+             WHERE source_id = ?
+               AND account_id = ?
+               AND occurred_at >= ?
+               AND occurred_at <= ?
+             GROUP BY model
+             ORDER BY count DESC, latestAt DESC, model ASC
+             LIMIT 20`,
+          )
+          .all(sourceId, UNATTRIBUTED_ACCOUNT, sinceIso, holdCutoffIso);
+
+    return { otherModels, unattributed24h };
   }
 
   close() {

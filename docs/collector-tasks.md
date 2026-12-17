@@ -6,7 +6,7 @@
 
 ## 通过 Paseo 使用 Claude Code
 
-Paseo 以无界面模式启动 Claude Code，状态栏命令不会执行，额度缓存因此停在最后一次在终端使用的时候，页面上的 5 小时窗口长期显示「等待更新」。无界面模式下，Claude Code 每次请求后会在输出流里给出同样的 5 小时与 7 天额度，Paseo 收到后并不保存。仓库里的 `scripts/paseo-claude-quota.sh` 包在 Claude Code 外面，参数和输入原样交给它，Paseo 收到的输出不变，脚本只把其中的额度写进[状态栏额度缓存](collector.md#状态栏额度缓存可选)文件。
+Paseo 以无界面模式启动 Claude Code，状态栏命令不会执行，额度缓存因此停在最后一次在终端使用的时候，页面上的 5 小时窗口长期显示「等待更新」。无界面模式下，Claude Code 每次请求后会在输出流里给出同样的 5 小时与 7 天额度，Paseo 收到后并不保存。仓库里的 `scripts/paseo-claude-quota.sh` 包在 Claude Code 外面，参数和输入原样交给它，Paseo 收到的输出不变；脚本除把额度写进[状态栏额度缓存](collector.md#状态栏额度缓存可选)文件外，还按需自动注入本机 OTEL 中继环境变量，并节流记录运行期会话归属 Span（`<数据目录>/claude-sessions/YYYY-MM-DD.jsonl`），在缺失 OTEL 或单轮中断时为采集器提供 `local_session` 兜底归属。
 
 先把脚本复制到不随仓库分支变化的位置，Paseo 每次启动 Claude 代理都要用到它，文件不在时代理无法启动。
 
@@ -31,9 +31,11 @@ install -m 755 scripts/paseo-claude-quota.sh ~/.local/bin/meterleaf-paseo-claude
 }
 ```
 
-- `METERLEAF_STATUSLINE_CACHE` 填 `meterleaf-collector statusline-cache` 配置的同一个路径，省略时用采集器数据目录里的默认文件。终端里的状态栏脚本可以同时写这个文件，采集器取修改时间最新的一份。
+- `METERLEAF_STATUSLINE_CACHE` 填 `meterleaf-collector statusline-cache` 配置的同一个路径；省略时若设置了 `CLAUDE_CONFIG_DIR`，则按配置目录名自动派生为 `${METERLEAF_STATUSLINE_CACHE_DIR:-$HOME/.cache/claude-statusline}/<目录名>.tsv`，否则使用采集器数据目录里的默认文件。终端里的状态栏脚本可以同时写这个文件，采集器取修改时间最新的一份。
+- **自动条件注入本机 OTEL**：当进程环境未设 `METERLEAF_OTEL_INJECT=0`、`CLAUDE_CODE_ENABLE_TELEMETRY=0`、`DISABLE_TELEMETRY=1`、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`、`OTEL_LOGS_EXPORTER`，且对应 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json` 的 `.env` 中未配置 OTEL 项时，脚本自动注入指向本机中继的 `OTEL_*` 环境变量（地址优先取 `METERLEAF_OTEL_ENDPOINT`，否则按 `METERLEAF_OTEL_RELAY_PORT` → `config.json` 的 `otelRelay.port` → 默认 `4319` 组装），绝不覆盖已有直连配置或显式关停项。
+- **运行期会话 Span 兜底**：输出流出现 `session_id` 时，脚本在首次发现、每间隔 ≥15 秒及退出收尾时以原子追加方式写出单行 JSONL 到 `<数据目录>/claude-sessions/YYYY-MM-DD.jsonl`，采集器增量消费并与已发现的 `CLAUDE_CONFIG_DIR` 账户绑定，供无精确 OTEL 的事件按时间窗口做 `local_session` 兜底归属（并发异号重叠时保守留作未归属）。
 - Claude Code 不在 `~/.local/bin/claude` 时，用 `METERLEAF_CLAUDE_BIN` 指定实际位置。
-- 设置了 `ANTHROPIC_BASE_URL`、Bedrock 或 Vertex 的代理（例如经 OpenCode Go 使用其他模型）不属于 Claude 订阅，脚本直接运行 Claude Code，不写额度。
+- 设置了 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_USE_VERTEX` 或 `CLAUDE_CODE_USE_FOUNDRY` 任一非空变量的代理或云厂商入口不属于 Claude 订阅，脚本立即原样透传，不注入 OTEL、不写额度也不写会话 Span。
 - 输出流里没有 Fable 周额度，Fable 仍然只来自 `~/.claude.json` 的缓存。
 
 脚本不读取登录凭据，也不发出额外请求。Paseo 自带的用量面板会用 Claude Code 的登录令牌请求 Anthropic 的额度接口，不要把那份结果转给采集器。

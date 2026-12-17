@@ -20,7 +20,23 @@ export const modelAccountRuleSchema = z
   })
   .strict();
 
+/**
+ * 配置文件中的模型映射输入：当 id 命中生效的基础渠道规则时，允许省略 name、platform、kind、plan
+ * 并自动继承该渠道规则；不命中渠道规则时仍要求显式填写 name 与 platform。
+ */
+export const modelAccountRuleInputSchema = z
+  .object({
+    match: z.string().min(1).max(128),
+    id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+    name: z.string().min(1).max(200).optional(),
+    platform: z.string().min(1).max(64).optional(),
+    kind: z.enum(["subscription", "api", "unknown"]).optional(),
+    plan: z.string().min(1).max(64).nullable().optional(),
+  })
+  .strict();
+
 export type ModelAccountRule = z.infer<typeof modelAccountRuleSchema>;
+export type ModelAccountRuleInput = z.infer<typeof modelAccountRuleInputSchema>;
 
 /** 不以 claude- 开头且没有映射的模型，与 Claude 订阅账户分开，避免虚增其用量。 */
 export const OTHER_MODELS_ACCOUNT: IngestAccount = {

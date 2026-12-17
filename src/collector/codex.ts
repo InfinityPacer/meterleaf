@@ -20,7 +20,7 @@ import {
   type ChannelAccountRule,
 } from "./channel-accounts";
 import { emptySourceReport, type SourceReaderReport } from "./sources";
-import type { CollectorState } from "./state";
+import type { CodexPlanSample, CollectorState } from "./state";
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): RecordValue | null =>
@@ -302,33 +302,6 @@ interface WindowSample {
   sampledAt: string;
 }
 
-/** 套餐观察带采样时间保存。 */
-function readPlanMap(state: CollectorState): Record<string, PlanSample> {
-  const plans: Record<string, PlanSample> = {};
-  try {
-    const raw = JSON.parse(state.getMeta("codex_plans") ?? "{}") as Record<
-      string,
-      unknown
-    >;
-    for (const [account, value] of Object.entries(raw)) {
-      // 早期版本只存套餐名；保留它，采样时间未知，任何新观察都会覆盖。
-      if (typeof value === "string") {
-        plans[account] = { plan: value, sampledAt: "" };
-        continue;
-      }
-      const sample = object(value);
-      if (
-        typeof sample?.plan === "string" &&
-        typeof sample.sampledAt === "string"
-      )
-        plans[account] = { plan: sample.plan, sampledAt: sample.sampledAt };
-    }
-  } catch {
-    // 记录损坏时等同没有观察，下一次额度通知会重新写入。
-  }
-  return plans;
-}
-
 function readJsonMap(
   state: CollectorState,
   key: string,
@@ -378,12 +351,7 @@ interface FileSinks {
   /** 键形如 `${账户}:${窗口}`，一个文件内只保留采样最晚的一份。 */
   windows: Map<string, WindowSample>;
   /** 一个文件内每个账户采样最晚的套餐。 */
-  plans: Map<string, PlanSample>;
-}
-
-interface PlanSample {
-  plan: string;
-  sampledAt: string;
+  plans: Map<string, CodexPlanSample>;
 }
 
 /** 读取一轮 Codex 本地会话记录。
@@ -426,7 +394,7 @@ export async function readCodex(
   // 额度与套餐的最新观察持久保存，随每个文件的读取进度同一事务提交；
   // 同一窗口或账户只采用采样时间比此前更新的读数，与文件处理顺序无关。
   const observed = readJsonMap(state, "codex_window_sampled");
-  const plans = readPlanMap(state);
+  const plans = state.codexPlans();
 
   const ensureAccount = (account: ChannelAccount) => {
     state.upsertAccount({
@@ -443,6 +411,29 @@ export async function readCodex(
       subjectKey: null,
     });
   };
+
+  // 存量自愈：升级前被旧版模型映射冲为 plan: null 的 openai 账户，在无新会话改动时也立即恢复已知套餐。
+  const healAccounts = new Map<string, ChannelAccount>();
+  for (const rule of rules) {
+    if (
+      rule.platform === "openai" &&
+      Object.hasOwn(plans, rule.id) &&
+      !healAccounts.has(rule.id)
+    ) {
+      healAccounts.set(rule.id, {
+        id: rule.id,
+        name: rule.name,
+        platform: rule.platform,
+        kind: rule.kind,
+        plan: rule.plan,
+      });
+    }
+  }
+  if (healAccounts.size > 0) {
+    state.write(() => {
+      for (const account of healAccounts.values()) ensureAccount(account);
+    });
+  }
 
   /** 在文件事务内提交该文件的最新额度与套餐，并确保账户存在。 */
   const commitObservations = (
@@ -469,14 +460,14 @@ export async function readCodex(
         continue;
       plans[account] = sample;
     }
+    state.setMeta("codex_window_sampled", JSON.stringify(observed));
+    state.setMeta("codex_plans", JSON.stringify(plans));
     for (const account of accounts.values()) ensureAccount(account);
     if (
       quotas.length > 0 &&
       state.recordQuota({ hash: hash(JSON.stringify(quotas)), quotas }, "codex")
     )
       report.quotas += quotas.length;
-    state.setMeta("codex_window_sampled", JSON.stringify(observed));
-    state.setMeta("codex_plans", JSON.stringify(plans));
   };
 
   /**
