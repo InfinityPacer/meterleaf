@@ -266,6 +266,7 @@ describe("collector excludedDirs", () => {
       stateFile: join(root, "data", "state.sqlite"),
       lockFile: join(root, "data", "sync.lock"),
       logDir: join(root, "data", "logs"),
+      claudeSessionsDir: join(root, "data", "claude-sessions"),
       claudeRoot: join(root, ".claude"),
       projectsDir: join(root, ".claude", "projects"),
       claudeJson: join(root, ".claude.json"),

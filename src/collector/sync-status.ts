@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import type { AttributionIssues } from "../shared/quota-summary";
 
 export const SYNC_STATUS_FILE = "sync-status.json";
 export const SYNC_STATUS_SCHEMA_VERSION = 1;
@@ -46,6 +47,7 @@ export interface SyncStatusSnapshot {
   lastSources: string | null;
   agyRefreshLines: string[];
   commandCodeStatus: string | null;
+  attributionIssues?: AttributionIssues;
 }
 
 export function emptyPendingCounts(): SyncStatusSnapshot["pending"] {

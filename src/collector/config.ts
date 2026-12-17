@@ -14,9 +14,14 @@ import { AGY_EXTRA_DIR_NAME_RE } from "./agy";
 import {
   accountProfileConflict,
   channelAccountRuleSchema,
+  DEFAULT_CHANNEL_ACCOUNTS,
+  type ChannelAccountRule,
 } from "./channel-accounts";
 import { INGEST_KEY_PREFIX, sourceIdSchema } from "../shared/ingest";
-import { modelAccountRuleSchema } from "./model-accounts";
+import {
+  modelAccountRuleInputSchema,
+  type ModelAccountRule,
+} from "./model-accounts";
 import { taskSchema } from "./tasks";
 
 /** 额外 Claude 订阅账户：各自的 CLAUDE_CONFIG_DIR，以及可选的额度缓存。 */
@@ -128,7 +133,7 @@ export const configSchema = z
     /** 可选额度来源：用户状态栏脚本写出的 rate_limits TSV 绝对路径。 */
     statuslineCache: z.string().startsWith("/").optional(),
     /** 可选：按模型名把用量归入独立账户，按顺序取第一条命中的规则。 */
-    modelAccounts: z.array(modelAccountRuleSchema).max(50).optional(),
+    modelAccounts: z.array(modelAccountRuleInputSchema).max(50).optional(),
     /** 可选：按「来源加通道」把 Codex、OpenCode 与 omp 的用量归入独立账户。 */
     channelAccounts: z.array(channelAccountRuleSchema).max(50).optional(),
     /** 可选：同一台电脑上通过 CLAUDE_CONFIG_DIR 登录的其他 Claude 账户。 */
@@ -160,10 +165,48 @@ export const configSchema = z
       )
       .optional(),
   })
-  .superRefine((config, context) => {
+  .transform((config, context) => {
+    const baseChannels = config.channelAccounts ?? DEFAULT_CHANNEL_ACCOUNTS;
+    const channelById = new Map<string, ChannelAccountRule>();
+    for (const rule of baseChannels) {
+      if (!channelById.has(rule.id)) channelById.set(rule.id, rule);
+    }
+    let resolvedModelAccounts: ModelAccountRule[] | undefined;
+    if (config.modelAccounts) {
+      resolvedModelAccounts = [];
+      for (const [index, raw] of config.modelAccounts.entries()) {
+        const inherited = channelById.get(raw.id);
+        const name = raw.name ?? inherited?.name;
+        const platform = raw.platform ?? inherited?.platform;
+        if (name === undefined) {
+          context.addIssue({
+            code: "custom",
+            path: ["modelAccounts", index, "name"],
+            message: `账户 ${raw.id} 未匹配任何渠道规则，必须指定 name`,
+          });
+        }
+        if (platform === undefined) {
+          context.addIssue({
+            code: "custom",
+            path: ["modelAccounts", index, "platform"],
+            message: `账户 ${raw.id} 未匹配任何渠道规则，必须指定 platform`,
+          });
+        }
+        if (name === undefined || platform === undefined) continue;
+        resolvedModelAccounts.push({
+          match: raw.match,
+          id: raw.id,
+          name,
+          platform,
+          // 命中基础渠道规则时省略 kind/plan 继承渠道定义，不再用默认 unknown 降级内置渠道。
+          kind: raw.kind ?? inherited?.kind ?? "unknown",
+          plan: raw.plan !== undefined ? raw.plan : (inherited?.plan ?? null),
+        });
+      }
+    }
     // 同一账户 id 由模型映射与渠道规则共同维护时，资料必须完全一致。
     const conflict = accountProfileConflict([
-      ...(config.modelAccounts ?? []).map((rule) => ({
+      ...(resolvedModelAccounts ?? []).map((rule) => ({
         id: rule.id,
         name: rule.name,
         platform: rule.platform,
@@ -182,6 +225,13 @@ export const configSchema = z
     ]);
     if (conflict)
       context.addIssue({ code: "custom", path: [], message: conflict });
+    const { modelAccounts: _rawModelAccounts, ...rest } = config;
+    return {
+      ...rest,
+      ...(resolvedModelAccounts !== undefined
+        ? { modelAccounts: resolvedModelAccounts }
+        : {}),
+    };
   });
 
 export type CollectorConfig = z.infer<typeof configSchema>;

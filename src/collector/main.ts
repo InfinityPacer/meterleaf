@@ -90,6 +90,7 @@ import {
 import {
   COLLECTOR_ACCOUNT_DISPLAY_PATH,
   QUOTA_SUMMARY_PATH,
+  type AttributionIssues,
 } from "../shared/quota-summary";
 import type { SourceReaderReport } from "./sources";
 import { CollectorState, type UsageTotals } from "./state";
@@ -1293,6 +1294,84 @@ function readQuotaSummaryFetchedAt(summaryPath: string): string | null {
   }
 }
 
+function normalizeAttributionIssues(value: unknown): AttributionIssues | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate = value as Partial<AttributionIssues>;
+  if (
+    !Array.isArray(candidate.otherModels) ||
+    !Array.isArray(candidate.unattributed24h)
+  ) {
+    return null;
+  }
+  const sanitize = (items: unknown[]) =>
+    items.filter(
+      (item): item is { model: string; count: number; latestAt: string } =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as { model?: unknown }).model === "string" &&
+        typeof (item as { count?: unknown }).count === "number" &&
+        typeof (item as { latestAt?: unknown }).latestAt === "string",
+    );
+  return {
+    otherModels: sanitize(candidate.otherModels),
+    unattributed24h: sanitize(candidate.unattributed24h),
+  };
+}
+
+function hasAnyAttributionIssues(
+  issues: AttributionIssues | null | undefined,
+): issues is AttributionIssues {
+  return Boolean(
+    issues &&
+    (issues.otherModels.length > 0 || issues.unattributed24h.length > 0),
+  );
+}
+
+/** 从本地 quota-summary.json 读取服务端归属异常摘要；文件不存在或损坏返回 null。 */
+function readQuotaSummaryAttributionIssues(
+  summaryPath: string,
+): AttributionIssues | null {
+  try {
+    const parsed = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+      schemaVersion?: unknown;
+      summary?: { attributionIssues?: unknown };
+    };
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.schemaVersion !== 1 ||
+      !parsed.summary ||
+      typeof parsed.summary !== "object"
+    ) {
+      return null;
+    }
+    if (parsed.summary.attributionIssues === undefined) {
+      return { otherModels: [], unattributed24h: [] };
+    }
+    return normalizeAttributionIssues(parsed.summary.attributionIssues);
+  } catch {
+    return null;
+  }
+}
+
+/** status 诊断用归属异常：优先采用服务端最新 quota-summary / sync-status，离线回退本地状态库。 */
+function resolveAttributionIssues(
+  paths: CollectorPaths,
+  state: CollectorState | null,
+): AttributionIssues {
+  const fromSummary = readQuotaSummaryAttributionIssues(
+    join(paths.dataDir, QUOTA_SUMMARY_FILE),
+  );
+  if (fromSummary !== null) return fromSummary;
+  const syncStatus = readSyncStatus(join(paths.dataDir, SYNC_STATUS_FILE));
+  if (syncStatus?.attributionIssues !== undefined) {
+    const normalized = normalizeAttributionIssues(syncStatus.attributionIssues);
+    if (normalized) return normalized;
+  }
+  if (state) return state.localAttributionIssues();
+  return { otherModels: [], unattributed24h: [] };
+}
+
 function buildSyncStatusSnapshot(
   paths: CollectorPaths,
   config: CollectorConfig | null,
@@ -1306,10 +1385,15 @@ function buildSyncStatusSnapshot(
 ): SyncStatusSnapshot {
   const updatedAt = options.now ?? new Date().toISOString();
   const previous = readSyncStatus(join(paths.dataDir, SYNC_STATUS_FILE));
-  const summaryFetchedAt = readQuotaSummaryFetchedAt(
-    join(paths.dataDir, QUOTA_SUMMARY_FILE),
-  );
+  const summaryPath = join(paths.dataDir, QUOTA_SUMMARY_FILE);
+  const summaryFetchedAt = readQuotaSummaryFetchedAt(summaryPath);
+  const summaryAttributionIssues =
+    readQuotaSummaryAttributionIssues(summaryPath);
   if (!state) {
+    const attributionIssues =
+      summaryAttributionIssues !== null
+        ? summaryAttributionIssues
+        : previous?.attributionIssues;
     return {
       schemaVersion: SYNC_STATUS_SCHEMA_VERSION,
       updatedAt,
@@ -1331,6 +1415,9 @@ function buildSyncStatusSnapshot(
       lastSources: previous?.lastSources ?? null,
       agyRefreshLines: previous?.agyRefreshLines ?? [],
       commandCodeStatus: previous?.commandCodeStatus ?? null,
+      ...(hasAnyAttributionIssues(attributionIssues)
+        ? { attributionIssues }
+        : {}),
     };
   }
   const pendingRaw = state.pendingCounts();
@@ -1380,6 +1467,9 @@ function buildSyncStatusSnapshot(
     lastSources: state.getMeta("last_sources") || null,
     agyRefreshLines,
     commandCodeStatus: commandCodeStatus || null,
+    ...(hasAnyAttributionIssues(summaryAttributionIssues)
+      ? { attributionIssues: summaryAttributionIssues }
+      : {}),
   };
 }
 
@@ -2259,9 +2349,14 @@ function runStatusJson(paths: CollectorPaths) {
   }[] = [];
 
   let state: CollectorState | null = null;
+  let attributionIssues: AttributionIssues = {
+    otherModels: [],
+    unattributed24h: [],
+  };
   if (existsSync(paths.stateFile)) {
     try {
       state = new CollectorState(paths.stateFile);
+      attributionIssues = resolveAttributionIssues(paths, state);
       const outcome: SyncStatusOutcome = !inspected.ok
         ? inspected.missing
           ? "uninitialized"
@@ -2312,6 +2407,7 @@ function runStatusJson(paths: CollectorPaths) {
         { configError: inspected.error, failureMessage: inspected.error },
       );
     }
+    attributionIssues = resolveAttributionIssues(paths, null);
   }
 
   console.log(
@@ -2360,6 +2456,7 @@ function runStatusJson(paths: CollectorPaths) {
       },
       services,
       syncStatus,
+      attributionIssues,
       tasks: taskItems,
     }),
   );
@@ -2545,6 +2642,21 @@ function runStatus(paths: CollectorPaths, json = false) {
     }
     for (const row of state.eventsByAccount()) {
       console.log(`事件归属: ${shortId(row.account)} ${format(row.events)}`);
+    }
+    const attributionIssues = resolveAttributionIssues(paths, state);
+    if (attributionIssues.otherModels.length > 0) {
+      console.log(
+        `其他模型待映射: ${attributionIssues.otherModels
+          .map((item) => `${item.model} (${format(item.count)})`)
+          .join("，")}`,
+      );
+    }
+    if (attributionIssues.unattributed24h.length > 0) {
+      console.log(
+        `近 24 小时未归属: ${attributionIssues.unattributed24h
+          .map((item) => `${item.model} (${format(item.count)})`)
+          .join("，")}`,
+      );
     }
     const lastProfiles = state.getMeta("last_profiles");
     if (lastProfiles) {

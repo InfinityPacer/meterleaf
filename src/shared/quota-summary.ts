@@ -86,6 +86,17 @@ export interface QuotaSummaryReportStatus {
   lastError: { kind: string; code?: string } | null;
 }
 
+export interface AttributionIssueEntry {
+  model: string;
+  count: number;
+  latestAt: string;
+}
+
+export interface AttributionIssues {
+  otherModels: AttributionIssueEntry[];
+  unattributed24h: AttributionIssueEntry[];
+}
+
 export interface QuotaSummary {
   schemaVersion: typeof QUOTA_SUMMARY_SCHEMA_VERSION;
   asOf: string;
@@ -97,6 +108,8 @@ export interface QuotaSummary {
   order?: string[];
   /** 服务端统一保存的按平台分组展示偏好。 */
   grouping?: boolean;
+  /** 当前来源在服务端的归属异常摘要（存在异常时填充，向后兼容）。 */
+  attributionIssues?: AttributionIssues;
   accounts: QuotaSummaryAccount[];
 }
 
@@ -107,6 +120,7 @@ export interface QuotaSummaryOptions {
   accountToday?: Readonly<Record<string, AccountLifetime>>;
   order?: readonly string[];
   grouping?: boolean;
+  attributionIssues?: AttributionIssues;
 }
 
 export interface AccountDisplayState {
@@ -256,6 +270,12 @@ export function buildQuotaSummary(
     );
   }
 
+  const issues = options?.attributionIssues;
+  const hasAttributionIssues = Boolean(
+    issues &&
+    (issues.otherModels.length > 0 || issues.unattributed24h.length > 0),
+  );
+
   return {
     schemaVersion: QUOTA_SUMMARY_SCHEMA_VERSION,
     asOf,
@@ -268,6 +288,7 @@ export function buildQuotaSummary(
     ...(options?.today !== undefined ? { today: options.today } : {}),
     ...(order !== undefined ? { order: [...order] } : {}),
     ...(options?.grouping !== undefined ? { grouping: options.grouping } : {}),
+    ...(hasAttributionIssues ? { attributionIssues: issues } : {}),
     accounts: mappedAccounts,
   };
 }

@@ -67,6 +67,7 @@ interface AppOptions {
   /** 采集器凭写入密钥读取的订阅额度摘要；需同时配置 ingest。 */
   quotaSummary?: (options?: {
     activeRefresh?: boolean;
+    sourceId?: string;
   }) => Promise<QuotaSummary>;
   /** 未配置时不做认证，由部署方在反向代理层负责。 */
   githubAuth?: GithubAuthConfig;

@@ -7,6 +7,7 @@ import {
   readdirSync,
   readSync,
   realpathSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -40,7 +41,12 @@ import {
   parseApiRequestStart,
   parseLine,
 } from "./claude-code/usage";
-import type { CollectorState, FileCursor, FileObservation } from "./state";
+import type {
+  ClaudeSessionSpanInput,
+  CollectorState,
+  FileCursor,
+  FileObservation,
+} from "./state";
 
 export interface CollectSources {
   /** Claude Code 会话目录，通常是 ~/.claude/projects。 */
@@ -62,6 +68,8 @@ export interface CollectSources {
   claudeProfilesDir?: string | null;
   /** 可选：与 claudeProfilesDir 配合使用，按子目录名匹配 `<dir>/<name>.tsv` 作为状态栏额度缓存。 */
   claudeStatuslineCacheDir?: string | null;
+  /** 可选：运行期会话归属 Span 分片目录（默认 `<dataDir>/claude-sessions`）。 */
+  claudeSessionsDir?: string | null;
   /** 可选：需要排除的绝对目录列表（命中默认目录或额外账号目录时跳过）。 */
   excludedDirs?: readonly string[];
 }
@@ -776,9 +784,158 @@ function pruneStaleClaudeMeta(
   });
 }
 
+const claudeSessionShardPattern = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const claudeSessionShardRetentionMs = 7 * 24 * 60 * 60 * 1000;
+
 /**
- * 一轮采集：先记录当前登录账户并按新时间线修正归属，再读取会话增量，
- * 使本轮新事件直接使用延长后的区间；最后记录额度快照。
+ * 增量消费包装脚本写出的按日分片运行期会话 Span（`<dataDir>/claude-sessions/YYYY-MM-DD.jsonl`）：
+ * - 拒绝软链接文件；
+ * - 自动清理超过 7 天的历史日期分片与游标；
+ * - 仅绑定当轮已发现且有效的 `resolve(configDir) -> accountUuid` 映射，跳过无效或无匹配行。
+ */
+function consumeClaudeSessionSpans(
+  state: CollectorState,
+  sessionsDir: string | null | undefined,
+  configDirToAccount: ReadonlyMap<string, string>,
+  now: Date,
+) {
+  if (!sessionsDir) return;
+  let entries;
+  try {
+    entries = readdirSync(sessionsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const nowMs = now.getTime();
+  const cutoffMs = nowMs - claudeSessionShardRetentionMs;
+  const present = new Set<string>();
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.name.endsWith(".jsonl")) continue;
+    const filePath = join(sessionsDir, entry.name);
+    try {
+      if (!lstatSync(filePath).isFile()) continue;
+    } catch {
+      continue;
+    }
+    const dayMatch = claudeSessionShardPattern.exec(entry.name);
+    if (dayMatch) {
+      const dayEndMs = Date.parse(`${dayMatch[1]}T23:59:59.999Z`);
+      if (Number.isFinite(dayEndMs) && dayEndMs < cutoffMs) {
+        try {
+          rmSync(filePath, { force: true });
+        } catch {
+          // 删除失败不阻断本轮采集。
+        }
+        continue;
+      }
+    }
+    present.add(filePath);
+    let fd: number;
+    try {
+      fd = openSync(filePath, "r");
+    } catch {
+      continue;
+    }
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) continue;
+      const identity = `${stat.dev}:${stat.ino}:${Math.round(stat.birthtimeMs)}`;
+      const previous = state.claudeSessionFile(filePath);
+      if (
+        previous &&
+        previous.identity === identity &&
+        stat.size === previous.offset &&
+        stat.mtimeMs === previous.mtimeMs
+      ) {
+        continue;
+      }
+      const start =
+        previous &&
+        previous.identity === identity &&
+        stat.size >= previous.offset
+          ? previous.offset
+          : 0;
+      const spans: ClaudeSessionSpanInput[] = [];
+      let position = start;
+      let consumed = start;
+      let carry: Buffer[] = [];
+      const handleLine = (raw: string) => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+          return;
+        const item = parsed as Record<string, unknown>;
+        if (
+          typeof item.sessionId !== "string" ||
+          item.sessionId.length === 0 ||
+          item.sessionId.length > 128 ||
+          typeof item.pid !== "number" ||
+          !Number.isSafeInteger(item.pid) ||
+          item.pid <= 0 ||
+          typeof item.configDir !== "string" ||
+          !isAbsolute(item.configDir) ||
+          typeof item.ts !== "number" ||
+          !Number.isFinite(item.ts) ||
+          item.ts <= 0
+        ) {
+          return;
+        }
+        const normalizedDir = resolve(item.configDir);
+        const accountUuid = configDirToAccount.get(normalizedDir);
+        if (!accountUuid) return;
+        spans.push({
+          sessionId: item.sessionId,
+          pid: item.pid,
+          configDir: normalizedDir,
+          accountUuid,
+          tsMs: Math.round(item.ts),
+        });
+      };
+      while (position < stat.size) {
+        const length = Math.min(chunkBytes, stat.size - position);
+        const chunk = Buffer.allocUnsafe(length);
+        const read = readSync(fd, chunk, 0, length, position);
+        if (read <= 0) break;
+        const chunkStart = position;
+        position += read;
+        let lineStart = 0;
+        for (;;) {
+          const newline = chunk.indexOf(10, lineStart);
+          if (newline < 0 || newline >= read) break;
+          let line = chunk.subarray(lineStart, newline);
+          if (carry.length > 0) {
+            line = Buffer.concat([...carry, line]);
+            carry = [];
+          }
+          if (line.length > 0) handleLine(line.toString("utf8"));
+          consumed = chunkStart + newline + 1;
+          lineStart = newline + 1;
+        }
+        if (lineStart < read) carry.push(chunk.subarray(lineStart, read));
+      }
+      state.write(() => {
+        if (spans.length > 0) state.upsertClaudeSessionSpans(spans, nowMs);
+        state.saveClaudeSessionFile({
+          path: filePath,
+          offset: consumed,
+          identity,
+          mtimeMs: stat.mtimeMs,
+        });
+      });
+    } finally {
+      closeSync(fd);
+    }
+  }
+  state.forgetMissingClaudeSessionFiles(present);
+}
+
+/**
+ * 一轮采集：先记录当前登录账户并收集各 profile 映射、增量消费运行期会话 Span，
+ * 按新时间线修正归属，再读取会话增量并补归属近期未归属事件；最后记录额度快照。
  *
  * 读取期间 Claude Code 仍在写入，晚于开始时刻的记录落在观察区间之外。读完后再确认一次
  * 登录账户：未变化时把区间延长到确认时刻，这些记录与状态栏采样随即归入该账户；
@@ -821,9 +978,18 @@ export function collect(
   }
 
   const snapshot = skipDefault ? null : readClaudeJson(sources.claudeJson);
+  const configDirToAccount = new Map<string, string>();
   report.claudeJsonRead = snapshot !== null;
   if (snapshot?.account) {
     report.accountUuid = snapshot.account.accountUuid;
+    const defaultConfigDir = resolve(dirname(resolve(sources.projectsDir)));
+    try {
+      if (lstatSync(defaultConfigDir).isDirectory()) {
+        configDirToAccount.set(defaultConfigDir, snapshot.account.accountUuid);
+      }
+    } catch {
+      // 默认目录不存在或不可读时跳过 Span 映射。
+    }
     // 先取凭据修改标记再读原文：两者之间凭据被改写时，下一轮标记不同，会再读一次。
     const version = sources.credential
       ? sources.credential.version(sources.credential.location)
@@ -853,6 +1019,46 @@ export function collect(
     );
     report.reattributed += state.reattribute(since);
   }
+
+  // 先收集各 profile 账户映射，再消费运行期会话 Span，最后读取 Claude Code 会话 JSONL。
+  for (const profile of profiles) {
+    const profileReport = collectProfile(
+      state,
+      sources,
+      profile,
+      report.accountUuid,
+      now,
+      {
+        rejectSymlinkCredentialFile: exclusive,
+        onReadFailure: exclusive
+          ? () => {
+              report.profilesDiscoveryComplete = false;
+              if (!report.uncertainProfileDirs.includes(profile.configDir)) {
+                report.uncertainProfileDirs.push(profile.configDir);
+              }
+            }
+          : undefined,
+      },
+    );
+    report.profiles.push(profileReport);
+    if (profileReport.accountUuid) {
+      const resolvedDir = resolve(profile.configDir);
+      try {
+        if (lstatSync(resolvedDir).isDirectory()) {
+          configDirToAccount.set(resolvedDir, profileReport.accountUuid);
+        }
+      } catch {
+        // 拒绝软链接或不可访问目录进入 Span 映射。
+      }
+    }
+  }
+  consumeClaudeSessionSpans(
+    state,
+    sources.claudeSessionsDir,
+    configDirToAccount,
+    now,
+  );
+
   // 规则或模型映射与上次不同（含早期版本把空档记为未归属）时，按现行规则把已有事件重新归属一次。
   if (state.getMeta(attributionRulesKey) !== rules) {
     report.reattributed += state.reattribute(null, {
@@ -946,20 +1152,17 @@ export function collect(
     }
   }
 
-  for (const profile of profiles)
-    report.profiles.push(
-      collectProfile(state, sources, profile, report.accountUuid, now, {
-        rejectSymlinkCredentialFile: exclusive,
-        onReadFailure: exclusive
-          ? () => {
-              report.profilesDiscoveryComplete = false;
-              if (!report.uncertainProfileDirs.includes(profile.configDir)) {
-                report.uncertainProfileDirs.push(profile.configDir);
-              }
-            }
-          : undefined,
-      }),
-    );
+  // 本轮末尾再增量消费一次并补归属：消除会话 JSONL 先落盘、运行期会话 Span 分片后刷盘的毫秒竞态。
+  consumeClaudeSessionSpans(
+    state,
+    sources.claudeSessionsDir,
+    configDirToAccount,
+    now,
+  );
+  report.reattributed += state.backfillUnattributedBySessionSpans(
+    new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString(),
+  );
+
   // 独占多账户目录完整枚举无错误时上报当前活跃账户集合，供服务端自动归档移出账号、恢复重新加入的账号。
   if (
     exclusive &&

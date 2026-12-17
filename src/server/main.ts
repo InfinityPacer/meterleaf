@@ -283,6 +283,9 @@ async function main() {
             quotaSummaryRevision = currentRevision;
             quotaSummaryDate = todayDate;
           }
+          const attributionIssues = options?.sourceId
+            ? store!.sourceAttributionIssues(options.sourceId, nowIso)
+            : undefined;
           return buildQuotaSummary(
             new Date().toISOString(),
             view.accounts,
@@ -299,6 +302,7 @@ async function main() {
               accountToday: view.view.accountUsage,
               order: store!.accountOrder(),
               grouping: store!.accountGrouping(),
+              attributionIssues,
             },
           );
         }

@@ -181,7 +181,7 @@ describe("模型账户映射", () => {
     state.close();
   });
 
-  test("配置文件中的映射经校验后读出，缺省字段取默认值", () => {
+  test("配置文件中的映射经校验后读出：命中渠道继承定义，未命中渠道缺省字段取默认值", () => {
     const w = workspace();
     const path = join(w.root, "config.json");
     writeFileSync(
@@ -198,6 +198,12 @@ describe("模型账户映射", () => {
             name: "OpenCode Go",
             platform: "opencode-go",
           },
+          {
+            match: "custom-*",
+            id: "custom-api",
+            name: "Custom API",
+            platform: "custom",
+          },
         ],
       }),
     );
@@ -207,6 +213,14 @@ describe("模型账户映射", () => {
         id: "opencode-go",
         name: "OpenCode Go",
         platform: "opencode-go",
+        kind: "subscription",
+        plan: "go",
+      },
+      {
+        match: "custom-*",
+        id: "custom-api",
+        name: "Custom API",
+        platform: "custom",
         kind: "unknown",
         plan: null,
       },
@@ -274,6 +288,7 @@ describe("模型账户映射", () => {
             id: "opencode-go",
             name: "OpenCode Go",
             platform: "opencode-go",
+            kind: "subscription",
           },
         ],
         channelAccounts: [

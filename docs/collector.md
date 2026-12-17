@@ -51,10 +51,10 @@ Claude Code 也可以通过兼容接口使用别家的模型，例如经 OpenCod
 ```
 
 - `match` 是区分大小写的模型名匹配模式，`*` 匹配任意字符，最多 50 条。规则按顺序取第一条命中的，所以也能把某个 `claude-` 模型单独分出去。
-- `id` 是账户在这台电脑来源里的标识，只能用字母、数字、`-` 和 `_`。改 `name` 只改显示名；改 `id` 会把历史用量整体移到新账户。
-- `kind` 可填 `subscription`、`api` 或 `unknown`，省略时为 `unknown`。`plan` 可选，省略时不显示套餐；`platform` 为 `opencode-go` 时填 `go` 或 `go-plus`，页面显示为 Go 或 Go Plus。
+- `id` 是账户在这台电脑来源里的标识，只能用字母、数字、`-` 和 `_`。改 `name` 只改显示名；改 `id` 会把历史用量整体移到新账户。当 `id` 命中生效的基础渠道规则（自定义 `channelAccounts` 或内置默认规则，例如 `codex`、`opencode-go`、`commandcode`）时，可简写为 `{"match": "codex/*", "id": "codex"}`，省略的 `name`、`platform`、`kind`、`plan` 自动继承该渠道规则；未命中任何渠道规则时仍须显式提供 `name` 与 `platform`，且省略的 `kind` 默认为 `unknown`、`plan` 默认为 `null`。
+- `kind` 可填 `subscription`、`api` 或 `unknown`。`plan` 可选，省略时不显示套餐；`platform` 为 `opencode-go` 时填 `go` 或 `go-plus`，页面显示为 Go 或 Go Plus。
 
-保存后下一次同步生效，不需要重启后台任务。映射有变化时，采集器会把已经推送过的用量按新映射重新归属并补推一次，服务端的报表随之更新。`meterleaf-collector status` 会列出当前的映射。
+保存后下一次同步生效，不需要重启后台任务。映射有变化时，采集器会把已经推送过的用量按新映射重新归属并补推一次，服务端的报表随之更新。`meterleaf-collector status` 会列出当前的映射，并在存在未映射模型时提示「其他模型待映射」。
 
 想在 Meterleaf 里看到 OpenCode Go 的额度，需要在服务端单独配置 Go 的 Key，见[部署指南](deployment.md#opencode-go-额度可选)。采集器本身不读取 Go 的 Key，也不调用 Go 的接口；采集器唯一会主动访问的供应商接口是 [Command Code 额度](#command-code-额度)。
 
@@ -385,7 +385,7 @@ meterleaf-collector statusline-cache ~/.cache/claude-statusline/rate-limits.tsv
 
 ## 日常查看与排障
 
-`meterleaf-collector status` 显示同步进度、待发送数量、最近一次成功或失败的原因、各 Antigravity 实例与 omp 的额度刷新状态、Command Code 额度的读取状态，以及账户归属情况，不会显示密钥。
+`meterleaf-collector status` 显示同步进度、待发送数量、最近一次成功或失败的原因、各 Antigravity 实例与 omp 的额度刷新状态、Command Code 额度的读取状态，以及账户归属与异常诊断（`其他模型待映射` 与 `近 24 小时未归属`），不会显示密钥。归属诊断优先展示服务端最新 `quota-summary.json` 中本来源的真实残留（忽略已归档、隐藏或合并的账户）；离线时回退本地 `state.sqlite`，并自动排除已收到本机 OTEL 记录的请求与 30 秒暂扣期内的事件，避免多账号目录模式下产生误报。
 
 - **网络不通或 Meterleaf 暂停**：未送达的数据保存在本机，恢复后自动补发，不会重复计数。OTEL 请求归属也走同一个队列，等待期间 `status` 的 `OTEL` 数量会逐渐增加。
 - **账户归属没有按 OTEL 更新**：先看 `status` 里 OTEL 中继是否显示「已启用」，再确认 `status` 的 `OTEL` 数量在请求后增加。数量长期不变时，检查 `settings.json` 的地址端口与采集器 `config.json` 的 `otelRelay.port` 是否一致，以及该端口是否被其他程序占用。中继成功接收时不逐条刷屏写日志，只记录启停、队列超限丢弃和写库异常，推送条数随 `sync` 日志与 `status` 展示。

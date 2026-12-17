@@ -144,19 +144,22 @@ export function registerIngestRoutes(
 export function registerQuotaSummaryRoute(
   app: FastifyInstance,
   keys: readonly IngestKey[],
-  read: (options?: { activeRefresh?: boolean }) => Promise<QuotaSummary>,
+  read: (options?: {
+    activeRefresh?: boolean;
+    sourceId?: string;
+  }) => Promise<QuotaSummary>,
 ) {
   if (!keys.length) return;
   app.get<{ Querystring: { refresh?: string } }>(
     QUOTA_SUMMARY_PATH,
     async (request, reply) => {
       reply.header("Cache-Control", "no-store");
-      if (!matchIngestKey(request.headers.authorization, keys))
-        return reply.code(401).send({ error: "invalid ingest key" });
+      const key = matchIngestKey(request.headers.authorization, keys);
+      if (!key) return reply.code(401).send({ error: "invalid ingest key" });
       const activeRefresh =
         request.query.refresh === "1" || request.query.refresh === "true";
       try {
-        return await read({ activeRefresh });
+        return await read({ activeRefresh, sourceId: key.sourceId });
       } catch (error) {
         if (
           (error as { code?: unknown } | null)?.code === "ERR_REPORT_BUILDING"
