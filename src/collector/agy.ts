@@ -1320,30 +1320,40 @@ function effectiveAgyPlan(
   return observed;
 }
 
+interface PoolAccountEntry {
+  dir: string;
+  isDefault: boolean;
+}
+
 interface PoolAccountsInspection {
   /** 清单文件是否成功读取且结构合法；为 false 时不能据此推断池成员已移出。 */
   ok: boolean;
   activeDirs: string[];
   inactiveDirs: string[];
-  /** 账号池条目真实目录（canonicalDir）到池内账户 id 的映射，用于读取同目录 routing-state.json 套餐缓存。 */
+  activeEntries: PoolAccountEntry[];
+  inactiveEntries: PoolAccountEntry[];
+  /** 账号池条目真实目录（canonicalDir）到池内账户 id 的映射，用于读取同目录 routing-state.json 与 quota-cache.json 缓存。 */
   accountIdByDir: Map<string, string>;
 }
 
-/** 从账号池清单文件（accounts.json）解析启用且就绪与已暂停/移出的非默认实例目录列表。 */
+/** 从账号池清单文件（accounts.json）解析启用且就绪与已暂停/移出的实例目录列表（含池内显式登记的默认实例）。 */
 function inspectPoolAccountsFile(
   poolAccountsFile: string,
   geminiDir: string,
 ): PoolAccountsInspection {
+  const empty = (): PoolAccountsInspection => ({
+    ok: false,
+    activeDirs: [],
+    inactiveDirs: [],
+    activeEntries: [],
+    inactiveEntries: [],
+    accountIdByDir: new Map(),
+  });
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(poolAccountsFile, "utf8"));
   } catch {
-    return {
-      ok: false,
-      activeDirs: [],
-      inactiveDirs: [],
-      accountIdByDir: new Map(),
-    };
+    return empty();
   }
   const list = Array.isArray(parsed)
     ? parsed
@@ -1352,15 +1362,11 @@ function inspectPoolAccountsFile(
         Array.isArray((parsed as { accounts?: unknown }).accounts)
       ? (parsed as { accounts: unknown[] }).accounts
       : null;
-  if (!list)
-    return {
-      ok: false,
-      activeDirs: [],
-      inactiveDirs: [],
-      accountIdByDir: new Map(),
-    };
+  if (!list) return empty();
   const activeDirs: string[] = [];
   const inactiveDirs: string[] = [];
+  const activeEntries: PoolAccountEntry[] = [];
+  const inactiveEntries: PoolAccountEntry[] = [];
   const accountIdByDir = new Map<string, string>();
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
@@ -1372,7 +1378,6 @@ function inspectPoolAccountsFile(
       removedAt?: unknown;
       appDataDir?: unknown;
     };
-    if (record.kind === "default") continue;
     if (
       typeof record.appDataDir !== "string" ||
       record.appDataDir.trim() === ""
@@ -1381,22 +1386,47 @@ function inspectPoolAccountsFile(
     const resolved = record.appDataDir.startsWith("/")
       ? resolve(record.appDataDir)
       : resolve(geminiDir, record.appDataDir);
-    // 严格排除默认目录 antigravity-cli，防止误采非池实例。
-    if (basename(resolved) === "antigravity-cli") continue;
+    const isDefault = record.kind === "default";
+    if (isDefault) {
+      // 默认账号条目必须指向当前 geminiDir 下的 antigravity-cli，防止畸形清单绕过额外实例的令牌校验或引入外部路径。
+      const expectedDefaultRealDir = canonicalDir(
+        resolve(geminiDir, "antigravity-cli"),
+      );
+      if (
+        basename(resolved) !== "antigravity-cli" ||
+        basename(canonicalDir(resolved)) !== "antigravity-cli" ||
+        canonicalDir(resolved) !== expectedDefaultRealDir
+      ) {
+        continue;
+      }
+    } else {
+      // 非默认条目严格排除默认目录 antigravity-cli，防止误采非池实例。
+      if (basename(resolved) === "antigravity-cli") continue;
+    }
     if (typeof record.id === "string" && record.id.trim() !== "") {
       accountIdByDir.set(canonicalDir(resolved), record.id.trim());
     }
+    const entry: PoolAccountEntry = { dir: resolved, isDefault };
     if (
       record.enabled === true &&
       record.status === "ready" &&
       !record.removedAt
     ) {
       activeDirs.push(resolved);
+      activeEntries.push(entry);
     } else {
       inactiveDirs.push(resolved);
+      inactiveEntries.push(entry);
     }
   }
-  return { ok: true, activeDirs, inactiveDirs, accountIdByDir };
+  return {
+    ok: true,
+    activeDirs,
+    inactiveDirs,
+    activeEntries,
+    inactiveEntries,
+    accountIdByDir,
+  };
 }
 
 /** 读取账号池同目录 routing-state.json 中已缓存的套餐元数据（只读，缺失或损坏时静默返回空表）。 */
@@ -1652,17 +1682,111 @@ export function hasAgyExpiredQuota(state: CollectorState): boolean {
   }
 }
 
-/** 从账号池清单文件（accounts.json）读取当前启用且就绪的非默认实例目录列表；文件缺失或损坏时返回空数组。 */
-function readPoolAppDataDirs(
+/**
+ * 读取账号池同目录 quota-cache.json（email）与 routing-state.json（lastKnownEmail）中的账号标签。
+ * 完整邮箱仅在内存中通过 agyLabelFromEmail 归一化为安全标签，不保存也不上传。
+ */
+function readPoolCachedLabels(
+  poolAccountsFile: string,
+  accountIdByDir: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (accountIdByDir.size === 0) return result;
+  const dirPath = dirname(poolAccountsFile);
+  let quotaEntries: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(dirPath, "quota-cache.json"), "utf8"),
+    ) as unknown;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { entries?: unknown }).entries === "object" &&
+      (parsed as { entries?: unknown }).entries !== null &&
+      !Array.isArray((parsed as { entries?: unknown }).entries)
+    ) {
+      quotaEntries = (parsed as { entries: Record<string, unknown> }).entries;
+    }
+  } catch {
+    // 缺失或损坏时继续尝试 routing-state.json。
+  }
+  let routingAccounts: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(dirPath, "routing-state.json"), "utf8"),
+    ) as unknown;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { accounts?: unknown }).accounts === "object" &&
+      (parsed as { accounts?: unknown }).accounts !== null &&
+      !Array.isArray((parsed as { accounts?: unknown }).accounts)
+    ) {
+      routingAccounts = (parsed as { accounts: Record<string, unknown> })
+        .accounts;
+    }
+  } catch {
+    // 缺失或损坏时忽略。
+  }
+  const labelFromRawEmail = (value: unknown): string | null => {
+    if (typeof value !== "string" || !value.includes("@")) return null;
+    return agyLabelFromEmail(value.trim());
+  };
+  for (const [dir, accountId] of accountIdByDir) {
+    let label: string | null = null;
+    if (quotaEntries && Object.hasOwn(quotaEntries, accountId)) {
+      const item = quotaEntries[accountId];
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        label = labelFromRawEmail((item as { email?: unknown }).email);
+      }
+    }
+    if (
+      !label &&
+      routingAccounts &&
+      Object.hasOwn(routingAccounts, accountId)
+    ) {
+      const item = routingAccounts[accountId];
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        label = labelFromRawEmail(
+          (item as { lastKnownEmail?: unknown }).lastKnownEmail,
+        );
+      }
+    }
+    if (label) result.set(dir, label);
+  }
+  return result;
+}
+
+/** 账号池模式下按需读取池目录到标签的缓存映射；未配置池清单或清单不可读时返回空表。 */
+function loadPoolLabelsForSources(
+  sources: Pick<AgyReaderSources, "conversationsDir" | "poolAccountsFile">,
+): Map<string, string> {
+  if (!sources.poolAccountsFile) return new Map();
+  const defaultGeminiDir = dirname(dirname(resolve(sources.conversationsDir)));
+  const poolMeta = inspectPoolAccountsFile(
+    sources.poolAccountsFile,
+    defaultGeminiDir,
+  );
+  if (!poolMeta.ok) return new Map();
+  return readPoolCachedLabels(
+    sources.poolAccountsFile,
+    poolMeta.accountIdByDir,
+  );
+}
+
+/** 从账号池清单文件（accounts.json）读取当前启用且就绪的实例条目列表；文件缺失或损坏时返回空数组。 */
+function readPoolAppDataEntries(
   poolAccountsFile: string,
   geminiDir: string,
-): string[] {
-  return inspectPoolAccountsFile(poolAccountsFile, geminiDir).activeDirs;
+): PoolAccountEntry[] {
+  return inspectPoolAccountsFile(poolAccountsFile, geminiDir).activeEntries;
 }
 
 /**
  * 列出所有需要扫描的 Antigravity CLI 实例。
- * - 若配置了 poolAccountsFile 或 appDataDirs，则仅采集对应显式/在池非默认实例，不扫描默认目录与其他同级目录；
+ * - 若配置了 poolAccountsFile 或 appDataDirs，则仅采集对应显式/在池实例（poolAccountsFile 中启用的 default 实例纳入采集，appDataDirs 与非 default 条目仍排除默认目录及软链接别名）；
  * - 否则默认实例取 sources.conversationsDir，位于 <geminiDir>/antigravity-cli/conversations 时自动发现同级已登录额外实例。
  */
 function discoverRawAgyInstances(
@@ -1692,20 +1816,48 @@ function discoverRawAgyInstances(
     const homeDefaultRealAppDataDir = sources.defaultGeminiDir
       ? canonicalDir(join(resolve(sources.defaultGeminiDir), "antigravity-cli"))
       : null;
-    const rawCandidates: string[] = [];
+    const rawCandidates: PoolAccountEntry[] = [];
     if (sources.poolAccountsFile) {
       rawCandidates.push(
-        ...readPoolAppDataDirs(sources.poolAccountsFile, geminiDir),
+        ...readPoolAppDataEntries(sources.poolAccountsFile, geminiDir),
       );
     }
     for (const dir of sources.appDataDirs ?? []) {
-      rawCandidates.push(resolve(dir));
+      rawCandidates.push({ dir: resolve(dir), isDefault: false });
     }
     const seenRealDirs = new Set<string>();
     const usedIds = new Set<string>();
     const instances: AgyInstance[] = [];
-    for (const dir of rawCandidates) {
-      const resolved = resolve(dir);
+    for (const candidate of rawCandidates) {
+      const resolved = resolve(candidate.dir);
+      if (candidate.isDefault) {
+        if (basename(resolved) !== "antigravity-cli") continue;
+        try {
+          if (!statSync(resolved).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        const realDir = canonicalDir(resolved);
+        if (
+          basename(realDir) !== "antigravity-cli" ||
+          (realDir !== defaultRealAppDataDir &&
+            (homeDefaultRealAppDataDir === null ||
+              realDir !== homeDefaultRealAppDataDir))
+        ) {
+          continue;
+        }
+        if (seenRealDirs.has(realDir)) continue;
+        seenRealDirs.add(realDir);
+        // 默认实例在 macOS 上可通过系统 Keychain 登录，目录下没有 OAuth 令牌文件也允许采集。
+        instances.push({
+          id: null,
+          profileName: null,
+          appDataDir: realDir,
+          geminiDir: dirname(realDir),
+          conversationsDir: join(realDir, "conversations"),
+        });
+        continue;
+      }
       if (basename(resolved) === "antigravity-cli") continue;
       try {
         if (!statSync(resolved).isDirectory()) continue;
@@ -1912,8 +2064,8 @@ interface AgyTurnAttribution {
   label: string;
   profileName: string | null;
   instanceId: string | null;
-  /** 2 = 实际发送用户消息（轮次级），1 = 创建/加载会话（会话级）。 */
-  priority: 1 | 2;
+  /** 2 = 实际发送用户消息（轮次级），1 = 创建/加载会话（会话级），0 = 实例认证登录事件（时间线级）。 */
+  priority: 0 | 1 | 2;
 }
 
 const glogLineRe = /^[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3,6})\s/;
@@ -2067,7 +2219,12 @@ interface CachedSharedLogEvent {
   label: string;
   profileName: string | null;
   instanceId?: string | null;
-  priority: 1 | 2;
+  priority: 0 | 1 | 2;
+}
+
+interface IndexedConversationLogs {
+  byConv: Map<string, AgyTurnAttribution[]>;
+  authByInstance: Map<string | null, AgyTurnAttribution[]>;
 }
 
 /** 轻量枚举实例当前存在的日志文件路径（不读取正文），用于共享日志缓存裁剪。 */
@@ -2121,9 +2278,10 @@ function indexSharedConversationLogs(
   conversationIds: ReadonlySet<string>,
   presentLogPaths: Set<string>,
   logFileOps?: Partial<SharedLogFileOps>,
-): Map<string, AgyTurnAttribution[]> {
+): IndexedConversationLogs {
   const index = new Map<string, AgyTurnAttribution[]>();
-  if (conversationIds.size === 0) return index;
+  const authByInstance = new Map<string | null, AgyTurnAttribution[]>();
+  if (conversationIds.size === 0) return { byConv: index, authByInstance };
   const ops: SharedLogFileOps = {
     openSync,
     fstatSync,
@@ -2163,7 +2321,8 @@ function indexSharedConversationLogs(
       }
     }
 
-    const defaultLabelKey = `${instance.id ?? ""}\0${defaultLabel ?? ""}`;
+    // v2 缓存格式包含 priority=0 的实例认证时间线事件，带前缀自动平滑刷新旧缓存。
+    const defaultLabelKey = `v2\0${instance.id ?? ""}\0${defaultLabel ?? ""}`;
     for (const candidate of candidateFiles) {
       const filePath = candidate.path;
       presentLogPaths.add(filePath);
@@ -2178,9 +2337,7 @@ function indexSharedConversationLogs(
         try {
           const parsed = JSON.parse(cached.events) as CachedSharedLogEvent[];
           for (const ev of parsed) {
-            if (!conversationIds.has(ev.convId)) continue;
-            const list = index.get(ev.convId) ?? [];
-            list.push({
+            const attribution: AgyTurnAttribution = {
               minAtMs: ev.minAtMs,
               maxAtMs: ev.maxAtMs,
               label: ev.label,
@@ -2188,7 +2345,16 @@ function indexSharedConversationLogs(
               instanceId:
                 ev.instanceId !== undefined ? ev.instanceId : instance.id,
               priority: ev.priority,
-            });
+            };
+            if (ev.priority === 0) {
+              const authList = authByInstance.get(instance.id) ?? [];
+              authList.push(attribution);
+              authByInstance.set(instance.id, authList);
+              continue;
+            }
+            if (!conversationIds.has(ev.convId)) continue;
+            const list = index.get(ev.convId) ?? [];
+            list.push(attribution);
             index.set(ev.convId, list);
           }
           continue;
@@ -2244,7 +2410,7 @@ function indexSharedConversationLogs(
         lineIdx: number;
         convId: string;
         label: string;
-        priority: 1 | 2;
+        priority: 0 | 1 | 2;
         cands: number[];
       }[] = [];
       let hasAmbiguous = false;
@@ -2254,7 +2420,25 @@ function indexSharedConversationLogs(
         const auth = oauthLineRe.exec(line);
         if (auth?.[1]) {
           const parsedLabel = agyLabelFromEmail(auth[1]);
-          if (parsedLabel) currentLabel = parsedLabel;
+          if (parsedLabel) {
+            currentLabel = parsedLabel;
+            const cands = parseGlogTimestampCandidatesMs(
+              line,
+              anchorYear,
+              anchorMonth,
+              anchorFromStart,
+            );
+            if (cands && cands.length > 0) {
+              if (cands.length > 1) hasAmbiguous = true;
+              pending.push({
+                lineIdx,
+                convId: "",
+                label: parsedLabel,
+                priority: 0,
+                cands,
+              });
+            }
+          }
           continue;
         }
         if (!currentLabel) continue;
@@ -2303,16 +2487,23 @@ function indexSharedConversationLogs(
           priority: item.priority,
         };
         fileEvents.push(ev);
-        if (!conversationIds.has(item.convId)) continue;
-        const list = index.get(item.convId) ?? [];
-        list.push({
+        const attribution: AgyTurnAttribution = {
           minAtMs: ev.minAtMs,
           maxAtMs: ev.maxAtMs,
           label: ev.label,
           profileName: ev.profileName,
           instanceId: instance.id,
           priority: ev.priority,
-        });
+        };
+        if (ev.priority === 0) {
+          const authList = authByInstance.get(instance.id) ?? [];
+          authList.push(attribution);
+          authByInstance.set(instance.id, authList);
+          continue;
+        }
+        if (!conversationIds.has(item.convId)) continue;
+        const list = index.get(item.convId) ?? [];
+        list.push(attribution);
         index.set(item.convId, list);
       }
       pendingCacheWrites.push({
@@ -2340,7 +2531,10 @@ function indexSharedConversationLogs(
         a.priority - b.priority,
     );
   }
-  return index;
+  for (const list of authByInstance.values()) {
+    list.sort((a, b) => a.maxAtMs - b.maxAtMs || a.minAtMs - b.minAtMs);
+  }
+  return { byConv: index, authByInstance };
 }
 
 /**
@@ -2383,6 +2577,42 @@ function resolveSharedTurnAttribution(
     : null;
 }
 
+/**
+ * 单实例（例如默认 ~/.gemini/antigravity-cli）历史上可能先后登录过多个 Google 账号：
+ * 取 `maxAtMs <= occurredAtMs` 的最近一次认证事件作为归属依据。
+ * 若最后一条认证日志早于请求时刻且其账号已不等于当前登录账号（说明最新换号后的日志缺失），
+ * 不将过期日志延续到新请求，返回 null 回退到当前登录账号。
+ */
+function resolveAuthTimelineAttribution(
+  authEvents: readonly AgyTurnAttribution[] | undefined,
+  occurredAtMs: number,
+  currentLabel: string | null,
+): string | null {
+  if (
+    !authEvents ||
+    authEvents.length === 0 ||
+    !Number.isFinite(occurredAtMs)
+  ) {
+    return null;
+  }
+  let matched: AgyTurnAttribution | null = null;
+  for (const event of authEvents) {
+    if (event.maxAtMs > occurredAtMs) break;
+    matched = event;
+  }
+  if (!matched) return null;
+  const lastAuth = authEvents[authEvents.length - 1]!;
+  if (
+    matched === lastAuth &&
+    currentLabel &&
+    lastAuth.label !== currentLabel &&
+    occurredAtMs > lastAuth.maxAtMs
+  ) {
+    return null;
+  }
+  return matched.label;
+}
+
 function canonicalDir(path: string): string {
   try {
     return realpathSync(path);
@@ -2393,19 +2623,30 @@ function canonicalDir(path: string): string {
 
 /**
  * 解析单个 Antigravity CLI 实例对应的账号标签：
- * - 额外实例优先读自身的 antigravity-oauth-token，再读 current-account-<profile>，最后回退到日志，
+ * - 额外实例优先读自身的 antigravity-oauth-token，再读 current-account-<profile>、账号池缓存邮箱，最后回退到日志，
  *   绝不回退到默认实例的 current-account，避免未登录或刚创建的额外目录串号到默认账户；
- * - 默认实例优先读 current-account，再回退到自身的令牌、日志或单一 quota-<label>.tsv。
+ * - 默认实例在账号池模式下优先复用令牌文件与池缓存邮箱（兼容 Keychain 登录且无状态栏缓存），否则优先读 current-account、令牌、日志或单一 quota-<label>.tsv。
  */
 function resolveInstanceLabel(
   instance: AgyInstance,
   statuslineDir: string,
+  poolLabel: string | null = null,
 ): string | null {
   if (instance.profileName !== null) {
     return (
       labelFromOAuthTokenFile(instance.appDataDir) ??
       readAgyCurrentAccount(statuslineDir, instance.id) ??
+      poolLabel ??
       labelFromAppDataLogs(instance.appDataDir)
+    );
+  }
+  if (poolLabel) {
+    return (
+      labelFromOAuthTokenFile(instance.appDataDir) ??
+      poolLabel ??
+      readAgyCurrentAccount(statuslineDir, null) ??
+      labelFromAppDataLogs(instance.appDataDir) ??
+      activeAgyLabel(statuslineDir)
     );
   }
   return (
@@ -2432,8 +2673,13 @@ export function agyInstanceAccounts(
   key: string | null;
   account: string | null;
 }[] {
+  const poolLabels = loadPoolLabelsForSources(sources);
   return discoverAgyInstances(sources).map((instance) => {
-    const label = resolveInstanceLabel(instance, sources.statuslineDir);
+    const label = resolveInstanceLabel(
+      instance,
+      sources.statuslineDir,
+      poolLabels.get(canonicalDir(instance.appDataDir)) ?? null,
+    );
     return {
       appDataDir: instance.appDataDir,
       profile: instance.profileName,
@@ -2458,9 +2704,14 @@ export function agyAllowedQuotaLabels(
   >,
 ): Set<string> | null {
   if (!isAgyExplicitScope(sources)) return null;
+  const poolLabels = loadPoolLabelsForSources(sources);
   const labels = new Set<string>();
   for (const instance of discoverAgyInstances(sources)) {
-    const label = resolveInstanceLabel(instance, sources.statuslineDir);
+    const label = resolveInstanceLabel(
+      instance,
+      sources.statuslineDir,
+      poolLabels.get(canonicalDir(instance.appDataDir)) ?? null,
+    );
     if (label) labels.add(label);
   }
   return labels;
@@ -2770,6 +3021,7 @@ function agyResponseIdentity(decoded: DecodedAgyGenMetadata): string | null {
 }
 
 const agyResponseDedupMetaKey = "agy_response_dedup_v1";
+const agyLogAttributionMetaKey = "agy_log_attribution_v1";
 
 /**
  * 读取一轮 Antigravity 状态栏额度缓存与本地会话数据库。
@@ -2809,17 +3061,12 @@ export function readAgy(
     pruneExcludedAgyRefreshMeta(state, excludedInstances);
   }
 
-  const instanceLabels = new Map<AgyInstance, string | null>();
-  for (const instance of instances) {
-    instanceLabels.set(
-      instance,
-      resolveInstanceLabel(instance, sources.statuslineDir),
-    );
-  }
-  // 账号池模式下顺带只读同目录 routing-state.json（套餐缓存）与 quota-cache.json（额度缓存），零进程开销。
+  // 账号池模式下顺带只读同目录 routing-state.json（套餐/邮箱缓存）与 quota-cache.json（额度/邮箱缓存），零进程开销。
   let plansUpdated = false;
   let poolMeta: PoolAccountsInspection | null = null;
-  const poolQuotaByLabel = new Map<string, AgyQuotaCache>();
+  let poolLabels: ReadonlyMap<string, string> = new Map();
+  let cachedTiers: ReadonlyMap<string, string> = new Map();
+  let cachedQuotas: ReadonlyMap<string, PoolQuotaEntryRaw> = new Map();
   if (sources.poolAccountsFile) {
     const defaultGeminiDir = dirname(
       dirname(resolve(sources.conversationsDir)),
@@ -2829,34 +3076,53 @@ export function readAgy(
       defaultGeminiDir,
     );
     if (poolMeta.ok) {
-      const cachedTiers = readPoolRoutingTiers(
+      poolLabels = readPoolCachedLabels(
         sources.poolAccountsFile,
         poolMeta.accountIdByDir,
       );
-      const cachedQuotas = readPoolQuotaEntries(
+      cachedTiers = readPoolRoutingTiers(
         sources.poolAccountsFile,
         poolMeta.accountIdByDir,
       );
-      for (const instance of instances) {
-        const label = instanceLabels.get(instance);
-        if (!label) continue;
-        const realDir = canonicalDir(instance.appDataDir);
-        const tierPlan = cachedTiers.get(realDir);
-        if (tierPlan && plans[label] !== tierPlan) {
-          plans[label] = tierPlan;
-          plansUpdated = true;
-        }
-        const rawPoolQuota = cachedQuotas.get(realDir);
-        if (rawPoolQuota) {
-          const built = buildPoolQuotaCacheForLabel(label, rawPoolQuota, now);
-          if (built) {
-            const existing = poolQuotaByLabel.get(label);
-            if (
-              !existing ||
-              Date.parse(built.sampledAt) > Date.parse(existing.sampledAt)
-            ) {
-              poolQuotaByLabel.set(label, built);
-            }
+      cachedQuotas = readPoolQuotaEntries(
+        sources.poolAccountsFile,
+        poolMeta.accountIdByDir,
+      );
+    }
+  }
+
+  const instanceLabels = new Map<AgyInstance, string | null>();
+  for (const instance of instances) {
+    instanceLabels.set(
+      instance,
+      resolveInstanceLabel(
+        instance,
+        sources.statuslineDir,
+        poolLabels.get(canonicalDir(instance.appDataDir)) ?? null,
+      ),
+    );
+  }
+  const poolQuotaByLabel = new Map<string, AgyQuotaCache>();
+  if (poolMeta?.ok) {
+    for (const instance of instances) {
+      const label = instanceLabels.get(instance);
+      if (!label) continue;
+      const realDir = canonicalDir(instance.appDataDir);
+      const tierPlan = cachedTiers.get(realDir);
+      if (tierPlan && plans[label] !== tierPlan) {
+        plans[label] = tierPlan;
+        plansUpdated = true;
+      }
+      const rawPoolQuota = cachedQuotas.get(realDir);
+      if (rawPoolQuota) {
+        const built = buildPoolQuotaCacheForLabel(label, rawPoolQuota, now);
+        if (built) {
+          const existing = poolQuotaByLabel.get(label);
+          if (
+            !existing ||
+            Date.parse(built.sampledAt) > Date.parse(existing.sampledAt)
+          ) {
+            poolQuotaByLabel.set(label, built);
           }
         }
       }
@@ -3047,6 +3313,9 @@ export function readAgy(
   const needsResponseBackfill =
     state.getMeta(agyResponseDedupMetaKey) !== "1" &&
     state.hasSourceUsage("agy");
+  const needsAttributionBackfill =
+    state.getMeta(agyLogAttributionMetaKey) !== "1" &&
+    state.hasSourceUsage("agy");
 
   for (const group of groups.values()) {
     group.dbPaths.sort();
@@ -3099,6 +3368,7 @@ export function readAgy(
       const saved = state.agyFile(path);
       if (
         !needsResponseBackfill &&
+        !needsAttributionBackfill &&
         saved &&
         saved.inode === inode &&
         saved.size === stat.size &&
@@ -3197,26 +3467,27 @@ export function readAgy(
     }
 
     let sharedTurnIndex: Map<string, AgyTurnAttribution[]> | null = null;
-    if (isShared) {
-      if (loadedDbs.length > 0) {
-        const dirtyConvIds = new Set(
-          loadedDbs.map((entry) => entry.item.conversationId),
-        );
-        sharedTurnIndex = indexSharedConversationLogs(
-          state,
-          group.members,
-          dirtyConvIds,
-          allSharedLogPaths,
-          logFileOps,
-        );
-      } else {
-        // 即使本轮 DB 无变化，也轻量收集当前活跃共享成员的日志路径，确保已移出成员的共享日志缓存立即清理。
-        for (const { instance: memberInstance } of group.members) {
-          for (const logPath of listInstanceLogPaths(
-            memberInstance.appDataDir,
-          )) {
-            allSharedLogPaths.add(logPath);
-          }
+    let instanceAuthEvents: AgyTurnAttribution[] | undefined;
+    if (loadedDbs.length > 0) {
+      const dirtyConvIds = new Set(
+        loadedDbs.map((entry) => entry.item.conversationId),
+      );
+      const indexed = indexSharedConversationLogs(
+        state,
+        group.members,
+        dirtyConvIds,
+        allSharedLogPaths,
+        logFileOps,
+      );
+      sharedTurnIndex = indexed.byConv;
+      if (!isShared) {
+        instanceAuthEvents = indexed.authByInstance.get(instance.id);
+      }
+    } else {
+      // 即使本轮 DB 无变化，也轻量收集当前活跃成员的日志路径，确保缓存只清理已移出成员的日志。
+      for (const { instance: memberInstance } of group.members) {
+        for (const logPath of listInstanceLogPaths(memberInstance.appDataDir)) {
+          allSharedLogPaths.add(logPath);
         }
       }
     }
@@ -3281,10 +3552,21 @@ export function readAgy(
             continue;
           }
 
-          const sharedHit = isShared
-            ? resolveSharedTurnAttribution(turnEvents, Date.parse(occurredAt))
-            : null;
-          const resolvedLabel = sharedHit?.label ?? instanceAccount;
+          const occurredAtMs = Date.parse(occurredAt);
+          const sharedHit = resolveSharedTurnAttribution(
+            turnEvents,
+            occurredAtMs,
+          );
+          const timelineLabel =
+            !isShared && !sharedHit
+              ? resolveAuthTimelineAttribution(
+                  instanceAuthEvents,
+                  occurredAtMs,
+                  instanceAccount,
+                )
+              : null;
+          const resolvedLabel =
+            sharedHit?.label ?? timelineLabel ?? instanceAccount;
           const resolvedInstanceId = sharedHit
             ? sharedHit.instanceId
             : instance.id;
@@ -3298,6 +3580,22 @@ export function readAgy(
           }
 
           const accountExternalId = agyAccountId(resolvedLabel);
+          if (
+            resolvedLabel !== instanceAccount &&
+            !state.account(accountExternalId)
+          ) {
+            const historicalAccounts = agyAccountsForLabel(
+              resolvedLabel,
+              effectiveAgyPlan(
+                plans[resolvedLabel] ?? null,
+                sources.defaultPlan,
+              ),
+            );
+            state.upsertAccount(historicalAccounts.account);
+            for (const legacy of historicalAccounts.legacy) {
+              state.upsertAccount(legacy);
+            }
+          }
           const uniqueKey = JSON.stringify([
             conversationId,
             row.idx,
@@ -3331,9 +3629,16 @@ export function readAgy(
             tokens: extracted.tokens,
             metadata,
           };
-          if (state.recordAgyUsage(usage, agyResponseIdentity(decoded))) {
+          const responseKey = agyResponseIdentity(decoded);
+          if (state.recordAgyUsage(usage, responseKey)) {
             report.recorded += 1;
             dirtyProfiles.add(resolvedInstanceId);
+          } else if (needsAttributionBackfill) {
+            state.reattributeAgyUsage(
+              usage,
+              responseKey,
+              instanceAccount ? agyAccountId(instanceAccount) : null,
+            );
           }
         }
 
@@ -3359,6 +3664,15 @@ export function readAgy(
     !report.skipped["(缺失账户)"]
   ) {
     state.setMeta(agyResponseDedupMetaKey, "1");
+  }
+  if (
+    state.getMeta(agyLogAttributionMetaKey) !== "1" &&
+    instances.length > 0 &&
+    !preserveCursorsOnUnreadable &&
+    report.unreadable === 0 &&
+    !report.skipped["(缺失账户)"]
+  ) {
+    state.setMeta(agyLogAttributionMetaKey, "1");
   }
 
   if (!preserveCursorsOnUnreadable) {
@@ -3390,26 +3704,40 @@ export function readAgy(
         return report;
       }
       const inactiveLabels = new Set<string>();
-      for (const dir of poolInfo.inactiveDirs) {
-        const resolved = resolve(dir);
+      for (const entry of poolInfo.inactiveEntries) {
+        const resolved = resolve(entry.dir);
         const realDir = canonicalDir(resolved);
         const dirName = basename(realDir);
-        if (!AGY_EXTRA_DIR_NAME_RE.test(dirName)) continue;
-        const profileName = dirName.slice("antigravity-cli-".length);
-        const id = computeInstanceId(
-          profileName,
-          realDir,
-          defaultRealGeminiDir,
-        );
-        const label = resolveInstanceLabel(
-          {
+        let inactiveInstance: AgyInstance;
+        if (entry.isDefault) {
+          if (dirName !== "antigravity-cli") continue;
+          inactiveInstance = {
+            id: null,
+            profileName: null,
+            appDataDir: realDir,
+            geminiDir: dirname(realDir),
+            conversationsDir: join(realDir, "conversations"),
+          };
+        } else {
+          if (!AGY_EXTRA_DIR_NAME_RE.test(dirName)) continue;
+          const profileName = dirName.slice("antigravity-cli-".length);
+          const id = computeInstanceId(
+            profileName,
+            realDir,
+            defaultRealGeminiDir,
+          );
+          inactiveInstance = {
             id,
             profileName,
             appDataDir: realDir,
             geminiDir: dirname(realDir),
             conversationsDir: join(realDir, "conversations"),
-          },
+          };
+        }
+        const label = resolveInstanceLabel(
+          inactiveInstance,
           sources.statuslineDir,
+          poolLabels.get(realDir) ?? null,
         );
         if (label && !activeLabels.has(label)) inactiveLabels.add(label);
       }
@@ -3918,6 +4246,7 @@ async function maybeRefreshInstanceQuota(
   now: Date,
   options: AgyRefreshOptions,
   poolQuotaRaw?: PoolQuotaEntryRaw | null,
+  poolLabel: string | null = null,
 ): Promise<AgyQuotaRefreshResult> {
   const skipped: AgyQuotaRefreshResult = {
     attempted: false,
@@ -3959,7 +4288,11 @@ async function maybeRefreshInstanceQuota(
       if (nowMs >= lastMs && nowMs < effectiveNextMs) return skipped;
     }
   }
-  const label = resolveInstanceLabel(instance, sources.statuslineDir);
+  const label = resolveInstanceLabel(
+    instance,
+    sources.statuslineDir,
+    poolLabel,
+  );
   if (label) {
     // 账号池同目录 quota-cache.json 或终端状态栏在最小冷却窗口（50 分钟）内刚写过有效缓存时直接复用，不重复启动 agy。
     if (poolQuotaRaw) {
@@ -4044,6 +4377,7 @@ export async function maybeRefreshAgyQuota(
     }
   }
   let poolQuotas: ReadonlyMap<string, PoolQuotaEntryRaw> = new Map();
+  let poolLabels: ReadonlyMap<string, string> = new Map();
   if (sources.poolAccountsFile) {
     const defaultGeminiDir = dirname(
       dirname(resolve(sources.conversationsDir)),
@@ -4054,6 +4388,10 @@ export async function maybeRefreshAgyQuota(
     );
     if (poolMeta.ok) {
       poolQuotas = readPoolQuotaEntries(
+        sources.poolAccountsFile,
+        poolMeta.accountIdByDir,
+      );
+      poolLabels = readPoolCachedLabels(
         sources.poolAccountsFile,
         poolMeta.accountIdByDir,
       );
@@ -4087,13 +4425,15 @@ export async function maybeRefreshAgyQuota(
       deferred.push(instance.id);
       continue;
     }
+    const realDir = canonicalDir(instance.appDataDir);
     const res = await maybeRefreshInstanceQuota(
       state,
       sources,
       instance,
       now,
       options,
-      poolQuotas.get(canonicalDir(instance.appDataDir)) ?? null,
+      poolQuotas.get(realDir) ?? null,
+      poolLabels.get(realDir) ?? null,
     );
     if (res.attempted) {
       attemptedCount += 1;
@@ -4545,6 +4885,7 @@ export async function maybeRefreshAgyTiers(
   if (instances.length === 0) return result;
   const plans = readPlanMap(state);
   let poolCachedDirs: ReadonlyMap<string, string> = new Map();
+  let poolLabels: ReadonlyMap<string, string> = new Map();
   if (sources.poolAccountsFile) {
     const defaultGeminiDir = dirname(
       dirname(resolve(sources.conversationsDir)),
@@ -4555,6 +4896,10 @@ export async function maybeRefreshAgyTiers(
     );
     if (poolMeta.ok) {
       poolCachedDirs = readPoolRoutingTiers(
+        sources.poolAccountsFile,
+        poolMeta.accountIdByDir,
+      );
+      poolLabels = readPoolCachedLabels(
         sources.poolAccountsFile,
         poolMeta.accountIdByDir,
       );
@@ -4573,7 +4918,11 @@ export async function maybeRefreshAgyTiers(
     ) {
       continue;
     }
-    const label = resolveInstanceLabel(instance, sources.statuslineDir);
+    const label = resolveInstanceLabel(
+      instance,
+      sources.statuslineDir,
+      poolLabels.get(canonicalDir(instance.appDataDir)) ?? null,
+    );
     if (!label) continue;
     // 池缓存已提供套餐时直接复用，不额外启动 agy acp 进程。
     if (poolCachedDirs.has(canonicalDir(instance.appDataDir))) continue;

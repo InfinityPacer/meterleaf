@@ -2161,7 +2161,7 @@ export function formatAgyRefreshLines(
     ? resolvedInstances.some((item) => item.key === null)
     : true;
   const lines: string[] = [];
-  if (!explicitScope && hasDefault) {
+  if (hasDefault) {
     const refreshAt = state.getMeta("agy_quota_refresh_at");
     if (refreshAt) {
       const refreshStatus = state.getMeta("agy_quota_refresh_status") ?? "";

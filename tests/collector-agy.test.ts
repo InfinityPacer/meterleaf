@@ -47,6 +47,7 @@ import { quotaModelScope, quotaView } from "../src/domain/quota";
 import { ingestToDomain } from "../src/server/ingest";
 import type {
   IngestAccount,
+  IngestManagedScope,
   IngestQuota,
   IngestUsage,
 } from "../src/shared/ingest";
@@ -2510,7 +2511,7 @@ test("shared conversation log cache skips unchanged logs across rounds, saves wa
   }
 });
 
-test("poolAccountsFile collects only enabled ready non-default pool directories and prunes excluded instances", () => {
+test("poolAccountsFile collects only enabled ready pool directories (excluding disabled default) and prunes excluded instances", () => {
   const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-pool-"));
   const state = new CollectorState(join(root, "state.sqlite"));
   try {
@@ -2585,7 +2586,7 @@ test("poolAccountsFile collects only enabled ready non-default pool directories 
             id: "acct-1",
             kind: "default",
             appDataDir: "antigravity-cli",
-            enabled: true,
+            enabled: false,
             status: "ready",
           },
           {
@@ -2661,6 +2662,17 @@ test("poolAccountsFile collects only enabled ready non-default pool directories 
       .map((item) => item.payload.accountExternalId)
       .sort();
     expect(usageAccounts).toEqual(["agy-poola", "agy-poolb"]);
+
+    const scopes = state
+      .pending<IngestManagedScope>("scope", 10)
+      .map((item) => item.payload);
+    expect(scopes).toEqual([
+      {
+        scope: "agy-pool",
+        activeAccountExternalIds: ["agy-poola", "agy-poolb"],
+        inactiveAccountExternalIds: ["agy-defaultuser", "agy-disabled"],
+      },
+    ]);
   } finally {
     state.close();
     rmSync(root, { recursive: true, force: true });
@@ -4167,6 +4179,437 @@ test("extra profile with antigravity-oauth-token-unified is discovered, takes pr
       ["tern", "agy-tern"],
     ]);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("poolAccountsFile collects enabled default account without token file, reuses pool quota/tier/email caches, and archives when disabled", async () => {
+  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-pool-default-"));
+  const state = new CollectorState(join(root, "state.sqlite"));
+  try {
+    const geminiDir = join(root, ".gemini");
+    const statusDir = join(root, "statusline");
+    const defaultDir = join(geminiDir, "antigravity-cli");
+    const sneakyDir = join(geminiDir, "antigravity-cli-sneaky");
+    const poolDisabledDir = join(geminiDir, "antigravity-cli-pool-p-deadbeef");
+    mkdirSync(join(defaultDir, "conversations"), { recursive: true });
+    mkdirSync(join(sneakyDir, "conversations"), { recursive: true });
+    mkdirSync(join(poolDisabledDir, "conversations"), { recursive: true });
+    mkdirSync(statusDir, { recursive: true });
+
+    // 默认目录故意不放 antigravity-oauth-token* 也不放 current-account（模拟 macOS Keychain 登录），
+    // 并放一份更旧的 statusline TSV 验证 pool quota-cache.json 胜出。
+    const oldTsvPath = join(statusDir, "quota-defaultpool.tsv");
+    writeFileSync(
+      oldTsvPath,
+      "gemini_5h\t88\t1796000000\ngemini_weekly\t77\t1796500000\n",
+    );
+    const oldMtime = new Date("2026-11-27T02:00:00.000Z");
+    utimesSync(oldTsvPath, oldMtime, oldMtime);
+
+    // 停用的池目录同样通过 routing-state.json 识别标签，验证能正确上报为 inactive。
+    const db = new Database(join(defaultDir, "conversations", "conv-main.db"));
+    db.exec(
+      "CREATE TABLE gen_metadata (idx INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER, data BLOB);",
+    );
+    const createdAtSeconds = Math.floor(
+      Date.parse("2026-12-16T15:30:00.000Z") / 1000,
+    );
+    db.query("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)").run(
+      buildGenMetadataFixture({
+        responseModel: "gemini-4-neon",
+        inputTokens: 4200,
+        outputTokens: 800,
+        createdAtSeconds,
+        executionId: "exec-default-pool-1",
+      }),
+    );
+    db.close();
+
+    const poolDir = join(root, "antigravity-pool");
+    mkdirSync(poolDir, { recursive: true });
+    const poolAccountsFile = join(poolDir, "accounts.json");
+    // 畸形 default 条目指向非默认目录或外部目录的 antigravity-cli 时都必须被拒绝，不能借 kind=default 绕过令牌校验。
+    const foreignDefaultDir = join(root, "other-gemini", "antigravity-cli");
+    mkdirSync(join(foreignDefaultDir, "conversations"), { recursive: true });
+    writeFileSync(
+      poolAccountsFile,
+      JSON.stringify({
+        version: 1,
+        accounts: [
+          {
+            id: "acct-1",
+            kind: "default",
+            appDataDir: "antigravity-cli",
+            enabled: true,
+            status: "ready",
+          },
+          {
+            id: "acct-sneaky",
+            kind: "default",
+            appDataDir: "antigravity-cli-sneaky",
+            enabled: true,
+            status: "ready",
+          },
+          {
+            id: "acct-foreign-default",
+            kind: "default",
+            appDataDir: foreignDefaultDir,
+            enabled: true,
+            status: "ready",
+          },
+          {
+            id: "p-deadbeef",
+            kind: "managed",
+            appDataDir: "antigravity-cli-pool-p-deadbeef",
+            enabled: false,
+            status: "ready",
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(poolDir, "quota-cache.json"),
+      JSON.stringify({
+        version: 1,
+        entries: {
+          "acct-1": {
+            accountId: "acct-1",
+            appDataDir: "antigravity-cli",
+            email: "DefaultPool@example.com",
+            sampledAt: "2026-12-16T15:42:00.000Z",
+            quota: {
+              sampledAt: "2026-12-16T15:42:00.000Z",
+              gemini: {
+                fiveHourUsedPct: 3,
+                fiveHourResetsAt: "2026-12-16T19:00:00.000Z",
+                weeklyUsedPct: 2,
+                weeklyResetsAt: "2026-12-22T00:00:00.000Z",
+              },
+              thirdParty: {
+                fiveHourUsedPct: 0,
+                fiveHourResetsAt: null,
+                weeklyUsedPct: 0,
+                weeklyResetsAt: "2026-12-22T00:00:00.000Z",
+              },
+            },
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(poolDir, "routing-state.json"),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          "acct-1": {
+            tier: { id: "g1-ultra-tier", name: "Google AI Ultra" },
+            lastKnownEmail: "DefaultPool@example.com",
+          },
+          "p-deadbeef": {
+            tier: { id: "g1-pro-tier", name: "Google AI Pro" },
+            lastKnownEmail: "pausedmember@example.com",
+          },
+        },
+      }),
+    );
+
+    const sources = {
+      conversationsDir: join(defaultDir, "conversations"),
+      statuslineDir: statusDir,
+      start: "2026-09-20T00:00:00.000Z",
+      poolAccountsFile,
+    };
+    const now = new Date("2026-12-16T15:50:00.000Z");
+
+    const accounts = agyInstanceAccounts(sources);
+    expect(accounts).toEqual([
+      {
+        appDataDir: realpathSync(defaultDir),
+        profile: null,
+        key: null,
+        account: "agy-defaultpool",
+      },
+    ]);
+
+    const report = readAgy(state, sources, now);
+    expect(report.filesRead).toBe(1);
+    expect(report.recorded).toBe(1);
+    expect(report.quotas).toBe(4);
+    expect(report.activeAccount).toBe("defaultpool");
+
+    const usages = state.pending<IngestUsage>("usage", 10);
+    expect(usages).toHaveLength(1);
+    expect(usages[0]!.payload.accountExternalId).toBe("agy-defaultpool");
+    expect(usages[0]!.payload.tokens.input).toBe(4200);
+
+    const pushedAccounts = state.pending<IngestAccount>("account", 10);
+    const mainAccount = pushedAccounts.find(
+      (item) => item.payload.externalId === "agy-defaultpool",
+    );
+    expect(mainAccount?.payload.plan).toBe("Google AI Ultra");
+    expect(JSON.stringify(pushedAccounts)).not.toContain("@example.com");
+
+    const quotas = state.pending<IngestQuota>("quota", 10);
+    const g5h = quotas.find((q) => q.payload.window === "five-hour");
+    const g7d = quotas.find((q) => q.payload.window === "seven-day");
+    expect(g5h?.payload.percent).toBe(3);
+    expect(g7d?.payload.percent).toBe(2);
+
+    const firstScopes = state.pending<IngestManagedScope>("scope", 10);
+    expect(firstScopes.map((item) => item.payload)).toEqual([
+      {
+        scope: "agy-pool",
+        activeAccountExternalIds: ["agy-defaultpool"],
+        inactiveAccountExternalIds: ["agy-pausedmember"],
+      },
+    ]);
+    state.acknowledge(firstScopes.map((item) => item.seq));
+
+    // 池缓存 quota-cache.json 刚在 8 分钟前更新，maybeRefreshAgyQuota 应直接复用并跳过进程探测。
+    const refreshRes = await maybeRefreshAgyQuota(state, sources, now, {
+      agyBin: join(root, "missing-agy-should-not-run"),
+    });
+    expect(refreshRes.attempted).toBe(false);
+    expect(refreshRes.error).toBeNull();
+
+    // 池模式下启用默认实例时，formatAgyRefreshLines 应保留默认实例的刷新状态展示。
+    state.setMeta("agy_quota_refresh_at", "2026-12-16T15:40:00.000Z");
+    state.setMeta("agy_quota_refresh_status", "ok:defaultpool");
+    expect(formatAgyRefreshLines(state, sources)).toEqual([
+      "Antigravity 额度刷新: 最近尝试 2026-12-16T15:40:00.000Z（成功）",
+    ]);
+
+    // 当默认账号在池清单中停用时，停止采集、清理其刷新状态并将其纳入 inactive 归档集合。
+    writeFileSync(
+      poolAccountsFile,
+      JSON.stringify({
+        version: 1,
+        accounts: [
+          {
+            id: "acct-1",
+            kind: "default",
+            appDataDir: "antigravity-cli",
+            enabled: false,
+            status: "ready",
+          },
+          {
+            id: "p-deadbeef",
+            kind: "managed",
+            appDataDir: "antigravity-cli-pool-p-deadbeef",
+            enabled: false,
+            status: "ready",
+          },
+        ],
+      }),
+    );
+    expect(agyInstanceAccounts(sources)).toEqual([]);
+    readAgy(state, sources, new Date("2026-12-16T15:55:00.000Z"));
+    expect(state.getMeta("agy_quota_refresh_at")).toBeNull();
+    expect(formatAgyRefreshLines(state, sources)).toEqual([]);
+    expect(
+      state
+        .pending<IngestManagedScope>("scope", 10)
+        .map((item) => item.payload),
+    ).toEqual([
+      {
+        scope: "agy-pool",
+        activeAccountExternalIds: [],
+        inactiveAccountExternalIds: ["agy-defaultpool", "agy-pausedmember"],
+      },
+    ]);
+  } finally {
+    state.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("single-instance auth timeline splits historical account switches and backfills misattributed records once", () => {
+  const root = mkdtempSync(join(tmpdir(), "meterleaf-agy-auth-timeline-"));
+  const state = new CollectorState(join(root, "state.sqlite"));
+  try {
+    const geminiDir = join(root, ".gemini");
+    const defaultDir = join(geminiDir, "antigravity-cli");
+    const convDir = join(defaultDir, "conversations");
+    const logDir = join(defaultDir, "log");
+    const statusDir = join(root, "statusline");
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+    mkdirSync(statusDir, { recursive: true });
+
+    // 用本地时钟构造精确的时间戳，确保 glog 解析跨时区一致。
+    const localGlogTime = (ms: number) => {
+      const d = new Date(ms);
+      const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+      return `${pad(d.getMonth() + 1)}${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.000000`;
+    };
+    const tAliceAuth = new Date(2026, 11, 13, 9, 0, 0).getTime();
+    const tAliceReq1 = new Date(2026, 11, 13, 10, 0, 0).getTime();
+    const tAliceReq2 = new Date(2026, 11, 15, 11, 0, 0).getTime();
+    const tBobAuth = new Date(2026, 11, 16, 14, 0, 0).getTime();
+    const tBobReq = new Date(2026, 11, 16, 16, 0, 0).getTime();
+
+    const convOld1Id = "11111111-1111-4111-8111-111111111111";
+    const convOld2Id = "22222222-2222-4222-8222-222222222222";
+    const convNew1Id = "33333333-3333-4333-8333-333333333333";
+
+    writeFileSync(
+      join(logDir, "acp-server-20261213_090000-1.log"),
+      [
+        `I${localGlogTime(tAliceAuth)} 1 oauth.go:1] authenticated successfully as alice@example.com`,
+        `I${localGlogTime(tAliceReq1 - 2000)} 1 handler.go:1] Sending user message to conversation ${convOld1Id}`,
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(logDir, "acp-server-20261216_140000-2.log"),
+      `I${localGlogTime(tBobAuth)} 1 oauth.go:1] authenticated successfully as bob@example.com\n`,
+    );
+
+    const writeConv = (name: string, tsMs: number, execId: string) => {
+      const db = new Database(join(convDir, `${name}.db`));
+      db.exec(
+        "CREATE TABLE gen_metadata (idx INTEGER, data BLOB); CREATE TABLE steps (idx INTEGER, data BLOB);",
+      );
+      db.query("INSERT INTO gen_metadata (idx, data) VALUES (1, ?)").run(
+        buildGenMetadataFixture({
+          responseModel: "gemini-4-neon",
+          inputTokens: 1500,
+          outputTokens: 300,
+          createdAtSeconds: Math.floor(tsMs / 1000),
+          executionId: execId,
+        }),
+      );
+      db.close();
+    };
+    writeConv(convOld1Id, tAliceReq1, "exec-alice-1");
+    writeConv(convOld2Id, tAliceReq2, "exec-alice-2");
+    writeConv(convNew1Id, tBobReq, "exec-bob-1");
+
+    const poolDir = join(root, "pool");
+    mkdirSync(poolDir, { recursive: true });
+    const poolAccountsFile = join(poolDir, "accounts.json");
+    writeFileSync(
+      poolAccountsFile,
+      JSON.stringify({
+        version: 1,
+        accounts: [
+          {
+            id: "acct-1",
+            kind: "default",
+            appDataDir: "antigravity-cli",
+            enabled: true,
+            status: "ready",
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(poolDir, "quota-cache.json"),
+      JSON.stringify({
+        version: 1,
+        entries: {
+          "acct-1": {
+            accountId: "acct-1",
+            appDataDir: "antigravity-cli",
+            email: "bob@example.com",
+            sampledAt: new Date(tBobReq).toISOString(),
+            quota: {
+              sampledAt: new Date(tBobReq).toISOString(),
+              gemini: {
+                fiveHourUsedPct: 3,
+                fiveHourResetsAt: new Date(tBobReq + 3600_000).toISOString(),
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const sources = {
+      conversationsDir: convDir,
+      statuslineDir: statusDir,
+      start: "2026-09-20T00:00:00.000Z",
+      poolAccountsFile,
+    };
+    const now = new Date(tBobReq + 60_000);
+
+    // 1. 全新状态库首次读取：直接按日志轮次与认证时间线精准拆分历史账号。
+    const firstReport = readAgy(state, sources, now);
+    expect(firstReport.recorded).toBe(3);
+    const firstUsages = state
+      .pending<IngestUsage>("usage", 10)
+      .map((item) => [
+        item.payload.occurredAt.slice(0, 19),
+        item.payload.accountExternalId,
+      ])
+      .sort();
+    expect(firstUsages).toEqual([
+      [new Date(tAliceReq1).toISOString().slice(0, 19), "agy-alice"],
+      [new Date(tAliceReq2).toISOString().slice(0, 19), "agy-alice"],
+      [new Date(tBobReq).toISOString().slice(0, 19), "agy-bob"],
+    ]);
+
+    // 2. 模拟旧版本已把全部 3 条错归为 agy-bob 的状态库：升级后首次运行自动纠偏并仅重推发生变更的 2 条。
+    const legacyState = new CollectorState(join(root, "legacy.sqlite"));
+    try {
+      for (const item of state.pending<IngestUsage>("usage", 10)) {
+        legacyState.recordSourceUsage("agy", {
+          ...item.payload,
+          accountExternalId: "agy-bob",
+        });
+      }
+      const initialOutbox = legacyState.pending<IngestUsage>("usage", 10);
+      legacyState.acknowledge(initialOutbox.map((row) => row.seq));
+      expect(legacyState.pending("usage", 10)).toHaveLength(0);
+
+      // 首轮回填纠偏：只把原本属于 alice 的 2 条重新入队，bob 自己的 1 条不重复入队。
+      readAgy(legacyState, sources, now);
+      const reattributed = legacyState
+        .pending<IngestUsage>("usage", 10)
+        .map((item) => [
+          item.payload.occurredAt.slice(0, 19),
+          item.payload.accountExternalId,
+        ])
+        .sort();
+      expect(reattributed).toEqual([
+        [new Date(tAliceReq1).toISOString().slice(0, 19), "agy-alice"],
+        [new Date(tAliceReq2).toISOString().slice(0, 19), "agy-alice"],
+      ]);
+      expect(legacyState.getMeta("agy_log_attribution_v1")).toBe("1");
+
+      // 清空 outbox 后再次运行，不再重复推送。
+      legacyState.acknowledge(
+        legacyState.pending<IngestUsage>("usage", 10).map((row) => row.seq),
+      );
+      readAgy(legacyState, sources, new Date(now.getTime() + 60_000));
+      expect(legacyState.pending("usage", 10)).toHaveLength(0);
+    } finally {
+      legacyState.close();
+    }
+
+    // 3. 若最新换号后的日志缺失（最后一条认证日志仍停在旧账号 alice，但当前账号已为 bob），
+    //    晚于最后认证时刻的新请求应安全回退到当前账号 bob，不把过时日志延续给新账号。
+    rmSync(join(logDir, "acp-server-20261216_140000-2.log"));
+    const staleLogState = new CollectorState(join(root, "stale-log.sqlite"));
+    try {
+      readAgy(staleLogState, sources, now);
+      const fallbackUsages = staleLogState
+        .pending<IngestUsage>("usage", 10)
+        .map((item) => [
+          item.payload.occurredAt.slice(0, 19),
+          item.payload.accountExternalId,
+        ])
+        .sort();
+      expect(fallbackUsages).toEqual([
+        [new Date(tAliceReq1).toISOString().slice(0, 19), "agy-alice"],
+        [new Date(tAliceReq2).toISOString().slice(0, 19), "agy-bob"],
+        [new Date(tBobReq).toISOString().slice(0, 19), "agy-bob"],
+      ]);
+    } finally {
+      staleLogState.close();
+    }
+  } finally {
+    state.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
