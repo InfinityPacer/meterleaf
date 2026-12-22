@@ -5,11 +5,13 @@ import { join } from "node:path";
 import { defaultPriceBook } from "../src/domain/default-prices";
 import { buildPriceBook } from "../prices/catalog";
 import {
+  canonicalizeGeminiVariant,
   priceBookKey,
   priceBookSchema,
   valueUsage,
 } from "../src/domain/pricing";
 import { loadPriceBook } from "../src/server/price-book";
+import { toLedgerRecord } from "../src/server/snapshot";
 import { LedgerStore } from "../src/storage/ledger";
 import type { UsageFact } from "../src/domain/connector";
 
@@ -1530,4 +1532,85 @@ test("LedgerStore revalues OpenAI >272K facts across ingest order, account updat
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Google Gemini A/B and routing variants price and merge into base models while keeping raw audit details", () => {
+  const variantCases = [
+    ["gemini-4-neon-control", "gemini-4-neon"],
+    ["gemini-4-neon-control-2", "gemini-4-neon"],
+    ["gemini-4-neon-treatment", "gemini-4-neon"],
+    ["gemini-4-hydrogen-tiered", "gemini-4-hydrogen"],
+    ["gemini-4-hydrogen-r", "gemini-4-hydrogen"],
+    ["gemini-helium-control", "gemini-helium"],
+    ["gemini-3.8-flash-tiered", "gemini-3.8-flash"],
+    ["gemini-3.8-flash-n", "gemini-3.8-flash"],
+  ] as const;
+
+  for (const [variant, base] of variantCases) {
+    expect(canonicalizeGeminiVariant(variant)).toBe(base);
+    const baseFact: UsageFact = {
+      ...usage,
+      occurredAt: "2026-12-22T00:00:00Z",
+      model: base,
+      tier: "standard",
+      tokens: {
+        input: 1_000_000,
+        cacheRead: 1_000_000,
+        cacheWrite: 0,
+        output: 1_000_000,
+        cacheWrite5m: null,
+        cacheWrite1h: null,
+        reasoning: null,
+      },
+    };
+    const variantFact: UsageFact = { ...baseFact, model: variant };
+    const expected = valueUsage(baseFact, defaultPriceBook);
+    const actual = valueUsage(variantFact, defaultPriceBook);
+    expect(actual.usd.amount).toBe(expected.usd.amount);
+    expect(actual.pricingModel).toBe(base);
+
+    // 报表记录合并到基础模型，同时在详情中保留原始 A/B 变体名以便审计。
+    const record = toLedgerRecord(
+      { fact: variantFact, valuation: actual },
+      (sourceId, accountId) => `${sourceId}:${accountId}`,
+    );
+    expect(record.model).toBe(base);
+    expect(record.details?.sentModel).toBe(variant);
+    expect(record.details?.requestedModel).toBe(variant);
+
+    // 带路由前缀的变体在未排除前缀时也正确计价。
+    const routed = valueUsage(
+      { ...baseFact, model: `agy-cli/${variant}` },
+      defaultPriceBook,
+    );
+    expect(routed.usd.amount).toBe(expected.usd.amount);
+    expect(routed.pricingModel).toBe(base);
+  }
+
+  // 独立产品变体不受实验后缀归一影响。
+  for (const distinct of [
+    "gemini-3.5-flash-lite",
+    "gemini-4-neon-cyber-permissive",
+    "gemini-3.8-flash-tts",
+  ]) {
+    expect(canonicalizeGeminiVariant(distinct)).toBe(distinct);
+  }
+
+  // 排除前缀仍阻止路由兜底。
+  const excludedBook = priceBookSchema.parse({
+    ...defaultPriceBook,
+    version: "2026-12-22.1-exclude-test",
+    excludeRoutePrefixes: ["group/"],
+  });
+  expect(
+    valueUsage(
+      {
+        ...usage,
+        occurredAt: "2026-12-22T00:00:00Z",
+        model: "group/gemini-4-neon-control",
+        tier: "standard",
+      },
+      excludedBook,
+    ).usd.reason,
+  ).toBe("missing-rate");
 });

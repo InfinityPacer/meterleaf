@@ -9,7 +9,7 @@ import {
 } from "../domain/quota";
 // TEMP(quota-drift): Google 周窗口采样后消费漂移推算（纯内存后处理，不落库）。
 import { applyQuotaDrift } from "../domain/quota-drift";
-import { priceBookKey } from "../domain/pricing";
+import { canonicalizeGeminiVariant, priceBookKey } from "../domain/pricing";
 import { reportBounds, type DateRange } from "../shared/date-range";
 import type {
   LedgerRecord,
@@ -102,7 +102,7 @@ export function toLedgerRecord(
     sourceRecordId: fact.externalId,
     occurredAt: fact.occurredAt,
     accountId: root(fact.sourceId, fact.accountExternalId),
-    model: fact.model,
+    model: canonicalizeGeminiVariant(fact.model),
     input: fact.tokens.input,
     output: fact.tokens.output,
     cacheRead: fact.tokens.cacheRead,

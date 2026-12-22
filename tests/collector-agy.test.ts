@@ -540,6 +540,61 @@ test("normalizeAgyModel maps all Antigravity models and prices them through defa
   });
   expect(
     normalizeAgyModel({
+      responseModel: "gemini-4-neon-control",
+      modelDisplayName: "Gemini 4 Neon (XHigh)",
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-4-neon",
+    upstreamModel: "gemini-4-neon-control",
+    reasoningEffort: "xhigh",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: "gemini-4-neon-control-xhigh",
+      modelDisplayName: null,
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-4-neon",
+    upstreamModel: "gemini-4-neon-control-xhigh",
+    reasoningEffort: "xhigh",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: "gemini-4-hydrogen-tiered-high",
+      modelDisplayName: null,
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-4-hydrogen",
+    upstreamModel: "gemini-4-hydrogen-tiered-high",
+    reasoningEffort: "high",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: "gemini-4-hydrogen-r",
+      modelDisplayName: "Gemini 4 Hydrogen (Medium)",
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-4-hydrogen",
+    upstreamModel: "gemini-4-hydrogen-r",
+    reasoningEffort: "medium",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: "gemini-helium-control-high",
+      modelDisplayName: null,
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-helium",
+    upstreamModel: "gemini-helium-control-high",
+    reasoningEffort: "high",
+  });
+  expect(
+    normalizeAgyModel({
       responseModel: "gemini-3.8-flash-tiered",
       modelDisplayName: null,
       modelEnum: 1322,

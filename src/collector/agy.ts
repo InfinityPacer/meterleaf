@@ -24,6 +24,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Database } from "bun:sqlite";
+import { canonicalizeGeminiVariant } from "../domain/pricing";
 import type { IngestAccount, IngestQuota, IngestUsage } from "../shared/ingest";
 import type { QuotaSnapshot } from "./claude-code/quota";
 import { isPathExcluded } from "./excluded-dirs";
@@ -771,6 +772,14 @@ export function normalizeAgyModel(input: {
       .replace(/-maas$/, "")
       // claude-opus-4-6-thinking 只是开启思考的路由名，思考 token 按输出计价，没有单独费率。
       .replace(/^(claude-[a-z]+-[0-9]+(?:-[0-9]+)*)-thinking$/, "$1");
+    const effortSuffix =
+      /^(claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*|gemini-[a-z0-9.-]+|gpt-oss-120b)-(low|medium|high|xhigh|max|minimal)$/.exec(
+        cleaned,
+      );
+    if (effortSuffix) {
+      cleaned = effortSuffix[1]!;
+      effort ??= effortSuffix[2]!;
+    }
     if (cleaned === "gemini-3.8-flash-n") {
       return {
         model: "gemini-3.8-flash",
@@ -785,14 +794,7 @@ export function normalizeAgyModel(input: {
         reasoningEffort: effort ?? "high",
       };
     }
-    const effortSuffix =
-      /^(claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*|gemini-[a-z0-9.-]+|gpt-oss-120b)-(low|medium|high|xhigh|max|minimal)$/.exec(
-        cleaned,
-      );
-    if (effortSuffix) {
-      cleaned = effortSuffix[1]!;
-      effort ??= effortSuffix[2]!;
-    }
+    cleaned = canonicalizeGeminiVariant(cleaned);
     if (!effort && input.modelEnum && enumModels[input.modelEnum]?.effort) {
       effort = enumModels[input.modelEnum]!.effort!;
     }
