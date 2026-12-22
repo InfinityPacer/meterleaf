@@ -157,7 +157,7 @@ const candidatePatterns = [
   /^gpt-(?:5\.[4-9]|6(?:\.[0-9]+)?)-(?:astra|sol|terra|luna)$/,
   /^gpt-image-2(?:\.[5-9])-(?:sunburst|flare)$/,
   /^claude-(?:fable|opus|sonnet|haiku)-5(?:-[0-9]+)?$/,
-  /^gemini-4-(?:hydrogen|helium|lithium|carbon|nitrogen|oxygen|neon|argon)$/,
+  /^gemini-(?:4-)?(?:hydrogen|helium|lithium|carbon|nitrogen|oxygen|neon|argon)$/,
   /^gemini-3\.[5-9]-flash(?:-lite)?$/,
 ];
 

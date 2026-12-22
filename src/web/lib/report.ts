@@ -22,15 +22,18 @@ export const modelColors: Record<string, string> = {
   "codex-auto-review": "#64748b",
   "claude-fable-5-2": "#d97706",
   "claude-fable-5-1": "#dd8b26",
+  "claude-opus-5-6": "#e0533c",
   "claude-opus-5-5": "#d46246",
   "claude-opus-5": "#c44d5c",
   "claude-opus-4-8": "#a84f84",
   "claude-opus-4-6": "#9d5b7a",
+  "claude-sonnet-5-6": "#0ea5c6",
   "claude-sonnet-5-5": "#1d96b8",
   "claude-sonnet-5": "#2aa3c7",
   "claude-haiku-5-5": "#3d9960",
   "claude-haiku-4-5": "#539b57",
   "claude-haiku-4-5-20251001": "#539b57",
+  "gemini-helium": "#16a34a",
   "gemini-4-neon": "#0a9e74",
   "gemini-4-hydrogen": "#0e8a55",
   "gemini-4-carbon": "#0f766e",
@@ -219,6 +222,7 @@ export function modelColor(model: string) {
 export function modelLabel(model: string) {
   if (model === "codex-auto-review") return "Codex Auto Review";
   if (model === "gpt-oss-120b") return "GPT-OSS 120B";
+  if (model === "gemini-helium") return "Gemini Helium";
   if (model.startsWith("gpt-image-")) {
     return model
       .replace(/^gpt-image-/, "GPT Image ")

@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "meterleaf",
   "supersedes": ["meterleaf-openai"],
-  "version": "2026-12-12.1",
+  "version": "2026-12-22.1",
   "unit": "per_million_tokens",
-  "publishedAt": "2026-12-12T00:00:00Z",
+  "publishedAt": "2026-12-22T00:00:00Z",
   "sources": [
     "https://developers.openai.com/api/docs/pricing",
     "https://developers.openai.com/api/docs/models/codex-auto-review",
@@ -19,6 +19,7 @@
     "https://platform.claude.com/docs/en/build-with-claude/fast-mode",
     "https://opencode.ai/docs/go/",
     "https://ai.google.dev/gemini-api/docs/pricing",
+    "https://ai.google.dev/gemini-api/docs/models/gemini-helium",
     "https://cloud.google.com/vertex-ai/generative-ai/pricing",
     "https://cloud.google.com/model-garden/partner-models/pricing"
   ],
@@ -29,9 +30,9 @@
     "GPT-5.6-Sol promotional API pricing ($4.00/$0.40/$5.00/$20.00 Standard) applied through 2026-11-30; regular published rates ($5.00/$0.50/$6.25/$30.00 Standard) take effect from 2026-12-01.",
     "Codex auto-review has no separate row on the OpenAI API pricing table; its official model page documents it as fine-tuned from gpt-6-luna, so codex-auto-review uses gpt-6-luna USD rates.",
     "Only documented image model IDs and snapshots are included; generic gpt-image-2.5 and gpt-image-2.6 are not inferred as variant aliases.",
-    "Claude fast mode maps to the priority tier for Fable 5.2, Opus 5.5, Opus 5, Opus 4.8 and Opus 4.6 with 2x rates and stacked cache multipliers. US-only inference (1.1x) and web search fees are not applied.",
+    "Claude fast mode maps to the priority tier for Fable 5.2, Opus 5.6, Opus 5.5, Opus 5, Opus 4.8 and Opus 4.6 with 2x rates and stacked cache multipliers. US-only inference (1.1x) and web search fees are not applied.",
     "OpenCode Go DeepSeek V4.1 Flash uses Go's published Beijing weekday peak (09:00-12:00 and 14:00-18:00, UTC+8) and off-peak rates. GLM-5.3 and GLM-5.3-Flash match Go and Zhipu published rates with no cache-write rate.",
-    "Gemini 4 Neon ($3.00/$0.15/$15.00 Standard, $1.50/$0.075/$7.50 Flex), Gemini 4 Hydrogen ($1.50/$0.075/$7.50 Standard, $0.75/$0.0375/$3.75 Flex) and Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50 Standard) use permanent list rates; Gemini 3.5 Flash-Lite Flex is omitted due to upstream cached-input rounding differences ($0.02 vs $0.015). Promotional pricing applies through 2026-11-30 for Gemini 4 Carbon and Argon and through 2026-12-31 for Gemini 3.8 Flash.",
+    "Gemini Helium (gemini-helium, $1.50/$0.075/$7.50 Standard, $2.70/$0.135/$13.50 Priority, $0.75/$0.0375/$3.75 Flex), Gemini 4 Neon ($3.00/$0.15/$15.00 Standard, $5.40/$0.27/$27.00 Priority, $1.50/$0.075/$7.50 Flex), Gemini 4 Hydrogen ($1.50/$0.075/$7.50 Standard, $2.70/$0.135/$13.50 Priority, $0.75/$0.0375/$3.75 Flex) and Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50 Standard) use permanent list rates; Gemini 3.5 Flash-Lite Flex is omitted due to upstream cached-input rounding differences ($0.02 vs $0.015). Promotional pricing applies through 2026-11-30 for Gemini 4 Carbon and Argon (with Priority at 1.8x and Flex at 0.5x) and through 2026-12-31 for Gemini 3.8 Flash; scheduled 1.25x Gemini 4 cache-write billing begins 2027-01-12 and is not yet applied.",
     "GPT-6.2 Sol ($2.00/$0.10/$2.50/$10.00), GPT-6.2 Astra ($8.00/$0.40/$10.00/$40.00) and GPT-6.3 Astra ($8.00/$0.40/$10.00/$40.00) cover Standard and Priority (2x) tiers with >272K long-context rates on the API USD basis; none of these models publishes a Flex tier.",
     "GPT-OSS 120B uses Google Cloud Vertex AI Model Garden partner pricing ($0.09 input, $0.36 output) with null cache read/write rates."
   ],
@@ -1016,6 +1017,32 @@
       }
     },
     {
+      "model": "claude-opus-5-6",
+      "tier": "standard",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "4",
+        "cacheRead": "0.2",
+        "cacheWrite": "5",
+        "cacheWrite1h": "8",
+        "output": "20"
+      }
+    },
+    {
+      "model": "claude-opus-5-6",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "8",
+        "cacheRead": "0.4",
+        "cacheWrite": "10",
+        "cacheWrite1h": "16",
+        "output": "40"
+      }
+    },
+    {
       "model": "claude-opus-5-5",
       "tier": "standard",
       "currency": "usd",
@@ -1117,6 +1144,19 @@
         "cacheWrite": "12.5",
         "cacheWrite1h": "20",
         "output": "50"
+      }
+    },
+    {
+      "model": "claude-sonnet-5-6",
+      "tier": "standard",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "2",
+        "cacheRead": "0.1",
+        "cacheWrite": "2.5",
+        "cacheWrite1h": "4",
+        "output": "10"
       }
     },
     {
@@ -1250,6 +1290,42 @@
       }
     },
     {
+      "model": "gemini-helium",
+      "tier": "standard",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "1.5",
+        "cacheRead": "0.075",
+        "cacheWrite": null,
+        "output": "7.5"
+      }
+    },
+    {
+      "model": "gemini-helium",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "2.7",
+        "cacheRead": "0.135",
+        "cacheWrite": null,
+        "output": "13.5"
+      }
+    },
+    {
+      "model": "gemini-helium",
+      "tier": "flex",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "0.75",
+        "cacheRead": "0.0375",
+        "cacheWrite": null,
+        "output": "3.75"
+      }
+    },
+    {
       "model": "gemini-4-neon",
       "tier": "standard",
       "currency": "usd",
@@ -1259,6 +1335,18 @@
         "cacheRead": "0.15",
         "cacheWrite": null,
         "output": "15"
+      }
+    },
+    {
+      "model": "gemini-4-neon",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "5.4",
+        "cacheRead": "0.27",
+        "cacheWrite": null,
+        "output": "27"
       }
     },
     {
@@ -1283,6 +1371,18 @@
         "cacheRead": "0.075",
         "cacheWrite": null,
         "output": "7.5"
+      }
+    },
+    {
+      "model": "gemini-4-hydrogen",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "rates": {
+        "input": "2.7",
+        "cacheRead": "0.135",
+        "cacheWrite": null,
+        "output": "13.5"
       }
     },
     {
@@ -1316,6 +1416,23 @@
     },
     {
       "model": "gemini-4-carbon",
+      "tier": "priority",
+      "currency": "usd",
+      "promotion": {
+        "description": "Published Gemini 4 Carbon promotional pricing through 2026-11-30",
+        "confirmedThrough": "2026-11-30"
+      },
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "effectiveUntil": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "3.6",
+        "cacheRead": "0.18",
+        "cacheWrite": null,
+        "output": "18"
+      }
+    },
+    {
+      "model": "gemini-4-carbon",
       "tier": "flex",
       "currency": "usd",
       "promotion": {
@@ -1345,6 +1462,18 @@
     },
     {
       "model": "gemini-4-carbon",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "7.2",
+        "cacheRead": "0.36",
+        "cacheWrite": null,
+        "output": "36"
+      }
+    },
+    {
+      "model": "gemini-4-carbon",
       "tier": "flex",
       "currency": "usd",
       "effectiveFrom": "2026-12-01T00:00:00Z",
@@ -1370,6 +1499,23 @@
         "cacheRead": "0.1",
         "cacheWrite": null,
         "output": "10"
+      }
+    },
+    {
+      "model": "gemini-4-argon",
+      "tier": "priority",
+      "currency": "usd",
+      "promotion": {
+        "description": "Published Gemini 4 Argon promotional pricing through 2026-11-30",
+        "confirmedThrough": "2026-11-30"
+      },
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "effectiveUntil": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "3.6",
+        "cacheRead": "0.18",
+        "cacheWrite": null,
+        "output": "18"
       }
     },
     {
@@ -1403,6 +1549,18 @@
     },
     {
       "model": "gemini-4-argon",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "2026-12-01T00:00:00Z",
+      "rates": {
+        "input": "7.2",
+        "cacheRead": "0.36",
+        "cacheWrite": null,
+        "output": "36"
+      }
+    },
+    {
+      "model": "gemini-4-argon",
       "tier": "flex",
       "currency": "usd",
       "effectiveFrom": "2026-12-01T00:00:00Z",
@@ -1428,6 +1586,23 @@
         "cacheRead": "0.075",
         "cacheWrite": null,
         "output": "3.75"
+      }
+    },
+    {
+      "model": "gemini-3.8-flash",
+      "tier": "priority",
+      "currency": "usd",
+      "promotion": {
+        "description": "Published Gemini 3.8 Flash promotional pricing through 2026-12-31",
+        "confirmedThrough": "2026-12-31"
+      },
+      "effectiveFrom": "1970-01-01T00:00:00Z",
+      "effectiveUntil": "2027-01-01T00:00:00Z",
+      "rates": {
+        "input": "1.35",
+        "cacheRead": "0.135",
+        "cacheWrite": null,
+        "output": "6.75"
       }
     },
     {
@@ -1457,6 +1632,18 @@
         "cacheRead": "0.15",
         "cacheWrite": null,
         "output": "7.5"
+      }
+    },
+    {
+      "model": "gemini-3.8-flash",
+      "tier": "priority",
+      "currency": "usd",
+      "effectiveFrom": "2027-01-01T00:00:00Z",
+      "rates": {
+        "input": "2.7",
+        "cacheRead": "0.27",
+        "cacheWrite": null,
+        "output": "13.5"
       }
     },
     {

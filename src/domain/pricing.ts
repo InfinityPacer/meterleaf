@@ -315,9 +315,23 @@ function getExcludePrefixes(book: PriceBook): readonly string[] {
   return prefixes;
 }
 
+const GEMINI_AB_VARIANT =
+  /^(gemini-(?:helium|4-(?:neon|hydrogen|carbon|argon)|3\.[0-9]+-flash(?:-lite)?))-(?:(?:control|treatment|tiered)(?:-\d+)?|r)$/;
+
 /**
- * 解析计价模型：1) 原始模型名精确匹配；2) 显式别名表精确匹配；3) 未命中排除前缀且含 `/` 时
- * 剥离路由前缀取末段精确匹配。三步均不做模糊或链式推导；原名已存在规则时不回退到末段，
+ * 将 Google Gemini 的内部 A/B 实验与路由变体后缀（如 -control、-tiered、-r）归一到基础模型 ID。
+ * 仅匹配已公布的 Gemini 基础模型前缀与已知实验后缀，避免影响独立产品变体（如 -lite、-tts、-cyber-permissive）。
+ */
+export function canonicalizeGeminiVariant(model: string): string {
+  const lower = model.toLowerCase();
+  if (lower === "gemini-3.8-flash-n") return "gemini-3.8-flash";
+  const match = GEMINI_AB_VARIANT.exec(lower);
+  return match ? match[1]! : model;
+}
+
+/**
+ * 解析计价模型：1) 原始模型名精确匹配；2) 显式别名表精确匹配；3) 已知 Gemini A/B 实验与路由变体归一；
+ * 4) 未命中排除前缀且含 `/` 时剥离路由前缀取末段（含变体归一）精确匹配。原名已存在规则时不回退，
  * 命中 `excludeRoutePrefixes` 的私有分组只能通过显式别名映射，不自动套用末段公开费率。
  */
 function resolvePricingModel(
@@ -329,6 +343,9 @@ function resolvePricingModel(
   const aliased = book.modelAliases?.[model];
   if (aliased && models.has(aliased))
     return { pricingModel: aliased, hasRules: true };
+  const canonical = canonicalizeGeminiVariant(model);
+  if (canonical !== model && models.has(canonical))
+    return { pricingModel: canonical, hasRules: true };
   const excluded = getExcludePrefixes(book);
   const lower = excluded.length > 0 ? model.toLowerCase() : "";
   if (!excluded.some((prefix) => lower.startsWith(prefix))) {
@@ -336,6 +353,9 @@ function resolvePricingModel(
     if (slash >= 0 && slash < model.length - 1) {
       const suffix = model.slice(slash + 1);
       if (models.has(suffix)) return { pricingModel: suffix, hasRules: true };
+      const canonicalSuffix = canonicalizeGeminiVariant(suffix);
+      if (canonicalSuffix !== suffix && models.has(canonicalSuffix))
+        return { pricingModel: canonicalSuffix, hasRules: true };
     }
   }
   return { pricingModel: model, hasRules: false };

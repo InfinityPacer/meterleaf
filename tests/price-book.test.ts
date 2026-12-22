@@ -5,11 +5,13 @@ import { join } from "node:path";
 import { defaultPriceBook } from "../src/domain/default-prices";
 import { buildPriceBook } from "../prices/catalog";
 import {
+  canonicalizeGeminiVariant,
   priceBookKey,
   priceBookSchema,
   valueUsage,
 } from "../src/domain/pricing";
 import { loadPriceBook } from "../src/server/price-book";
+import { toLedgerRecord } from "../src/server/snapshot";
 import { LedgerStore } from "../src/storage/ledger";
 import type { UsageFact } from "../src/domain/connector";
 
@@ -38,13 +40,13 @@ const usage: UsageFact = {
 
 test("bundled JSON matches catalog generator and uses unified standard API USD rates", () => {
   expect(defaultPriceBook).toEqual(buildPriceBook());
-  expect(defaultPriceBook.rules).toHaveLength(83);
+  expect(defaultPriceBook.rules).toHaveLength(97);
   expect(defaultPriceBook.rules.every((rule) => rule.currency === "usd")).toBe(
     true,
   );
   const valued = valueUsage(usage, defaultPriceBook);
   expect(valued.usd.amount).toBe("6.075");
-  expect(valued.version).toBe("meterleaf@2026-12-12.1");
+  expect(valued.version).toBe("meterleaf@2026-12-22.1");
   // 0.2 及更早版本的价格表标识为 meterleaf-openai，接替关系让报表缓存跨升级保留。
   expect(defaultPriceBook.supersedes).toEqual(["meterleaf-openai"]);
 });
@@ -232,15 +234,15 @@ function ruleAccepted(rule: unknown) {
 test("bundled book values DeepSeek V4.1 Flash at Go's weekday peak and off-peak prices", () => {
   // Go 的峰时是 UTC 周一至周五 01:00-04:00 与 06:00-10:00，起点包含、终点不包含。
   for (const [occurredAt, amount] of [
-    ["2026-12-18T00:59:00Z", "0.753"],
-    ["2026-12-18T01:00:00Z", "1.506"],
-    ["2026-12-18T03:59:00Z", "1.506"],
-    ["2026-12-18T04:00:00Z", "0.753"],
-    ["2026-12-18T06:00:00Z", "1.506"],
-    ["2026-12-18T09:59:00Z", "1.506"],
-    ["2026-12-18T10:00:00Z", "0.753"],
-    ["2026-12-19T02:00:00Z", "0.753"],
-    ["2026-12-20T07:00:00Z", "0.753"],
+    ["2026-12-25T00:59:00Z", "0.753"],
+    ["2026-12-25T01:00:00Z", "1.506"],
+    ["2026-12-25T03:59:00Z", "1.506"],
+    ["2026-12-25T04:00:00Z", "0.753"],
+    ["2026-12-25T06:00:00Z", "1.506"],
+    ["2026-12-25T09:59:00Z", "1.506"],
+    ["2026-12-25T10:00:00Z", "0.753"],
+    ["2026-12-26T02:00:00Z", "0.753"],
+    ["2026-12-27T07:00:00Z", "0.753"],
   ] as const) {
     const fact = deepseekFact(occurredAt);
     const result = valueUsage(fact, defaultPriceBook);
@@ -591,12 +593,18 @@ test("Antigravity models use their published Google, Anthropic and Model Garden 
     ).usd.reason,
   ).toBe("unsupported-rate-bucket");
 
-  // Gemini 4 Hydrogen: 常态费率 $1.50 / $0.075 / $7.50（Flex $0.75 / $0.0375 / $3.75），无促销分段。
+  // Gemini 4 Hydrogen: 常态费率 $1.50 / $0.075 / $7.50（Priority 1.8x, Flex 0.5x），无促销分段。
   const hydrogen = valueUsage(
     { ...baseFact, model: "gemini-4-hydrogen" },
     defaultPriceBook,
   );
   expect(hydrogen.usd.amount).toBe("9.075");
+  expect(
+    valueUsage(
+      { ...baseFact, model: "gemini-4-hydrogen", tier: "priority" },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("16.335");
   expect(
     valueUsage(
       { ...baseFact, model: "gemini-4-hydrogen", tier: "flex" },
@@ -623,6 +631,105 @@ test("Antigravity models use their published Google, Anthropic and Model Garden 
       defaultPriceBook,
     ).usd.reason,
   ).toBe("unsupported-rate-bucket");
+
+  // Gemini Helium (gemini-helium): 常态费率 $1.50 / $0.075 / $7.50（Priority $2.70/$0.135/$13.50，Flex $0.75/$0.0375/$3.75）。
+  const helium = valueUsage(
+    { ...baseFact, model: "gemini-helium", occurredAt: "2026-12-22T00:00:00Z" },
+    defaultPriceBook,
+  );
+  expect(helium.usd.amount).toBe("9.075");
+  expect(helium.usd.reason).toBeNull();
+  expect(
+    valueUsage(
+      {
+        ...baseFact,
+        model: "gemini-helium",
+        occurredAt: "2026-12-22T00:00:00Z",
+        tier: "priority",
+      },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("16.335");
+  expect(
+    valueUsage(
+      {
+        ...baseFact,
+        model: "gemini-helium",
+        occurredAt: "2026-12-22T00:00:00Z",
+        tier: "flex",
+      },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("4.5375");
+  expect(
+    valueUsage(
+      {
+        ...baseFact,
+        model: "gemini-helium",
+        tokens: { ...baseFact.tokens, cacheWrite: 1 },
+      },
+      defaultPriceBook,
+    ).usd.reason,
+  ).toBe("unsupported-rate-bucket");
+
+  // Gemini 4 Neon / Carbon / 3.8 Flash Priority (1.8x) 档位。
+  expect(
+    valueUsage(
+      { ...baseFact, model: "gemini-4-neon", tier: "priority" },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("32.67");
+  expect(
+    valueUsage(
+      {
+        ...baseFact,
+        model: "gemini-4-carbon",
+        occurredAt: "2026-12-22T00:00:00Z",
+        tier: "priority",
+      },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("43.56");
+  expect(
+    valueUsage(
+      { ...baseFact, model: "gemini-3.8-flash", tier: "priority" },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("8.235");
+  expect(
+    valueUsage(
+      {
+        ...baseFact,
+        model: "gemini-3.8-flash",
+        occurredAt: "2027-01-01T00:00:00Z",
+        tier: "priority",
+      },
+      defaultPriceBook,
+    ).usd.amount,
+  ).toBe("16.47");
+
+  // Claude Opus 5.6 与 Sonnet 5.6: 0.05x 缓存读取，Opus 5.6 支持 2x 快速模式，Sonnet 5.6 不支持快速模式。
+  const opus56Fact: UsageFact = {
+    ...baseFact,
+    occurredAt: "2026-12-22T00:00:00Z",
+    model: "claude-opus-5-6",
+    tokens: {
+      ...baseFact.tokens,
+      cacheWrite: 1_000_000,
+      cacheWrite5m: 400_000,
+      cacheWrite1h: 600_000,
+    },
+  };
+  expect(valueUsage(opus56Fact, defaultPriceBook).usd.amount).toBe("31");
+  expect(valueUsage(opus56Fact, defaultPriceBook).usd.reason).toBeNull();
+  expect(
+    valueUsage({ ...opus56Fact, tier: "fast" }, defaultPriceBook).usd.amount,
+  ).toBe("62");
+  const sonnet56Fact: UsageFact = { ...opus56Fact, model: "claude-sonnet-5-6" };
+  expect(valueUsage(sonnet56Fact, defaultPriceBook).usd.amount).toBe("15.5");
+  expect(
+    valueUsage({ ...sonnet56Fact, tier: "fast" }, defaultPriceBook).usd.reason,
+  ).toBe("missing-rate");
 
   // Gemini 3.5 Flash-Lite: 标准档 $0.30 / $0.03 / $2.50；Flex 档文档舍入不一致，保留未计价。
   const flashLite = valueUsage(
@@ -710,7 +817,7 @@ test("GPT-6.2 Sol/Astra and GPT-6.3 Astra cover standard and priority tiers with
   ] as const) {
     const fact: UsageFact = {
       ...usage,
-      occurredAt: "2026-12-12T00:00:00Z",
+      occurredAt: "2026-12-22T00:00:00Z",
       model,
       tier: "standard",
       tokens: {
@@ -733,7 +840,7 @@ test("GPT-6.2 Sol/Astra and GPT-6.3 Astra cover standard and priority tiers with
     expect(standard.usd.reason).toBeNull();
     expect(
       valueUsage(
-        { ...fact, occurredAt: "2026-12-11T23:59:59Z" },
+        { ...fact, occurredAt: "2026-12-21T23:59:59Z" },
         defaultPriceBook,
       ).usd.reason,
     ).toBe("current-rate-applied-to-history");
@@ -873,7 +980,7 @@ test("route-prefix fallback matches trailing official model ID without fuzzy ali
   // 精确规则优先于剥离前缀；原名存在规则时缺失档位不回退到末段规则。
   const customBook = priceBookSchema.parse({
     ...defaultPriceBook,
-    version: "2026-12-12.1-custom",
+    version: "2026-12-22.1-custom",
     rules: [
       ...defaultPriceBook.rules,
       {
@@ -928,7 +1035,7 @@ test("model aliases overlay prices private groups, applies excludePrefixes, fold
       }),
     );
     const loaded1 = await loadPriceBook(undefined, aliasPath);
-    expect(loaded1.version).toMatch(/^2026-12-12\.1\+aliases-[0-9a-f]{16}$/);
+    expect(loaded1.version).toMatch(/^2026-12-22\.1\+aliases-[0-9a-f]{16}$/);
     expect(loaded1.excludeRoutePrefixes).toEqual(["group/", "pool/"]);
     expect(priceBookKey(loaded1).split("@")).toHaveLength(2);
 
@@ -986,7 +1093,7 @@ test("model aliases overlay prices private groups, applies excludePrefixes, fold
     );
     const excludeOnly = await loadPriceBook(undefined, excludeOnlyPath);
     expect(excludeOnly.version).toMatch(
-      /^2026-12-12\.1\+aliases-[0-9a-f]{16}$/,
+      /^2026-12-22\.1\+aliases-[0-9a-f]{16}$/,
     );
     expect(
       valueUsage({ ...groupFact, model: "GROUP/gpt-6.1-sol" }, excludeOnly).usd
@@ -1425,4 +1532,85 @@ test("LedgerStore revalues OpenAI >272K facts across ingest order, account updat
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Google Gemini A/B and routing variants price and merge into base models while keeping raw audit details", () => {
+  const variantCases = [
+    ["gemini-4-neon-control", "gemini-4-neon"],
+    ["gemini-4-neon-control-2", "gemini-4-neon"],
+    ["gemini-4-neon-treatment", "gemini-4-neon"],
+    ["gemini-4-hydrogen-tiered", "gemini-4-hydrogen"],
+    ["gemini-4-hydrogen-r", "gemini-4-hydrogen"],
+    ["gemini-helium-control", "gemini-helium"],
+    ["gemini-3.8-flash-tiered", "gemini-3.8-flash"],
+    ["gemini-3.8-flash-n", "gemini-3.8-flash"],
+  ] as const;
+
+  for (const [variant, base] of variantCases) {
+    expect(canonicalizeGeminiVariant(variant)).toBe(base);
+    const baseFact: UsageFact = {
+      ...usage,
+      occurredAt: "2026-12-22T00:00:00Z",
+      model: base,
+      tier: "standard",
+      tokens: {
+        input: 1_000_000,
+        cacheRead: 1_000_000,
+        cacheWrite: 0,
+        output: 1_000_000,
+        cacheWrite5m: null,
+        cacheWrite1h: null,
+        reasoning: null,
+      },
+    };
+    const variantFact: UsageFact = { ...baseFact, model: variant };
+    const expected = valueUsage(baseFact, defaultPriceBook);
+    const actual = valueUsage(variantFact, defaultPriceBook);
+    expect(actual.usd.amount).toBe(expected.usd.amount);
+    expect(actual.pricingModel).toBe(base);
+
+    // 报表记录合并到基础模型，同时在详情中保留原始 A/B 变体名以便审计。
+    const record = toLedgerRecord(
+      { fact: variantFact, valuation: actual },
+      (sourceId, accountId) => `${sourceId}:${accountId}`,
+    );
+    expect(record.model).toBe(base);
+    expect(record.details?.sentModel).toBe(variant);
+    expect(record.details?.requestedModel).toBe(variant);
+
+    // 带路由前缀的变体在未排除前缀时也正确计价。
+    const routed = valueUsage(
+      { ...baseFact, model: `agy-cli/${variant}` },
+      defaultPriceBook,
+    );
+    expect(routed.usd.amount).toBe(expected.usd.amount);
+    expect(routed.pricingModel).toBe(base);
+  }
+
+  // 独立产品变体不受实验后缀归一影响。
+  for (const distinct of [
+    "gemini-3.5-flash-lite",
+    "gemini-4-neon-cyber-permissive",
+    "gemini-3.8-flash-tts",
+  ]) {
+    expect(canonicalizeGeminiVariant(distinct)).toBe(distinct);
+  }
+
+  // 排除前缀仍阻止路由兜底。
+  const excludedBook = priceBookSchema.parse({
+    ...defaultPriceBook,
+    version: "2026-12-22.1-exclude-test",
+    excludeRoutePrefixes: ["group/"],
+  });
+  expect(
+    valueUsage(
+      {
+        ...usage,
+        occurredAt: "2026-12-22T00:00:00Z",
+        model: "group/gemini-4-neon-control",
+        tier: "standard",
+      },
+      excludedBook,
+    ).usd.reason,
+  ).toBe("missing-rate");
 });
