@@ -198,7 +198,7 @@ interface GeminiWindow {
   promotion?: { description: string; confirmedThrough: string };
 }
 
-/** Google Gemini 模型：支持标准档、可选 Flex 半价档，以及促销期/恢复期时间窗分段。 */
+/** Google Gemini 模型：支持标准档、可选 Priority (1.8x) 与 Flex (0.5x) 档，以及促销期/恢复期时间窗分段。 */
 function gemini(
   model: string,
   config: {
@@ -206,6 +206,7 @@ function gemini(
     cacheRead: string;
     output: string;
     flex?: boolean;
+    priority?: boolean;
     promo?: {
       until: string;
       confirmedThrough: string;
@@ -250,12 +251,9 @@ function gemini(
           },
         },
       ];
-  const tiers: Array<[PriceRule["tier"], string]> = config.flex
-    ? [
-        ["standard", "1"],
-        ["flex", "0.5"],
-      ]
-    : [["standard", "1"]];
+  const tiers: Array<[PriceRule["tier"], string]> = [["standard", "1"]];
+  if (config.priority) tiers.push(["priority", "1.8"]);
+  if (config.flex) tiers.push(["flex", "0.5"]);
   return windows.flatMap((win) =>
     tiers.map(([tier, factor]): PriceRule => {
       const rates = scaleRates({ ...win.rates, cacheWrite: null }, factor);
@@ -297,8 +295,8 @@ export function buildPriceBook(): PriceBook {
     schemaVersion: 1,
     id: "meterleaf",
     supersedes: ["meterleaf-openai"],
-    version: "2026-12-12.1",
-    publishedAt: "2026-12-12T00:00:00Z",
+    version: "2026-12-22.1",
+    publishedAt: "2026-12-22T00:00:00Z",
     unit: "per_million_tokens",
     sources: [
       "https://developers.openai.com/api/docs/pricing",
@@ -314,6 +312,7 @@ export function buildPriceBook(): PriceBook {
       "https://platform.claude.com/docs/en/build-with-claude/fast-mode",
       "https://opencode.ai/docs/go/",
       "https://ai.google.dev/gemini-api/docs/pricing",
+      "https://ai.google.dev/gemini-api/docs/models/gemini-helium",
       "https://cloud.google.com/vertex-ai/generative-ai/pricing",
       "https://cloud.google.com/model-garden/partner-models/pricing",
     ],
@@ -324,9 +323,9 @@ export function buildPriceBook(): PriceBook {
       "GPT-5.6-Sol promotional API pricing ($4.00/$0.40/$5.00/$20.00 Standard) applied through 2026-11-30; regular published rates ($5.00/$0.50/$6.25/$30.00 Standard) take effect from 2026-12-01.",
       "Codex auto-review has no separate row on the OpenAI API pricing table; its official model page documents it as fine-tuned from gpt-6-luna, so codex-auto-review uses gpt-6-luna USD rates.",
       "Only documented image model IDs and snapshots are included; generic gpt-image-2.5 and gpt-image-2.6 are not inferred as variant aliases.",
-      "Claude fast mode maps to the priority tier for Fable 5.2, Opus 5.5, Opus 5, Opus 4.8 and Opus 4.6 with 2x rates and stacked cache multipliers. US-only inference (1.1x) and web search fees are not applied.",
+      "Claude fast mode maps to the priority tier for Fable 5.2, Opus 5.6, Opus 5.5, Opus 5, Opus 4.8 and Opus 4.6 with 2x rates and stacked cache multipliers. US-only inference (1.1x) and web search fees are not applied.",
       "OpenCode Go DeepSeek V4.1 Flash uses Go's published Beijing weekday peak (09:00-12:00 and 14:00-18:00, UTC+8) and off-peak rates. GLM-5.3 and GLM-5.3-Flash match Go and Zhipu published rates with no cache-write rate.",
-      "Gemini 4 Neon ($3.00/$0.15/$15.00 Standard, $1.50/$0.075/$7.50 Flex), Gemini 4 Hydrogen ($1.50/$0.075/$7.50 Standard, $0.75/$0.0375/$3.75 Flex) and Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50 Standard) use permanent list rates; Gemini 3.5 Flash-Lite Flex is omitted due to upstream cached-input rounding differences ($0.02 vs $0.015). Promotional pricing applies through 2026-11-30 for Gemini 4 Carbon and Argon and through 2026-12-31 for Gemini 3.8 Flash.",
+      "Gemini Helium (gemini-helium, $1.50/$0.075/$7.50 Standard, $2.70/$0.135/$13.50 Priority, $0.75/$0.0375/$3.75 Flex), Gemini 4 Neon ($3.00/$0.15/$15.00 Standard, $5.40/$0.27/$27.00 Priority, $1.50/$0.075/$7.50 Flex), Gemini 4 Hydrogen ($1.50/$0.075/$7.50 Standard, $2.70/$0.135/$13.50 Priority, $0.75/$0.0375/$3.75 Flex) and Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50 Standard) use permanent list rates; Gemini 3.5 Flash-Lite Flex is omitted due to upstream cached-input rounding differences ($0.02 vs $0.015). Promotional pricing applies through 2026-11-30 for Gemini 4 Carbon and Argon (with Priority at 1.8x and Flex at 0.5x) and through 2026-12-31 for Gemini 3.8 Flash; scheduled 1.25x Gemini 4 cache-write billing begins 2027-01-12 and is not yet applied.",
       "GPT-6.2 Sol ($2.00/$0.10/$2.50/$10.00), GPT-6.2 Astra ($8.00/$0.40/$10.00/$40.00) and GPT-6.3 Astra ($8.00/$0.40/$10.00/$40.00) cover Standard and Priority (2x) tiers with >272K long-context rates on the API USD basis; none of these models publishes a Flex tier.",
       "GPT-OSS 120B uses Google Cloud Vertex AI Model Garden partner pricing ($0.09 input, $0.36 output) with null cache read/write rates.",
     ],
@@ -439,14 +438,16 @@ export function buildPriceBook(): PriceBook {
         fast: true,
       }),
       ...claude("claude-fable-5-1", "10", { cacheReadFactor: "0.025" }),
-      ...claude("claude-opus-5-5", "4", {
+      ...claude(["claude-opus-5-6", "claude-opus-5-5"], "4", {
         cacheReadFactor: "0.05",
         fast: true,
       }),
       ...claude(["claude-opus-5", "claude-opus-4-8", "claude-opus-4-6"], "5", {
         fast: true,
       }),
-      ...claude("claude-sonnet-5-5", "2", { cacheReadFactor: "0.05" }),
+      ...claude(["claude-sonnet-5-6", "claude-sonnet-5-5"], "2", {
+        cacheReadFactor: "0.05",
+      }),
       ...claude("claude-sonnet-5", "2"),
       ...claude("claude-haiku-5-5", "0.1", {
         apiLongContext: { threshold: 100000, multiplier: "5" },
@@ -485,22 +486,32 @@ export function buildPriceBook(): PriceBook {
       }),
 
       // Google Gemini 与 Vertex AI Model Garden 系列
+      ...gemini("gemini-helium", {
+        input: "1.5",
+        cacheRead: "0.075",
+        output: "7.5",
+        priority: true,
+        flex: true,
+      }),
       ...gemini("gemini-4-neon", {
         input: "3",
         cacheRead: "0.15",
         output: "15",
+        priority: true,
         flex: true,
       }),
       ...gemini("gemini-4-hydrogen", {
         input: "1.5",
         cacheRead: "0.075",
         output: "7.5",
+        priority: true,
         flex: true,
       }),
       ...gemini("gemini-4-carbon", {
         input: "4",
         cacheRead: "0.2",
         output: "20",
+        priority: true,
         flex: true,
         promo: {
           until: "2026-12-01T00:00:00Z",
@@ -516,6 +527,7 @@ export function buildPriceBook(): PriceBook {
         input: "4",
         cacheRead: "0.2",
         output: "20",
+        priority: true,
         flex: true,
         promo: {
           until: "2026-12-01T00:00:00Z",
@@ -531,6 +543,7 @@ export function buildPriceBook(): PriceBook {
         input: "1.5",
         cacheRead: "0.15",
         output: "7.5",
+        priority: true,
         flex: true,
         promo: {
           until: "2027-01-01T00:00:00Z",

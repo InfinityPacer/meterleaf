@@ -730,6 +730,7 @@ const enumModels: Record<number, { model: string; effort?: string }> = {
 };
 
 const displayModels: Record<string, string> = {
+  "gemini helium": "gemini-helium",
   "gemini 4 neon": "gemini-4-neon",
   "gemini 4 hydrogen": "gemini-4-hydrogen",
   "gemini 4 carbon": "gemini-4-carbon",
@@ -737,6 +738,8 @@ const displayModels: Record<string, string> = {
   "gemini 3.8 flash": "gemini-3.8-flash",
   "gemini 3.5 flash lite": "gemini-3.5-flash-lite",
   "gemini 3.1 flash lite": "gemini-3.1-flash-lite",
+  "claude opus 5.6": "claude-opus-5-6",
+  "claude sonnet 5.6": "claude-sonnet-5-6",
   "claude opus 5.5": "claude-opus-5-5",
   "claude sonnet 5.5": "claude-sonnet-5-5",
   "gpt-oss 120b": "gpt-oss-120b",

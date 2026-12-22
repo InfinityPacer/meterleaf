@@ -41,7 +41,7 @@ Meterleaf 将费率保存在独立 JSON 文件中，内置表由声明式源表 
 
 具体金额、模型覆盖和来源链接以 [紧凑目录源表](../prices/catalog.ts) 及生成的 [内置价格 JSON](../prices/meterleaf.json) 为准，文档不另行维护一份费率表。内置表是特定版本的观测快照，不保证与供应商未来价格实时一致。
 
-Claude 规则使用 Anthropic 公布的 API 价格，它是估值，不是 Claude 订阅账单。只收录官方模型页列出的模型 ID 与别名，其他 Claude 模型保留未计价。Fable 5.2、Opus 5.5、Opus 5、Opus 4.8 与 Opus 4.6 的快速模式记为 `priority` 档，按快速模式基础价再叠加缓存倍率。Haiku 5.5 对超过 100K 总输入的请求套用官方高档费率。仅限美国推理的 1.1 倍加价和网页搜索按次费用不计入。
+Claude 规则使用 Anthropic 公布的 API 价格，它是估值，不是 Claude 订阅账单。只收录官方模型页列出的模型 ID 与别名，其他 Claude 模型保留未计价。Fable 5.2、Opus 5.6、Opus 5.5、Opus 5、Opus 4.8 与 Opus 4.6 的快速模式记为 `priority` 档，按快速模式基础价再叠加缓存倍率。Haiku 5.5 对超过 100K 总输入的请求套用官方高档费率。仅限美国推理的 1.1 倍加价和网页搜索按次费用不计入。
 
 OpenAI 文本与编码模型覆盖 GPT-5.4 与 Mini、GPT-5.6（Sol / Terra / Luna）、GPT-6（Astra / Sol / Luna）、GPT-6.1（Sol / Terra）、GPT-6.2（Sol / Astra）以及 GPT-6.3（Astra），各自使用独立规则，不相互继承长上下文档位，未配置的 Priority、Flex 或缓存写入费率不会从标准档推导。其中 GPT-6.2 Sol / Astra 与 GPT-6.3 Astra 仅包含 Standard 与 Priority（2x）档位，未公布 Flex 档；GPT-5.6 Sol 按有效日期分段记录至 `2026-11-30` 的促销价及 `2026-12-01` 起的常规费率。`codex-auto-review` 没有自己的公布价，OpenAI 把 Codex 自动评审路由到 `gpt-6-luna` 执行，因此按 `gpt-6-luna` 的公布费率估值。
 
@@ -49,7 +49,7 @@ OpenAI 文本与编码模型覆盖 GPT-5.4 与 Mini、GPT-5.6（Sol / Terra / Lu
 
 通过 OpenCode Go 接入的 DeepSeek V4.1 Flash 使用 Go 公布的每百万 token 价格，并按 Go 公布的峰时规则区分工作日峰时（UTC `01:00-04:00` 与 `06:00-10:00`，对应北京时间 `09:00-12:00` 与 `14:00-18:00`）与非峰时；它不是 Go 月费账单，未公布缓存写入价，含缓存写入的记录保留未计价。GLM-5.3 与 GLM-5.3-Flash 同样按 Go 与智谱公布的每百万 token 价格估值，没有峰时区分，缓存写入保留未计价。
 
-Antigravity 使用的模型同样按官方公开的每百万 token 费率估值，不是 Google AI Ultra 订阅账单。`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon`、`gemini-4-argon` 与 `gemini-3.8-flash` 采用 Google Gemini API 与 Vertex AI 公布的标准档与 Flex 档价格，其中 `gemini-4-neon` 与 `gemini-4-hydrogen` 无促销分段，其余三款按有效日期分段记录促销期与促销结束后的标准费率。`gemini-3.5-flash-lite` 采用官方标准档价格，因其 Flex 档缓存读取价在两处文档存在舍入差异而暂不推断 Flex 档。各款 Gemini 模型均无输入长度分档，当前生效的按 token 缓存写入单价未公布，保留未计价。`claude-opus-5-5` 与 `claude-sonnet-5-5` 使用 Anthropic 官方模型价格，采集器把带思考档位后缀（含 `xhigh`）的响应模型名归一到基础模型 ID。`gpt-oss-120b` 采用 Google Cloud Vertex AI Model Garden 公布的 `openai/gpt-oss-120b-maas` 托管价格，该模型未公布缓存读写折扣，含非零缓存读写的记录保留未计价。历史会话中出现的 `claude-opus-4-6-thinking` 是开启思考的 Opus 4.6，思考 token 按输出计价，归一到 `claude-opus-4-6` 并使用其官方费率。
+Antigravity 使用的模型同样按官方公开的每百万 token 费率估值，不是 Google AI Ultra 订阅账单。`gemini-helium`、`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-carbon`、`gemini-4-argon` 与 `gemini-3.8-flash` 采用 Google Gemini API 与 Vertex AI 公布的标准档、Priority 档（1.8x）与 Flex 档（0.5x）价格，其中 `gemini-helium`、`gemini-4-neon` 与 `gemini-4-hydrogen` 无促销分段，其余三款按有效日期分段记录促销期与促销结束后的标准费率。`gemini-3.5-flash-lite` 采用官方标准档价格，因其 Flex 档缓存读取价在两处文档存在舍入差异而暂不推断 Flex 档。各款 Gemini 模型均无输入长度分档，当前生效的按 token 缓存写入单价未计入（Google 计划自 `2027-01-12` 起对 Gemini 4 系列按基础输入价 1.25x 计费），含非零缓存写入的记录暂保留未计价。`claude-opus-5-6`、`claude-sonnet-5-6`、`claude-opus-5-5` 与 `claude-sonnet-5-5` 使用 Anthropic 官方模型价格，采集器把带思考档位后缀（含 `xhigh`）的响应模型名归一到基础模型 ID。`gpt-oss-120b` 采用 Google Cloud Vertex AI Model Garden 公布的 `openai/gpt-oss-120b-maas` 托管价格，该模型未公布缓存读写折扣，含非零缓存读写的记录保留未计价。历史会话中出现的 `claude-opus-4-6-thinking` 是开启思考的 Opus 4.6，思考 token 按输出计价，归一到 `claude-opus-4-6` 并使用其官方费率。
 
 计价模型按三步依次解析：先精确匹配原始模型名；未命中时查显式 `modelAliases` 映射；仍未命中且模型名含 `/` 路由前缀（如 `codex/gpt-6.1-sol`、`google-vertex/gemini-4-hydrogen`、`agy-cli/claude-opus-5-5`）、同时未命中 `excludeRoutePrefixes` 排除名单时，剥离路由前缀并按末段模型 ID 精确匹配已有官方规则，在估值中保留 `pricingModel` 以便审计。原名已有规则时不回退到末段，不做跨模型模糊别名；命中排除名单的私有分组（如配置了 `group/`）在没有原名精确规则且未配置显式别名时保持未计价。网关参考价不是已核实的官方报价。图像与实时模型需要相应媒体 Token 分桶，不能用文本四桶冒充完整费用。
 

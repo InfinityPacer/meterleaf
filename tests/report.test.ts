@@ -223,9 +223,12 @@ describe("prototype report contract", () => {
     expect(modelLabel("gpt-5.4-mini")).toBe("GPT 5.4 Mini");
     expect(modelLabel("gpt-image-2.6-sunburst")).toBe("GPT Image 2.6 Sunburst");
     expect(modelLabel("claude-fable-5-2")).toBe("Claude Fable 5.2");
+    expect(modelLabel("claude-opus-5-6")).toBe("Claude Opus 5.6");
+    expect(modelLabel("claude-sonnet-5-6")).toBe("Claude Sonnet 5.6");
     expect(modelLabel("claude-haiku-4-5-20251001")).toBe(
       "Claude Haiku 4.5 (20251001)",
     );
+    expect(modelLabel("gemini-helium")).toBe("Gemini Helium");
     expect(modelLabel("gemini-4-neon")).toBe("Gemini 4 Neon");
     expect(modelLabel("gemini-4-hydrogen")).toBe("Gemini 4 Hydrogen");
     expect(modelLabel("gemini-3.5-flash-lite")).toBe("Gemini 3.5 Flash-Lite");

@@ -430,6 +430,50 @@ test("decodeAgyGenMetadata decodes wire fields, mutually exclusive buckets, and 
 test("normalizeAgyModel maps all Antigravity models and prices them through defaultPriceBook", () => {
   expect(
     normalizeAgyModel({
+      responseModel: "gemini-helium-xhigh",
+      modelDisplayName: "Gemini Helium (XHigh)",
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-helium",
+    upstreamModel: "gemini-helium-xhigh",
+    reasoningEffort: "xhigh",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: null,
+      modelDisplayName: "Gemini Helium (High)",
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "gemini-helium",
+    upstreamModel: null,
+    reasoningEffort: "high",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: "claude-opus-5-6-high",
+      modelDisplayName: "Claude Opus 5.6 (High)",
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "claude-opus-5-6",
+    upstreamModel: "claude-opus-5-6-high",
+    reasoningEffort: "high",
+  });
+  expect(
+    normalizeAgyModel({
+      responseModel: null,
+      modelDisplayName: "Claude Sonnet 5.6 (Medium)",
+      modelEnum: null,
+    }),
+  ).toEqual({
+    model: "claude-sonnet-5-6",
+    upstreamModel: null,
+    reasoningEffort: "medium",
+  });
+  expect(
+    normalizeAgyModel({
       responseModel: "gemini-4-neon-xhigh",
       modelDisplayName: "Gemini 4 Neon (XHigh)",
       modelEnum: 1532,
@@ -620,6 +664,7 @@ test("normalizeAgyModel maps all Antigravity models and prices them through defa
   const gemini = quotaModelScope("seven-day", true)!;
   const thirdParty = quotaModelScope("seven-day-3p")!;
   for (const model of [
+    "gemini-helium",
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
@@ -630,6 +675,8 @@ test("normalizeAgyModel maps all Antigravity models and prices them through defa
     expect([gemini(model), thirdParty(model)]).toEqual([true, false]);
   }
   for (const model of [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "gpt-oss-120b",
@@ -640,12 +687,15 @@ test("normalizeAgyModel maps all Antigravity models and prices them through defa
   expect(quotaModelScope("seven-day")).toBeNull();
 
   for (const model of [
+    "gemini-helium",
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
     "gemini-4-argon",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-opus-4-6",
