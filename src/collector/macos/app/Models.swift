@@ -344,7 +344,29 @@ struct ServiceStatusDTO: Codable, Equatable, Sendable {
   struct AgentStateDTO: Codable, Equatable, Sendable {
     let status: String
     let label: String
+    let needsRepair: Bool?
   }
+
+  /// 由每次读取的实际状态推导，恢复、批准或卸载后随之消失，不单独保存。
+  var issue: ServiceIssue? {
+    let agents = [("同步", sync), ("OTEL 中继", otelRelay)]
+    func names(_ matches: (AgentStateDTO) -> Bool) -> String? {
+      let found = agents.filter { matches($0.1) }.map { $0.0 }
+      return found.isEmpty ? nil : found.joined(separator: "、")
+    }
+    if let names = names({ $0.needsRepair == true }) {
+      return ServiceIssue(text: "\(names)未能启动，重新登记后台任务即可恢复", needsApproval: false)
+    }
+    if let names = names({ $0.status == "requires-approval" }) {
+      return ServiceIssue(text: "\(names)需要在「系统设置 → 通用 → 登录项与扩展」中批准", needsApproval: true)
+    }
+    return nil
+  }
+}
+
+struct ServiceIssue: Equatable, Sendable {
+  let text: String
+  let needsApproval: Bool
 }
 
 struct TaskStatusDTO: Codable, Equatable, Sendable, Identifiable {

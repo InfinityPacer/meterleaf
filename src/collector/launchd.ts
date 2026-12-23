@@ -306,7 +306,8 @@ function spawn(command: string[]): {
   };
 }
 
-function helper(
+/** 通过包内注册助手查询或变更一个后台任务的登记。 */
+export function controlService(
   bundle: string,
   action: "register" | "unregister" | "status",
   plistName: string = SERVICE_PLIST,
@@ -336,14 +337,20 @@ export function serviceStatus(
   bundle: string,
   plistName: string = SERVICE_PLIST,
 ): ServiceStatus {
-  return helper(bundle, "status", plistName).status;
+  return controlService(bundle, "status", plistName).status;
 }
 
 function domain(): string {
   return `gui/${process.getuid?.() ?? 0}`;
 }
 
-function removeLegacy(agent: LegacyAgent, steps: string[]) {
+/** launchctl 里该任务的当前状态；未加载时为 null。 */
+export function printService(label: string): string | null {
+  const result = spawn(["/bin/launchctl", "print", `${domain()}/${label}`]);
+  return result.ok ? result.stdout : null;
+}
+
+export function removeLegacy(agent: LegacyAgent, steps: string[]) {
   const stopped = spawn([
     "/bin/launchctl",
     "bootout",
@@ -360,47 +367,6 @@ function requireDarwin(command: string) {
   if (process.platform !== "darwin") {
     throw new Error(`${command} 仅支持 macOS`);
   }
-}
-
-const REREGISTER_DELAY_MS = 5_000;
-
-/**
- * 通过应用包注册两个后台任务（同步与 OTEL 中转），并清理旧式 LaunchAgent，
- * 保证同一时刻只有一种在运行。
- */
-export function installService(
-  bundle: string,
-  legacy: readonly LegacyAgent[],
-): string[] {
-  requireDarwin("install-launchd");
-  const steps: string[] = [];
-  for (const agent of legacy) removeLegacy(agent, steps);
-  // 已登记时先注销再注册，让系统按当前应用包重新登记。
-  let unregistered = false;
-  for (const agent of SERVICE_AGENTS) {
-    if (serviceStatus(bundle, agent.plistName) !== "not-registered") {
-      helper(bundle, "unregister", agent.plistName);
-      unregistered = true;
-    }
-  }
-  // 紧接着注册时，系统可能仍按旧登记里的代码签名校验而拒绝启动，留出注销生效的时间。
-  if (unregistered) Bun.sleepSync(REREGISTER_DELAY_MS);
-  for (const agent of SERVICE_AGENTS) {
-    const result = helper(bundle, "register", agent.plistName);
-    if (result.status === "requires-approval") {
-      steps.push(
-        `后台任务 ${agent.label} 已登记，等待批准: 请在「系统设置 → 通用 → 登录项与扩展」中打开 Meterleaf`,
-      );
-      continue;
-    }
-    if (!result.ok || result.status !== "enabled") {
-      throw new Error(
-        `注册后台任务 ${agent.label} 失败（${result.status}）: ${result.output}`,
-      );
-    }
-    steps.push(`已注册后台任务 ${agent.label}，${agent.summary}`);
-  }
-  return steps;
 }
 
 export function installLaunchd(plans: readonly LaunchdPlan[]): string[] {
@@ -443,7 +409,7 @@ export function uninstallLaunchd(
   if (bundle) {
     for (const agent of SERVICE_AGENTS) {
       if (serviceStatus(bundle, agent.plistName) === "not-registered") continue;
-      const result = helper(bundle, "unregister", agent.plistName);
+      const result = controlService(bundle, "unregister", agent.plistName);
       if (!result.ok) {
         throw new Error(`注销后台任务 ${agent.label} 失败: ${result.output}`);
       }
@@ -491,9 +457,9 @@ export function restartOtelRelayService(
   if (bundle) {
     const status = serviceStatus(bundle, OTEL_RELAY_PLIST);
     if (status !== "not-registered") {
-      helper(bundle, "unregister", OTEL_RELAY_PLIST);
+      controlService(bundle, "unregister", OTEL_RELAY_PLIST);
     }
-    const registered = helper(bundle, "register", OTEL_RELAY_PLIST);
+    const registered = controlService(bundle, "register", OTEL_RELAY_PLIST);
     return {
       ok: registered.ok && registered.status === "enabled",
       method: "smappservice-reregister",

@@ -55,6 +55,7 @@ final class CollectorBridge: Sendable {
 
   var quotaSummaryURL: URL { dataDir.appendingPathComponent("quota-summary.json") }
   var syncStatusURL: URL { dataDir.appendingPathComponent("sync-status.json") }
+  var serviceRegistrationURL: URL { dataDir.appendingPathComponent("service-registration.json") }
   var configURL: URL { dataDir.appendingPathComponent("config.json") }
   var logsDirURL: URL { dataDir.appendingPathComponent("logs", isDirectory: true) }
   var collectorLogURL: URL { logsDirURL.appendingPathComponent("collector.log") }
@@ -288,7 +289,7 @@ final class CollectorBridge: Sendable {
 
   func watchedFingerprint() -> String {
     let fm = FileManager.default
-    let urls = [quotaSummaryURL, syncStatusURL, configURL, collectorLogURL, collectorErrLogURL]
+    let urls = [quotaSummaryURL, syncStatusURL, configURL, serviceRegistrationURL, collectorLogURL, collectorErrLogURL]
     return urls.map { url -> String in
       guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return "-" }
       let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0

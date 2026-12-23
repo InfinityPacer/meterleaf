@@ -185,8 +185,19 @@ final class AppStore {
     }
 
     Task {
-      await refreshCollectorStatus()
+      await ensureServices()
     }
+  }
+
+  /// 替换应用后旧登记可能失效；启动时由 CLI 核对，需要时自动重新登记并确认任务真的启动。
+  private func ensureServices() async {
+    let canRepair = !isDevBundle && !serviceActionBusy
+    if canRepair { serviceActionBusy = true }
+    await refreshCollectorStatus()
+    guard canRepair else { return }
+    _ = await bridge.runCLI(["ensure-launchd"], timeoutSeconds: 90)
+    await refreshCollectorStatus()
+    serviceActionBusy = false
   }
 
   func stopMonitoring() {
@@ -316,6 +327,11 @@ final class AppStore {
       return true
     }
     return false
+  }
+
+  /// 需要用户处理的后台任务问题；正在重新登记时状态尚未稳定，不提示。
+  var serviceIssue: ServiceIssue? {
+    isDevBundle || isUninitialized || serviceActionBusy ? nil : collectorStatus?.services.issue
   }
 
   /// 后台任务登记仍显示已启用、实际却没有运行时，只能从同步状态长时间未更新看出来。
@@ -735,7 +751,15 @@ final class AppStore {
     }
   }
 
+  /// 重新登记期间中继会随之重启，此时不接受单独重启。
+  private func rejectRestartWhileBusy() -> Bool {
+    guard serviceActionBusy || restartingOtel else { return false }
+    saveBannerMessage = (.warn, "后台任务正在更新，请稍后再重启中继")
+    return true
+  }
+
   func saveAndRestartOtelRelay() {
+    guard !rejectRestartWhileBusy() else { return }
     guard let port = Int(otelPortDraft.trimmingCharacters(in: .whitespaces)),
           port >= 1024, port <= 65535 else {
       saveBannerMessage = (.error, "端口必须是 1024 到 65535 之间的整数")
@@ -750,6 +774,7 @@ final class AppStore {
       await refreshCollectorStatus()
       return
     }
+    guard !rejectRestartWhileBusy() else { return }
     restartingOtel = true
     let output = await bridge.runCLI(["otel-relay", "restart", "--json"], timeoutSeconds: 15)
     restartingOtel = false
@@ -845,17 +870,20 @@ final class AppStore {
   }
 
   func installOrReinstallServices() {
-    guard !isDevBundle, !serviceActionBusy else { return }
+    guard !isDevBundle, !serviceActionBusy, !restartingOtel else { return }
     serviceActionBusy = true
     Task {
-      let output = await bridge.runCLI(["install-launchd"], timeoutSeconds: 40)
+      let output = await bridge.runCLI(["install-launchd"], timeoutSeconds: 90)
+      await refreshCollectorStatus()
       serviceActionBusy = false
-      if output.exitCode == 0 {
+      if output.exitCode == 0, let issue = serviceIssue {
+        saveBannerMessage = (.warn, issue.text)
+      } else if output.exitCode == 0 {
         saveBannerMessage = (.ok, output.stdout.split(separator: "\n").first.map(String.init) ?? "后台任务已注册")
       } else {
-        saveBannerMessage = (.error, output.stderr.isEmpty ? output.stdout : output.stderr)
+        let detail = output.stderr.isEmpty ? output.stdout : output.stderr
+        saveBannerMessage = (.error, detail.isEmpty ? "重新登记超时，请重试" : detail)
       }
-      await refreshCollectorStatus()
     }
   }
 

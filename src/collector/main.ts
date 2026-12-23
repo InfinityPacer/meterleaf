@@ -58,19 +58,28 @@ import {
   appBundleOf,
   appendLog,
   installLaunchd,
-  installService,
   legacyAgents,
+  removeLegacy,
   OTEL_RELAY_LABEL,
-  OTEL_RELAY_PLIST,
   otelRelayProgramArguments,
   restartOtelRelayService,
   SERVICE_AGENTS,
   SERVICE_LABEL,
-  SERVICE_PLIST,
   serviceStatus,
   syncProgramArguments,
   uninstallLaunchd,
+  type LegacyAgent,
 } from "./launchd";
+import {
+  clearRegistrationRecord,
+  ensureServices,
+  isInstalledBundle,
+  registerAndRecord,
+  registrationRecordPath,
+  serviceNeedsRepair,
+  serviceOps,
+  type ServiceOps,
+} from "./service-registration";
 import { acquireLock } from "./lock";
 import type { OpenCodeReaderSources } from "./opencode";
 import { readOpenCode } from "./opencode";
@@ -2094,6 +2103,8 @@ function runBindHistory(paths: CollectorPaths, json = false): number {
   }
 }
 
+const DEV_BUNDLE_NAME = "Meterleaf Dev.app";
+
 const serviceStatusLabels = {
   enabled: "已启用（Meterleaf.app）",
   "requires-approval": "等待在「登录项与扩展」中批准",
@@ -2140,44 +2151,196 @@ function customEnvironment(
   return Object.keys(environment).length > 0 ? environment : null;
 }
 
-function runInstall(
+/** 后台任务命令依赖的系统环境；测试中替换，避免改动本机真实登记。 */
+export interface ServiceHost {
+  bundle: string | null;
+  /** 应用位于「应用程序」文件夹且不是开发包。 */
+  installed: boolean;
+  legacy: LegacyAgent[];
+  ops: ServiceOps | null;
+  removeLegacy: typeof removeLegacy;
+  installLaunchd: typeof installLaunchd;
+  uninstallLaunchd: typeof uninstallLaunchd;
+  restartOtelRelay: typeof restartOtelRelayService;
+}
+
+function systemServiceHost(): ServiceHost {
+  const bundle = process.platform === "darwin" ? appBundleOf() : null;
+  return {
+    bundle,
+    installed:
+      bundle !== null &&
+      isInstalledBundle(bundle) &&
+      basename(bundle) !== DEV_BUNDLE_NAME,
+    legacy: legacyAgents(),
+    ops: bundle ? serviceOps(bundle) : null,
+    removeLegacy,
+    installLaunchd,
+    uninstallLaunchd,
+    restartOtelRelay: restartOtelRelayService,
+  };
+}
+
+/** 改动后台任务登记的命令互斥，避免在注销后的等待期内被另一条命令提前注册。 */
+function withServiceLock<T>(
+  paths: CollectorPaths,
+  run: () => T,
+): { result: T } | null {
+  mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
+  const release = acquireLock(join(paths.dataDir, "service-registration.lock"));
+  if (!release) return null;
+  try {
+    return { result: run() };
+  } finally {
+    release();
+  }
+}
+
+const SERVICES_BUSY = "另一个后台任务操作正在进行，请稍后重试";
+
+export function runInstall(
   paths: CollectorPaths,
   claudeJsonOption: string | undefined,
+  host: ServiceHost = systemServiceHost(),
 ): number {
   if (!loadConfig(paths.configFile)) {
     throw new Error("尚未初始化，请先运行 meterleaf-collector init");
   }
   mkdirSync(paths.logDir, { recursive: true, mode: 0o700 });
-  const environment = customEnvironment(paths, claudeJsonOption);
-  const bundle = appBundleOf();
-  const legacy = legacyAgents();
-  let steps: string[];
-  if (bundle && !environment) {
-    steps = installService(bundle, legacy);
+  const locked = withServiceLock(paths, () =>
+    installServices(paths, customEnvironment(paths, claudeJsonOption), host),
+  );
+  if (!locked) {
+    console.error(SERVICES_BUSY);
+    return 1;
+  }
+  return locked.result;
+}
+
+function installServices(
+  paths: CollectorPaths,
+  environment: Record<string, string> | null,
+  { bundle, legacy, ops, ...host }: ServiceHost,
+): number {
+  const steps: string[] = [];
+  const failed: string[] = [];
+  if (bundle && ops && !environment) {
+    for (const agent of legacy) host.removeLegacy(agent, steps);
+    const result = registerAndRecord(
+      bundle,
+      registrationRecordPath(paths.dataDir),
+      SERVICE_AGENTS,
+      ops,
+    );
+    for (const agent of result.started) {
+      steps.push(`已注册后台任务 ${agent.label}，${agent.summary}`);
+    }
+    for (const agent of result.needsApproval) {
+      steps.push(
+        `后台任务 ${agent.label} 已登记，等待批准: 请在「系统设置 → 通用 → 登录项与扩展」中打开 Meterleaf`,
+      );
+    }
+    for (const agent of result.failed) failed.push(agent.label);
   } else {
     if (bundle) {
       console.log(
         "使用了自定义路径，改为安装旧式 LaunchAgent；登录项中会显示为可执行文件名。",
       );
     }
-    steps = installLaunchd([
-      {
-        plistPath: legacy[0]!.path,
-        programArguments: syncProgramArguments(),
-        environment: environment ?? {},
-      },
-      {
-        plistPath: legacy[1]!.path,
-        programArguments: otelRelayProgramArguments(),
-        environment: environment ?? {},
-        label: legacy[1]!.label,
-        keepAlive: true,
-      },
-    ]);
+    steps.push(
+      ...host.installLaunchd([
+        {
+          plistPath: legacy[0]!.path,
+          programArguments: syncProgramArguments(),
+          environment: environment ?? {},
+        },
+        {
+          plistPath: legacy[1]!.path,
+          programArguments: otelRelayProgramArguments(),
+          environment: environment ?? {},
+          label: legacy[1]!.label,
+          keepAlive: true,
+        },
+      ]),
+    );
+    clearRegistrationRecord(registrationRecordPath(paths.dataDir));
   }
   for (const step of steps) console.log(step);
   console.log(`日志: ${paths.logDir}`);
+  if (failed.length > 0) {
+    console.error(
+      `后台任务已登记，但系统未能启动: ${failed.join("、")}。请稍后重新运行 install-launchd`,
+    );
+    return 1;
+  }
   return 0;
+}
+
+/**
+ * 供菜单栏应用启动时调用，核对并在需要时重新登记后台任务。
+ * 尚未初始化、使用旧式 LaunchAgent 或应用不在「应用程序」里时不处理。
+ */
+export function runEnsureServices(
+  paths: CollectorPaths,
+  claudeJsonOption: string | undefined,
+  host: ServiceHost = systemServiceHost(),
+): number {
+  const { bundle, ops } = host;
+  const applicable =
+    bundle !== null &&
+    ops !== null &&
+    host.installed &&
+    !customEnvironment(paths, claudeJsonOption) &&
+    !host.legacy.some((agent) => existsSync(agent.path)) &&
+    inspectConfig(paths.configFile).ok;
+  if (!applicable) {
+    console.log(JSON.stringify({ action: "none", message: "无需处理" }));
+    return 0;
+  }
+  let result: ReturnType<typeof ensureServices>;
+  try {
+    result = withServiceLock(paths, () =>
+      ensureServices(bundle, registrationRecordPath(paths.dataDir), ops),
+    )?.result ?? { action: "none", message: SERVICES_BUSY };
+  } catch (error) {
+    result = {
+      action: "failed",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+  console.log(JSON.stringify(result));
+  return result.action === "failed" ? 1 : 0;
+}
+
+export function runUninstall(
+  paths: CollectorPaths,
+  host: ServiceHost = systemServiceHost(),
+): number {
+  const locked = withServiceLock(paths, () => {
+    const steps = host.uninstallLaunchd(host.bundle, host.legacy);
+    clearRegistrationRecord(registrationRecordPath(paths.dataDir));
+    return steps;
+  });
+  if (!locked) {
+    console.error(SERVICES_BUSY);
+    return 1;
+  }
+  for (const step of locked.result) console.log(step);
+  return 0;
+}
+
+export function runRestartOtelRelay(
+  paths: CollectorPaths,
+  json: boolean,
+  host: ServiceHost = systemServiceHost(),
+): number {
+  const result = withServiceLock(paths, () =>
+    host.restartOtelRelay(host.bundle, host.legacy),
+  )?.result ?? { ok: false, method: "busy", output: SERVICES_BUSY };
+  if (json) console.log(JSON.stringify(result));
+  else if (result.ok) console.log(result.output);
+  else console.error(result.output);
+  return result.ok ? 0 : 1;
 }
 
 /** 后台任务没有终端，把标准输出与错误分别追加到日志目录。 */
@@ -2272,27 +2435,34 @@ export function formatAgyRefreshLines(
   return lines;
 }
 
-function structuredServiceStatus() {
-  const legacy = new Map(
-    legacyAgents().map((agent) => [agent.label, agent.path]),
-  );
-  const bundle = process.platform === "darwin" ? appBundleOf() : null;
-  const resolveAgent = (label: string, plistName: string) => {
-    const legacyPath = legacy.get(label);
+export function structuredServiceStatus(
+  paths: Pick<CollectorPaths, "dataDir">,
+  { bundle, legacy, ops }: ServiceHost = systemServiceHost(),
+) {
+  const recordPath = registrationRecordPath(paths.dataDir);
+  const resolveAgent = (label: string) => {
+    const agent = SERVICE_AGENTS.find((item) => item.label === label)!;
+    const legacyPath = legacy.find((item) => item.label === label)?.path;
     if (legacyPath && existsSync(legacyPath)) {
       return {
         status: "legacy-installed",
         label: "已安装（旧式 LaunchAgent）",
+        needsRepair: false,
       };
     }
-    if (bundle) {
-      const st = serviceStatus(bundle, plistName);
-      return { status: st, label: serviceStatusLabels[st] };
+    if (ops) {
+      const status = ops.status(agent);
+      return {
+        status,
+        label: serviceStatusLabels[status],
+        // 系统无法启动时登记状态仍是「已启用」，需要单独向 launchd 确认。
+        needsRepair: serviceNeedsRepair(agent, status, recordPath, ops),
+      };
     }
-    return { status: "not-registered", label: "未安装" };
+    return { status: "not-registered", label: "未安装", needsRepair: false };
   };
-  const sync = resolveAgent(SERVICE_LABEL, SERVICE_PLIST);
-  const otelRelay = resolveAgent(OTEL_RELAY_LABEL, OTEL_RELAY_PLIST);
+  const sync = resolveAgent(SERVICE_LABEL);
+  const otelRelay = resolveAgent(OTEL_RELAY_LABEL);
   const hasLegacy =
     sync.status === "legacy-installed" ||
     otelRelay.status === "legacy-installed";
@@ -2300,7 +2470,7 @@ function structuredServiceStatus() {
   return {
     mode,
     bundlePath: bundle,
-    isDevBundle: Boolean(bundle && basename(bundle) === "Meterleaf Dev.app"),
+    isDevBundle: Boolean(bundle && basename(bundle) === DEV_BUNDLE_NAME),
     sync,
     otelRelay,
   };
@@ -2309,7 +2479,7 @@ function structuredServiceStatus() {
 function runStatusJson(paths: CollectorPaths) {
   const inspected = inspectConfig(paths.configFile);
   const config = inspected.ok ? inspected.config : null;
-  const services = structuredServiceStatus();
+  const services = structuredServiceStatus(paths);
   const discoveredProfiles = config?.claude?.profilesDir
     ? discoverClaudeProfiles(
         config.claude.profilesDir,
@@ -2735,15 +2905,7 @@ export async function main(argv: string[]): Promise<number> {
       return runOtelHeaders(paths);
     case "otel-relay":
       if (positionals[1] === "restart") {
-        const result = restartOtelRelayService(appBundleOf(), legacyAgents());
-        if (values.json) {
-          console.log(JSON.stringify(result));
-        } else if (result.ok) {
-          console.log(result.output);
-        } else {
-          console.error(result.output);
-        }
-        return result.ok ? 0 : 1;
+        return runRestartOtelRelay(paths, values.json === true);
       }
       return await runOtelRelay(paths);
     case "bind-history":
@@ -2764,11 +2926,11 @@ export async function main(argv: string[]): Promise<number> {
       return await runTasks(paths, positionals.slice(1), trailing, values);
     case "install-launchd":
       return runInstall(paths, values["claude-json"]);
+    // 应用内部使用，不列入帮助。
+    case "ensure-launchd":
+      return runEnsureServices(paths, values["claude-json"]);
     case "uninstall-launchd":
-      for (const step of uninstallLaunchd(appBundleOf(), legacyAgents())) {
-        console.log(step);
-      }
-      return 0;
+      return runUninstall(paths);
     default:
       console.error(`未知命令: ${command}\n`);
       console.error(help);
