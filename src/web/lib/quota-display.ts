@@ -103,10 +103,18 @@ export function isUnopenedQuotaWindow(
   );
 }
 
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+
+/** 5h 未开窗读数只在采样后 5 小时内可信；更早的采样之后可能已开过新窗口，不能当作当前 0%。 */
+function recentlyUnopenedFiveHour(window: AccountWindow, asOf: string) {
+  const age = Date.parse(asOf) - Date.parse(window.sampledAt ?? "");
+  return isUnopenedQuotaWindow(window, asOf) && age < FIVE_HOURS_MS;
+}
+
 /**
  * 紧凑视图优先展示耗尽的周额度；完整视图保留所有有效周期。周额度有效且未用满时，
  * 上游报过的 5h 窗口即使暂时过期或缺值也保留位置，避免它随采样节奏时隐时现。
- * includeUnopened 为 true 时，同时保留未开窗（0% 且无重置时间）的窗口。
+ * includeUnopened 为 true 时，同时保留未开窗（0% 且无重置时间）的窗口，5h 另要求采样仍在 5 小时内。
  */
 export function visibleQuotaWindows(
   account: Pick<LedgerAccount, "fiveHour" | "sevenDay">,
@@ -142,7 +150,14 @@ export function visibleQuotaWindows(
   const week = windows.find(({ key }) => key === "sevenDay");
   if (week && account.fiveHour && windows[0] === week)
     return [
-      { key: "fiveHour", label: "5h", window: account.fiveHour, waiting: true },
+      {
+        key: "fiveHour",
+        label: "5h",
+        window: account.fiveHour,
+        ...(includeUnopened && recentlyUnopenedFiveHour(account.fiveHour, asOf)
+          ? { unopened: true }
+          : { waiting: true }),
+      },
       week,
     ];
   // 周额度刚重置时，新快照要等这个账户再发出请求才会到；5h 用满时可能要等几个小时。
@@ -264,12 +279,26 @@ export function quotaResetMinute(resetsAt: string | null | undefined) {
   return Number.isFinite(value) ? Math.round(value / 60_000) * 60_000 : null;
 }
 
-/** 等待新采样的窗口只说明上一周期何时结束，不给出百分比或金额。 */
+const resetDayFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+/**
+ * 等待新采样的窗口只说明上一周期何时结束，不给出百分比或金额。
+ * 不在当天结束的带上日期，避免把几天前的重置看成今天。
+ */
 export function quotaWaitingReset(window: AccountWindow, asOf: string) {
   const reset = quotaResetMinute(window.resetsAt);
   if (quotaState(window, asOf) !== "expired" || reset === null) return null;
+  const sameDay =
+    resetDayFormatter.format(reset) ===
+    resetDayFormatter.format(Date.parse(asOf));
   return `${new Intl.DateTimeFormat("zh-CN", {
     timeZone: "Asia/Shanghai",
+    ...(sameDay ? {} : { month: "2-digit", day: "2-digit" }),
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,

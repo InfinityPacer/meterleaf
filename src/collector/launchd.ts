@@ -362,6 +362,8 @@ function requireDarwin(command: string) {
   }
 }
 
+const REREGISTER_DELAY_MS = 5_000;
+
 /**
  * 通过应用包注册两个后台任务（同步与 OTEL 中转），并清理旧式 LaunchAgent，
  * 保证同一时刻只有一种在运行。
@@ -374,11 +376,15 @@ export function installService(
   const steps: string[] = [];
   for (const agent of legacy) removeLegacy(agent, steps);
   // 已登记时先注销再注册，让系统按当前应用包重新登记。
+  let unregistered = false;
   for (const agent of SERVICE_AGENTS) {
     if (serviceStatus(bundle, agent.plistName) !== "not-registered") {
       helper(bundle, "unregister", agent.plistName);
+      unregistered = true;
     }
   }
+  // 紧接着注册时，系统可能仍按旧登记里的代码签名校验而拒绝启动，留出注销生效的时间。
+  if (unregistered) Bun.sleepSync(REREGISTER_DELAY_MS);
   for (const agent of SERVICE_AGENTS) {
     const result = helper(bundle, "register", agent.plistName);
     if (result.status === "requires-approval") {

@@ -318,6 +318,12 @@ final class AppStore {
     return false
   }
 
+  /// 后台任务登记仍显示已启用、实际却没有运行时，只能从同步状态长时间未更新看出来。
+  var isSyncStalled: Bool {
+    !isDevBundle && !isUninitialized
+      && MeterleafFormat.isSyncStalled(updatedAt: effectiveSyncStatus?.updatedAt, now: clockNow)
+  }
+
   var pendingTotal: Int {
     effectiveSyncStatus?.pending.total ?? 0
   }
@@ -842,7 +848,7 @@ final class AppStore {
     guard !isDevBundle, !serviceActionBusy else { return }
     serviceActionBusy = true
     Task {
-      let output = await bridge.runCLI(["install-launchd"], timeoutSeconds: 20)
+      let output = await bridge.runCLI(["install-launchd"], timeoutSeconds: 40)
       serviceActionBusy = false
       if output.exitCode == 0 {
         saveBannerMessage = (.ok, output.stdout.split(separator: "\n").first.map(String.init) ?? "后台任务已注册")

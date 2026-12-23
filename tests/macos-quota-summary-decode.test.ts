@@ -197,6 +197,25 @@ test.skipIf(process.platform !== "darwin")(
       extraKeyPayload.summary.accounts[0]!.windows.sevenDay!.estimate!.methods!.extra = 123;
       const extraFile = join(workDir, "extra.json");
       const brokenFile = join(workDir, "broken.json");
+      // Gemini 5h 几天前已过期、Claude 5h 采样确认未开窗，两者都由有效的 7d 保留位置。
+      const placeholderPayload = structuredClone(validPayload);
+      const placeholderWindows = placeholderPayload.summary.accounts[0]!
+        .windows as Record<string, object>;
+      placeholderWindows.fiveHour = {
+        ...placeholderWindows.sevenDay,
+        percent: null,
+        state: "expired",
+        resetsAt: "2026-12-01T17:13:35.000Z",
+      };
+      placeholderWindows.fiveHourThirdParty = {
+        ...placeholderWindows.sevenDayThirdParty,
+        percent: 0,
+        state: "unknown",
+        resetsAt: null,
+        sampledAt: "2026-12-03T09:20:00.000Z",
+      };
+      const placeholderFile = join(workDir, "placeholder.json");
+      writeFileSync(placeholderFile, JSON.stringify(placeholderPayload));
 
       writeFileSync(validFile, JSON.stringify(validPayload));
       writeFileSync(extraFile, JSON.stringify(extraKeyPayload));
@@ -225,6 +244,7 @@ struct DecodeRegressionDriver {
     let validURL = URL(fileURLWithPath: args[2])
     let extraURL = URL(fileURLWithPath: args[3])
     let brokenURL = URL(fileURLWithPath: args[4])
+    let placeholderURL = URL(fileURLWithPath: args[5])
 
     try FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
 
@@ -304,6 +324,40 @@ struct DecodeRegressionDriver {
     let brokenRes = CollectorBridge.loadLocalQuotaSummary(from: brokenURL)
     guard case .failed(let brokenMsg) = brokenRes, brokenMsg.contains("summary.accounts") else {
       fputs("expected .failed with summary.accounts path, got \\(brokenRes)\\n", stderr)
+      exit(1)
+    }
+
+    // 占位窗口：跨天的重置带日期；5h 未开窗只在采样后 5 小时内展示为 0%，之后退回等待更新
+    guard case .loaded(let placeholder) = CollectorBridge.loadLocalQuotaSummary(from: placeholderURL),
+          let sampleTime = MeterleafFormat.parseISO("2026-12-03T09:20:00.000Z") else {
+      fputs("expected .loaded for placeholder.json\\n", stderr)
+      exit(1)
+    }
+    func placeholderItem(_ key: String, _ now: Date) -> DisplayWindowItem? {
+      placeholder.summary.accounts[0].visibleWindows(now: now).primary.first { $0.key == key }
+    }
+    let fresh = sampleTime.addingTimeInterval(60)
+    let aged = sampleTime.addingTimeInterval(5 * 3600)
+    guard let ended = placeholderItem("fiveHour", fresh), ended.waiting, !ended.unopened,
+          MeterleafFormat.waitingResetLabel(window: ended.window, now: fresh) == "12/02 01:14 已重置",
+          MeterleafFormat.waitingResetLabel(
+            window: ended.window,
+            now: MeterleafFormat.parseISO("2026-12-01T17:20:00.000Z")!
+          ) == "01:14 已重置" else {
+      fputs("unexpected expired 5h placeholder\\n", stderr)
+      exit(1)
+    }
+    guard let opened = placeholderItem("fiveHourThirdParty", fresh), opened.unopened, !opened.waiting,
+          let old = placeholderItem("fiveHourThirdParty", aged), old.waiting, !old.unopened else {
+      fputs("unexpected unopened 5h placeholder\\n", stderr)
+      exit(1)
+    }
+
+    // 后台同步停止判断：15 分钟内正常，超过即停止；没有状态时不误报
+    guard !MeterleafFormat.isSyncStalled(updatedAt: "2026-12-03T09:20:00.000Z", now: sampleTime.addingTimeInterval(900)),
+          MeterleafFormat.isSyncStalled(updatedAt: "2026-12-03T09:20:00.000Z", now: sampleTime.addingTimeInterval(901)),
+          !MeterleafFormat.isSyncStalled(updatedAt: nil, now: sampleTime) else {
+      fputs("unexpected sync stall state\\n", stderr)
       exit(1)
     }
 
@@ -393,7 +447,14 @@ struct DecodeRegressionDriver {
       }
 
       const run = Bun.spawnSync(
-        [driverBinary, fixtureDir, validFile, extraFile, brokenFile],
+        [
+          driverBinary,
+          fixtureDir,
+          validFile,
+          extraFile,
+          brokenFile,
+          placeholderFile,
+        ],
         { stdout: "pipe", stderr: "pipe" },
       );
       if (run.exitCode !== 0) {
