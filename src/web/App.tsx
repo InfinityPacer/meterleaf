@@ -2666,7 +2666,8 @@ export function App() {
                             : "N/A"}
                     </dd>
                     {detailWindows.some(
-                      ({ key, waiting }) => key === "fiveHour" && !waiting,
+                      ({ key, waiting, unopened }) =>
+                        key === "fiveHour" && !waiting && !unopened,
                     ) && (
                       <>
                         <dt>{detailPool}5h 周期费用</dt>

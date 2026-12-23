@@ -391,7 +391,7 @@ describe("shared accounts & dual-pool unopened display", () => {
     store.close();
   });
 
-  test("dual-pool 5h windows with 0% and no reset time unify into waiting instead of unopened", () => {
+  test("dual-pool 5h windows with a recent 0% and no reset time are shown as unopened instead of waiting", () => {
     const now = "2026-11-29T07:10:00.000Z";
     const unopened = {
       percent: 0,
@@ -422,9 +422,9 @@ describe("shared accounts & dual-pool unopened display", () => {
         Boolean(waiting),
       ]),
     ).toEqual([
-      ["fiveHour", false, true],
+      ["fiveHour", true, false],
       ["sevenDay", false, false],
-      ["fiveHourThirdParty", false, true],
+      ["fiveHourThirdParty", true, false],
       ["sevenDayThirdParty", false, false],
     ]);
   });

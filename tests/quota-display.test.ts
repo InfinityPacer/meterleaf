@@ -189,7 +189,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
     sevenDay: { ...window, percent: 1 },
   };
 
-  // 两个第三方窗口均无重置时间时，5h 统一为等待更新占位，7d 保留未开窗 0% 展示；即使 Gemini 用尽，账户整体也不算用尽。
+  // 两个第三方窗口均无重置时间时，5h 与 7d 都按未开窗 0% 展示；即使 Gemini 用尽，账户整体也不算用尽。
   expect(
     accountQuotaWindows(
       {
@@ -207,7 +207,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
   ).toEqual([
     ["fiveHour", "Gemini 5h", false, false],
     ["sevenDay", "Gemini 7d", false, false],
-    ["fiveHourThirdParty", "Claude 5h", false, true],
+    ["fiveHourThirdParty", "Claude 5h", true, false],
     ["sevenDayThirdParty", "Claude 7d", true, false],
   ]);
   expect(
@@ -222,7 +222,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
     ),
   ).toBe(false);
 
-  // 5h 无重置时间且 7d 已开窗时，5h 统一使用等待更新占位；7d 用尽时紧凑视图收起 5h。
+  // 5h 无重置时间且 7d 已开窗时，5h 仍按未开窗展示；7d 用尽时紧凑视图收起 5h。
   expect(
     accountQuotaWindows(
       {
@@ -239,7 +239,7 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
   ).toEqual([
     ["fiveHour", false, false],
     ["sevenDay", false, false],
-    ["fiveHourThirdParty", false, true],
+    ["fiveHourThirdParty", true, false],
     ["sevenDayThirdParty", false, false],
   ]);
   expect(
@@ -272,6 +272,24 @@ test("unopened third-party windows (0% with no reset time) are shown without fak
     ["sevenDay", false, false],
     ["sevenDayThirdParty", false, false],
   ]);
+
+  // 5h 未开窗的采样超过 5 小时或缺采样时间时，之后可能已开过新窗口，退回等待更新。
+  for (const [sampledAt, expected] of [
+    ["2026-09-08T07:00:01Z", { unopened: true }],
+    ["2026-09-08T07:00:00Z", { waiting: true }],
+    [null, { waiting: true }],
+  ] as const) {
+    expect(
+      accountQuotaWindows(
+        {
+          ...activeGemini,
+          fiveHourThirdParty: { ...unopened, sampledAt },
+          sevenDayThirdParty: { ...window, percent: 10 },
+        },
+        now,
+      ).find(({ key }) => key === "fiveHourThirdParty"),
+    ).toMatchObject(expected);
+  }
 
   // 缺值（percent 为 null）、过期或有非零未知百分比的第三方窗口绝不当作未开窗。
   for (const invalid of [
@@ -336,6 +354,19 @@ test("a reported five-hour window keeps its place while waiting for a new sample
   expect(quotaWaitingReset(expiredFiveHour, now)).toMatch(
     /^\d{2}:\d{2} 已重置$/,
   );
+  // 几天前结束的窗口带日期，按上海时区判断是否当天。
+  expect(
+    quotaWaitingReset(
+      { ...expiredFiveHour, resetsAt: "2026-09-07T15:59:00Z" },
+      now,
+    ),
+  ).toBe("09/07 23:59 已重置");
+  expect(
+    quotaWaitingReset(
+      { ...expiredFiveHour, resetsAt: "2026-09-07T16:00:00Z" },
+      now,
+    ),
+  ).toBe("00:00 已重置");
   expect(visibleQuotaWindows({ fiveHour: null, sevenDay: null }, now)).toEqual(
     [],
   );

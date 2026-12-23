@@ -835,6 +835,18 @@ enum MeterleafFormat {
       window.percent == 0
   }
 
+  /// 对齐 quota-display.ts 的 recentlyUnopenedFiveHour：5h 未开窗读数只在采样后 5 小时内可信。
+  static func isRecentlyUnopenedFiveHour(window: QuotaSummaryWindow, now: Date = Date()) -> Bool {
+    guard isUnopened(window: window, now: now), let sampled = parseISO(window.sampledAt) else { return false }
+    return now.timeIntervalSince(sampled) < 5 * 3600
+  }
+
+  /// 后台任务每分钟运行一次并更新 sync-status.json，超过 15 分钟没有更新即视为已停止。
+  static func isSyncStalled(updatedAt: String?, now: Date = Date()) -> Bool {
+    guard let updated = parseISO(updatedAt) else { return false }
+    return now.timeIntervalSince(updated) > 15 * 60
+  }
+
   static func recentlyEnded(window: QuotaSummaryWindow, now: Date = Date()) -> Bool {
     guard let endedAt = parseISO(window.resetsAt) else { return false }
     return now.timeIntervalSince(endedAt) < weekSeconds
@@ -897,12 +909,17 @@ enum MeterleafFormat {
     return "\(shanghaiMonthDayTime(rounded)) 重置"
   }
 
-  /// 等待窗口右侧仅在 expired 且 resetsAt 有效时展示「HH:mm 已重置」，否则省略（对齐 quotaWaitingReset）。
+  /// 等待窗口右侧仅在 expired 且 resetsAt 有效时展示「HH:mm 已重置」，跨天带日期，否则省略（对齐 quotaWaitingReset）。
   static func waitingResetLabel(window: QuotaSummaryWindow, now: Date = Date()) -> String? {
     guard effectiveState(window: window, now: now) == "expired",
           let resetDate = parseISO(window.resetsAt) else { return nil }
     let rounded = Date(timeIntervalSince1970: (resetDate.timeIntervalSince1970 / 60.0).rounded() * 60.0)
-    return "\(shanghaiTimeHHmm(rounded)) 已重置"
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = shanghaiTimeZone
+    let text = calendar.isDate(rounded, inSameDayAs: now)
+      ? shanghaiTimeHHmm(rounded)
+      : shanghaiMonthDayTime(rounded)
+    return "\(text) 已重置"
   }
 
   static func estimateDescription(window: QuotaSummaryWindow, shared: Bool) -> String {
@@ -1091,15 +1108,16 @@ extension QuotaSummaryAccount {
         return ([exhaustedWeek], rest)
       }
 
-      // 7d 有效且未用满、上游报过 5h 但暂不可用时保留 5h 等待占位
+      // 7d 有效且未用满、上游报过 5h 但暂不可用时保留 5h 占位：近期采样确认未开窗的显示 0%，其余等待更新
       if let week = active.first(where: { $0.key == sevenKey }),
          let w5 = fiveW,
          active.first?.key == sevenKey {
-        let waiting5 = DisplayWindowItem(
+        let unopened5 = includeUnopened && MeterleafFormat.isRecentlyUnopenedFiveHour(window: w5, now: now)
+        let placeholder5 = DisplayWindowItem(
           id: "\(id):\(fiveKey)", key: fiveKey, label: fiveLabel,
-          window: w5, isShort: true, waiting: true, unopened: false, independent: independent
+          window: w5, isShort: true, waiting: !unopened5, unopened: unopened5, independent: independent
         )
-        return ([waiting5, week], [])
+        return ([placeholder5, week], [])
       }
 
       // 5h 有效（非 unopened）且 7d 刚结束不足 7 天时保留 7d 等待占位
