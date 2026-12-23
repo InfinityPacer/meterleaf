@@ -69,6 +69,7 @@ function host(overrides: Partial<ServiceHost> = {}): ServiceHost {
         return { ok: true, status: statuses[agent.label]!, output: "" };
       },
       print: () => output,
+      kickstart: () => {},
       sleep: () => {},
     },
     removeLegacy: (agent) => {

@@ -336,7 +336,7 @@ alias meterleaf-collector="/Applications/Meterleaf.app/Contents/MacOS/meterleaf-
 
 先升级 Meterleaf 服务端，再升级采集器。新版采集器可能推送旧服务端不认识的额度类型（例如 Fable 周额度、Command Code 的账单周期），旧服务端会拒收整批数据；数据留在采集器的待发送队列里，服务端升级后自动补推，不会丢失。需要把服务端回退到不认识账单周期的版本时，先按[部署指南](deployment.md#升级与备份恢复)的四步关闭采集并排空队列。
 
-重新构建后，用新的 `dist/Meterleaf.app` 替换「应用程序」中的旧版本，然后打开一次。应用启动时会核对后台任务：注册助手与上次登记时不同，或系统无法启动已登记的任务时，自动重新登记同步和 OTEL 中继，并确认它们真的启动，期间中继会短暂中断。没有安装过或已在「登录项与扩展」里关闭的任务保持原样；只有放在「应用程序」文件夹里的应用才会这样做。
+重新构建后，用新的 `dist/Meterleaf.app` 替换「应用程序」中的旧版本，然后打开一次。应用启动时会核对后台任务：注册助手与上次登记时不同，或系统无法启动已登记的任务时，自动重新登记同步和 OTEL 中继，并确认它们真的启动，通常一分钟内完成，期间中继会中断。没有安装过或已在「登录项与扩展」里关闭的任务保持原样；只有放在「应用程序」文件夹里的应用才会这样做。
 
 不使用菜单栏界面时，替换后手动执行一次 `meterleaf-collector install-launchd`，效果相同。执行它的终端不要带 `CLAUDE_CONFIG_DIR` 或 `METERLEAF_COLLECTOR_HOME`，例如额外 Claude 账户的会话里就带着前者。这两个变量会让命令按自定义路径改装旧式 LaunchAgent，与应用自带的后台同步重复运行，每分钟同步两次并互相抢锁。不确定时用 `env -u CLAUDE_CONFIG_DIR meterleaf-collector install-launchd`，执行后 `status` 应显示同步和 OTEL 中继都由 Meterleaf.app 启用。读取进度、账户归属和写入密钥都在数据目录中，替换应用不会丢失。
 

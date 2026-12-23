@@ -57,10 +57,19 @@ const spawnFailed = print(
   "job state = spawn failed",
 );
 
+/** 登记后第一次启动被拒：系统尚未更新保存的签名。 */
+const rejected = print(
+  "state = not running",
+  "runs = 1",
+  "last exit reason = OS_REASON_CODESIGNING",
+  "job state = spawn failed",
+);
+
 test("launch state separates rejected launches from collector failures", () => {
   expect(parseLaunchState(running)).toBe("started");
   expect(parseLaunchState(exited)).toBe("started");
   expect(parseLaunchState(spawnFailed)).toBe("failed");
+  expect(parseLaunchState(rejected)).toBe("failed");
   expect(parseLaunchState(null)).toBe("missing");
   // 采集器自身失败（服务端不可达等）说明系统已允许启动，不需要重新登记。
   expect(
@@ -123,19 +132,93 @@ describe("service registration", () => {
         const index = Math.max(0, (registrations[agent.label] ?? 0) - 1);
         return list[Math.min(index, list.length - 1)]!;
       },
+      kickstart: (agent) => calls.push(`kickstart ${agent.label}`),
       sleep: (ms) => {
         if (ms > 1_000) calls.push(`sleep ${ms}`);
       },
     };
     return { ops, calls, statuses };
   }
+
+  /**
+   * 按实机记录模拟更换助手后的系统：注销再注册沿用旧签名；同一次登记第二次启动被拒后，
+   * 系统才更新签名，且只对之后的登记生效。launchd 两次启动至少间隔 10 秒。
+   */
+  function systemWithStaleSignature() {
+    const statuses = bothEnabled();
+    const stale = new Set(SERVICE_AGENTS.map((agent) => agent.label));
+    const jobs = new Map<
+      string,
+      { stale: boolean; launches: number; next: number }
+    >();
+    let now = 0;
+    const calls: string[] = [];
+    const launch = (label: string) => {
+      const job = jobs.get(label)!;
+      job.launches += 1;
+      job.next = Infinity;
+      if (job.stale && job.launches >= 2) stale.delete(label);
+    };
+    const ops: ServiceOps = {
+      status: (agent) => statuses[agent.label]!,
+      control: (agent, action) => {
+        calls.push(`${action} ${agent.label}`);
+        if (action === "unregister") {
+          statuses[agent.label] = "not-registered";
+          jobs.delete(agent.label);
+        } else {
+          statuses[agent.label] = "enabled";
+          jobs.set(agent.label, {
+            stale: stale.has(agent.label),
+            launches: 0,
+            next: Infinity,
+          });
+          launch(agent.label);
+        }
+        return { ok: true, status: statuses[agent.label]!, output: "" };
+      },
+      print: (agent) => {
+        const job = jobs.get(agent.label);
+        if (!job) return null;
+        if (!job.stale) return running;
+        return job.launches >= 2 ? spawnFailed : rejected;
+      },
+      kickstart: (agent) => {
+        calls.push(`kickstart ${agent.label}`);
+        jobs.get(agent.label)!.next = now + 10_000;
+      },
+      sleep: (ms) => {
+        now += ms;
+        for (const [label, job] of jobs) if (job.next <= now) launch(label);
+      },
+    };
+    return { ops, calls };
+  }
   const bothEnabled = (): Record<string, ServiceStatus> => ({
     [SERVICE_LABEL]: "enabled",
     [OTEL_RELAY_LABEL]: "enabled",
   });
 
-  test("waits between unregistering and registering, then retries only the rejected agent", () => {
-    // 实际遇到过：同步恢复而中继仍被拒绝启动，单独注销并等待后才恢复。
+  test("recovers after the helper signature changes", () => {
+    registerAndRecord(
+      bundle,
+      record,
+      SERVICE_AGENTS,
+      fakeSystem(bothEnabled()).ops,
+    );
+    setHelper("helper-v2");
+    const { ops, calls } = systemWithStaleSignature();
+    expect(ensureServices(bundle, record, ops).action).toBe("repaired");
+    expect(calls.filter((call) => call.startsWith("kickstart"))).toEqual([
+      `kickstart ${SERVICE_LABEL}`,
+      `kickstart ${OTEL_RELAY_LABEL}`,
+    ]);
+    calls.length = 0;
+    expect(ensureServices(bundle, record, ops).action).toBe("none");
+    expect(calls).toEqual([]);
+  });
+
+  test("retries only the rejected agent, without another launch once the signature is refreshed", () => {
     const { ops, calls } = fakeSystem(bothEnabled(), {
       [OTEL_RELAY_LABEL]: [spawnFailed, running],
     });
@@ -152,7 +235,7 @@ describe("service registration", () => {
       `register ${SERVICE_LABEL}`,
       `register ${OTEL_RELAY_LABEL}`,
       `unregister ${OTEL_RELAY_LABEL}`,
-      "sleep 10000",
+      "sleep 5000",
       `register ${OTEL_RELAY_LABEL}`,
     ]);
   });

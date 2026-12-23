@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import {
   controlService,
+  kickstartService,
   printService,
   SERVICE_AGENTS,
   SERVICE_HELPER,
@@ -24,11 +25,17 @@ import {
  * 系统登记后台任务时会记住注册助手的代码签名。临时签名随助手内容变化（例如更新 Xcode 后
  * 重新构建），旧登记随之失效：launchd 每次启动都失败，SMAppService 却仍报告「已启用」。
  * 因此登记后要向 launchd 确认任务真的启动，并记下登记时的助手内容供下次比较。
+ *
+ * 注销不会删除系统保存的签名，重新注册时仍沿用旧签名。登记后第一次启动被拒时系统不更新它；
+ * 第二次启动被拒（launchd 报 78）后才作废旧记录、按当前助手重建，之后再登记一次才能启动。
+ * 若在第二次启动前就注销重来，等待多久都不会恢复。
  */
 
-/** 注销后立即注册时，系统可能仍按旧签名校验而拒绝启动；重试时等待更久。 */
-const REREGISTER_DELAYS_MS = [5_000, 10_000] as const;
+/** 注销后等待原进程退出，再重新注册。 */
+const REREGISTER_DELAY_MS = 5_000;
+const REGISTER_ATTEMPTS = 2;
 const POLL_INTERVAL_MS = 1_000;
+/** launchd 两次启动至少间隔 10 秒，等待上限须大于它。 */
 const POLL_LIMIT = 15;
 
 export type LaunchState = "started" | "failed" | "pending" | "missing";
@@ -41,6 +48,8 @@ export interface ServiceOps {
   ): { ok: boolean; status: ServiceStatus; output: string };
   /** launchctl print 的输出；任务未加载时为 null。 */
   print(agent: ServiceAgent): string | null;
+  /** 要求 launchd 立即启动任务，不等下一次定时。 */
+  kickstart(agent: ServiceAgent): void;
   sleep(ms: number): void;
 }
 
@@ -49,8 +58,20 @@ export function serviceOps(bundle: string): ServiceOps {
     status: (agent) => controlService(bundle, "status", agent.plistName).status,
     control: (agent, action) => controlService(bundle, action, agent.plistName),
     print: (agent) => printService(agent.label),
+    kickstart: (agent) => kickstartService(agent.label),
     sleep: (ms) => Bun.sleepSync(ms),
   };
+}
+
+function launchField(output: string, name: string): string | undefined {
+  return new RegExp(`^\\t${name} = (.*)$`, "m").exec(output)?.[1]?.trim();
+}
+
+/** launchd 报 78 说明系统已作废旧签名并重建记录，但当前这次登记仍带着旧签名。 */
+function signatureRefreshed(output: string | null): boolean {
+  return (
+    output !== null && /^78\b/.test(launchField(output, "last exit code") ?? "")
+  );
 }
 
 /**
@@ -59,12 +80,11 @@ export function serviceOps(bundle: string): ServiceOps {
  */
 export function parseLaunchState(output: string | null): LaunchState {
   if (output === null) return "missing";
-  const field = (name: string) =>
-    new RegExp(`^\\t${name} = (.*)$`, "m").exec(output)?.[1]?.trim();
+  const field = (name: string) => launchField(output, name);
   if (field("state") === "running") return "started";
   if (
     field("job state") === "spawn failed" ||
-    field("last exit code")?.startsWith("78") ||
+    signatureRefreshed(output) ||
     /^\tlast .*OS_REASON_CODESIGNING/m.test(output)
   ) {
     return "failed";
@@ -95,13 +115,28 @@ function waitForLaunch(
   return [...failed, ...waiting];
 }
 
+/** 让被拒绝的任务再启动一次，等系统按当前助手更新签名。超时也继续，由下一次登记结果判断。 */
+function waitForSignatureRefresh(
+  agents: readonly ServiceAgent[],
+  ops: ServiceOps,
+) {
+  const stale = () =>
+    agents.filter((agent) => !signatureRefreshed(ops.print(agent)));
+  let waiting = stale();
+  for (const agent of waiting) ops.kickstart(agent);
+  for (let poll = 0; poll < POLL_LIMIT && waiting.length > 0; poll += 1) {
+    ops.sleep(POLL_INTERVAL_MS);
+    waiting = stale();
+  }
+}
+
 export interface RegistrationResult {
   started: ServiceAgent[];
   needsApproval: ServiceAgent[];
   failed: ServiceAgent[];
 }
 
-/** 注销并重新登记，确认系统真的启动了任务；没有启动的再试一次。 */
+/** 注销并重新登记，确认系统真的启动了任务；没有启动的等签名更新后再登记一次。 */
 export function registerAgents(
   agents: readonly ServiceAgent[],
   ops: ServiceOps,
@@ -112,14 +147,15 @@ export function registerAgents(
     failed: [],
   };
   let remaining = [...agents];
-  for (const delay of REREGISTER_DELAYS_MS) {
+  for (let attempt = 0; attempt < REGISTER_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) waitForSignatureRefresh(remaining, ops);
     let unregistered = false;
     for (const agent of remaining) {
       if (ops.status(agent) === "not-registered") continue;
       ops.control(agent, "unregister");
       unregistered = true;
     }
-    if (unregistered) ops.sleep(delay);
+    if (unregistered) ops.sleep(REREGISTER_DELAY_MS);
     const registered: ServiceAgent[] = [];
     // 先登记全部任务再检查结果，一个任务出错时不让其他任务停在已注销状态。
     const errors: string[] = [];

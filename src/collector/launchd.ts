@@ -292,12 +292,19 @@ export function appBundleOf(
 export type ServiceStatus =
   "enabled" | "requires-approval" | "not-registered" | "not-found" | "unknown";
 
-function spawn(command: string[]): {
+function spawn(
+  command: string[],
+  timeout?: number,
+): {
   ok: boolean;
   stdout: string;
   output: string;
 } {
-  const result = Bun.spawnSync(command, { stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync(command, {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout,
+  });
   const stdout = result.stdout.toString().trim();
   return {
     ok: result.exitCode === 0,
@@ -348,6 +355,11 @@ function domain(): string {
 export function printService(label: string): string | null {
   const result = spawn(["/bin/launchctl", "print", `${domain()}/${label}`]);
   return result.ok ? result.stdout : null;
+}
+
+/** 要求 launchd 立即启动任务；命令可能等到启动间隔结束才返回，结果由 printService 反映。 */
+export function kickstartService(label: string) {
+  spawn(["/bin/launchctl", "kickstart", `${domain()}/${label}`], 10_000);
 }
 
 export function removeLegacy(agent: LegacyAgent, steps: string[]) {
