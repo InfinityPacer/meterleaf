@@ -361,6 +361,26 @@ struct DecodeRegressionDriver {
       exit(1)
     }
 
+    // 后台任务提示由实际状态推导：恢复后消失，待批准引导去系统设置
+    func serviceIssue(_ sync: String, _ repair: Bool, _ relay: String) -> ServiceIssue? {
+      typealias Agent = ServiceStatusDTO.AgentStateDTO
+      return ServiceStatusDTO(
+        mode: "app-bundle", bundlePath: nil, isDevBundle: false,
+        sync: Agent(status: sync, label: "", needsRepair: repair),
+        otelRelay: Agent(status: relay, label: "", needsRepair: nil)
+      ).issue
+    }
+    guard let broken = serviceIssue("enabled", true, "enabled"), !broken.needsApproval,
+          broken.text.hasPrefix("同步未能启动"),
+          let waiting = serviceIssue("requires-approval", false, "requires-approval"), waiting.needsApproval,
+          waiting.text.contains("同步、OTEL 中继"),
+          serviceIssue("enabled", false, "enabled") == nil,
+          serviceIssue("not-registered", false, "not-registered") == nil,
+          serviceIssue("legacy-installed", false, "legacy-installed") == nil else {
+      fputs("unexpected service issue\\n", stderr)
+      exit(1)
+    }
+
     // 5. AppStore 在单次读取失败时保留上一次成功加载的摘要并记录错误，恢复后自动清除错误
     let targetURL = fixtureDir.appendingPathComponent("quota-summary.json")
     try Data(contentsOf: validURL).write(to: targetURL)

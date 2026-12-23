@@ -886,6 +886,9 @@ struct PopoverView: View {
     if store.hasConfigError {
       return (colors.danger, colors.danger, "配置存在冲突 · 点击排查", true)
     }
+    if store.serviceIssue != nil {
+      return (colors.warn, colors.forecastUrgent, "后台任务需要处理 · 点击排查", true)
+    }
     if store.isSyncStalled {
       let rel = MeterleafFormat.relativeTimeText(from: store.effectiveSyncStatus?.updatedAt, now: store.clockNow)
       return (colors.warn, colors.forecastUrgent, "后台同步停于 \(rel) · 点击排查", true)

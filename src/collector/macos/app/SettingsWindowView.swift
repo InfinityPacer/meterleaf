@@ -193,6 +193,7 @@ struct SettingsWindowView: View {
       }
       return ("只读展示 · 外部编辑校验", .muted)
     case .diagnostics:
+      if store.serviceIssue != nil { return ("后台任务需要处理", .error) }
       if store.isSyncStalled { return ("后台同步已停止", .error) }
       if store.hasSyncFailure {
         let n = store.pendingTotal
@@ -1116,7 +1117,20 @@ private struct DiagnosticsSettingsTab: View {
   var body: some View {
     let sync = store.effectiveSyncStatus
 
-    if store.isSyncStalled {
+    if let issue = store.serviceIssue {
+      InlineBanner(
+        text: issue.text,
+        tone: .error,
+        colors: colors,
+        actionTitle: issue.needsApproval ? "登录项设置" : "重新登记"
+      ) {
+        if issue.needsApproval {
+          store.openLoginItemsSettings()
+        } else {
+          store.installOrReinstallServices()
+        }
+      }
+    } else if store.isSyncStalled {
       let rel = MeterleafFormat.relativeTimeText(from: sync?.updatedAt, now: store.clockNow)
       InlineBanner(
         text: "后台同步停于 \(rel)，用量与额度不再更新。替换应用后登记可能失效，重新登记后台任务即可恢复",
